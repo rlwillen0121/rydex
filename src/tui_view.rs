@@ -28,7 +28,7 @@ pub struct View<'a> {
     pub prompt: &'a str,
     pub transcript: &'a [Entry<'a>],
     pub roster: &'a [Entry<'a>],
-    /// Number of oldest transcript entries to skip (tail-follow scrolling).
+    /// Wrapped transcript lines to scroll back from the bottom.
     pub scroll: u16,
     /// Monochrome mode: no colors, no borders.
     pub plain: bool,
@@ -121,10 +121,6 @@ fn draw_transcript(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
         return;
     }
     let plain = view.plain;
-    // Scroll semantics: skip the oldest entries so the newest stay visible.
-    let skip = usize::from(view.scroll).min(view.transcript.len());
-    let entries = &view.transcript[skip..];
-
     // Team roster appears to the right only on wide terminals.
     let show_roster = area.width >= 90 && !view.roster.is_empty();
     let columns = if show_roster {
@@ -135,12 +131,27 @@ fn draw_transcript(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
     let columns = columns.split(area);
 
     let mut lines: Vec<Line<'_>> = Vec::new();
-    for entry in entries {
-        lines.push(entry_line(entry, plain));
-        lines.push(Line::from(""));
+    for entry in view.transcript {
+        let mut body = entry.text.split('\n');
+        lines.push(entry_line(
+            &Entry {
+                label: entry.label,
+                text: body.next().unwrap_or_default(),
+            },
+            plain,
+        ));
+        lines.extend(body.map(|line| Line::from(Span::styled(line, transcript_style(plain)))));
+        lines.push(Line::default());
     }
     let transcript = Paragraph::new(lines).wrap(Wrap { trim: true });
-    frame.render_widget(transcript, columns[0]);
+    let bottom = transcript
+        .line_count(columns[0].width)
+        .saturating_sub(usize::from(columns[0].height));
+    let scroll = bottom.saturating_sub(usize::from(view.scroll));
+    frame.render_widget(
+        transcript.scroll((scroll.min(usize::from(u16::MAX)) as u16, 0)),
+        columns[0],
+    );
 
     if show_roster {
         let mut roster_lines: Vec<Line<'_>> = Vec::new();
@@ -227,20 +238,21 @@ fn draw_footer(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
     frame.render_widget(Paragraph::new(line), area);
 }
 
+fn transcript_style(plain: bool) -> Style {
+    if plain {
+        Style::new()
+    } else {
+        Style::new().fg(FG)
+    }
+}
+
 fn entry_line<'a>(entry: &Entry<'a>, plain: bool) -> Line<'a> {
     Line::from(vec![
         Span::styled(
             format!(" {} ", entry.label),
             author_style(entry.label, plain),
         ),
-        Span::styled(
-            entry.text,
-            if plain {
-                Style::new()
-            } else {
-                Style::new().fg(FG)
-            },
-        ),
+        Span::styled(entry.text, transcript_style(plain)),
     ])
 }
 
@@ -386,10 +398,19 @@ mod tests {
     }
 
     #[test]
-    fn scroll_skips_oldest_entries() {
+    fn transcript_follows_the_end_of_multiline_answers() {
         let mut view = sample(false);
-        view.scroll = 1;
-        let text = render(100, 24, &view);
-        assert!(text.contains("reading src/ now"));
+        let text = (0..30)
+            .map(|index| format!("answer-line-{index:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let entries = [Entry {
+            label: "assistant",
+            text: &text,
+        }];
+        view.transcript = &entries;
+        assert!(render(100, 12, &view).contains("answer-line-29"));
+        view.scroll = 30;
+        assert!(render(100, 12, &view).contains("answer-line-00"));
     }
 }

@@ -246,13 +246,8 @@ async fn draft(app: &App, project: &Project, current: &Team, instruction: &str) 
         "provide an instruction of 1 to 16384 bytes"
     );
     let mut options = app.options(project.path.clone());
-    app.use_connection(&mut options, None, None)?;
-    let key = match &options.key_env {
-        Some(name) => {
-            Some(std::env::var(name).with_context(|| format!("set credential variable {name}"))?)
-        }
-        None => std::env::var("HARNESS_API_KEY").ok(),
-    };
+    app.use_connection(&mut options, project.settings.connection.as_deref(), None)?;
+    let key = options.key()?;
     let model = Model::new(&options.base_url, options.model, options.effort, key)?;
     let system = "Design a small team of coding roles. Return one JSON object with a roles array. Keep one root role and use each parent's slug for reports_to. Each role needs slug, name, instructions, reports_to, connection, model, effort and read_only. Preserve existing routes unless asked. Prefer role-specific instructions and read-only reviewers.";
     let messages = [

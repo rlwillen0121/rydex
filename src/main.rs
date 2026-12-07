@@ -3,6 +3,7 @@ mod agent;
 mod app;
 mod cli;
 mod connections;
+mod tuning;
 mod knowledge;
 mod library;
 mod mcp;
@@ -10,6 +11,7 @@ mod model;
 mod org;
 mod outputs;
 mod permissions;
+mod prices;
 mod projects;
 mod run_store;
 mod skills;
@@ -19,6 +21,7 @@ mod tools;
 mod trace;
 mod tui;
 mod tui_view;
+mod vault;
 mod workers;
 mod worktrees;
 
@@ -72,15 +75,22 @@ async fn main() -> Result<()> {
         model: args.model,
         effort: args.effort,
         key_env: None,
+        connection_id: None,
+        data_dir: None,
         team: None,
+        role_slug: None,
+        strict_delegation: false,
         instructions: String::new(),
         permissions: None,
         mcp: Vec::new(),
         interactive: false,
         images: Vec::new(),
         stall_timeout: 60,
+        max_budget: None,
+        allow_unpriced_budget: false,
         auto_continues: 0,
         allow_edits: args.allow_edits,
+        write_scope: None,
         check: parse_check(args.check.as_deref())?,
         max_turns: args.max_turns,
         seconds: args.seconds,

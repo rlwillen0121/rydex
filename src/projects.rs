@@ -24,6 +24,28 @@ pub struct Project {
     pub id: String,
     pub name: String,
     pub path: PathBuf,
+    #[serde(default)]
+    pub settings: ProjectSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectSettings {
+    pub kind: Kind,
+    pub client: Option<String>,
+    pub brief: Option<String>,
+    pub connection: Option<String>,
+    pub max_auto_continues: Option<usize>,
+    pub max_depth: Option<u8>,
+    pub max_concurrent: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    #[default]
+    Code,
+    Engagement,
 }
 
 pub struct ProjectStore {
@@ -84,6 +106,7 @@ impl ProjectStore {
             id,
             name,
             path: canonical,
+            settings: ProjectSettings::default(),
         };
         state::private_dir(&dir)?;
         match state::write(&record_path, &project, true) {
@@ -138,6 +161,22 @@ impl ProjectStore {
                 Ok(best.cloned())
             }
         }
+    }
+
+    pub fn save(&self, mut project: Project, name: Option<String>) -> Result<Project> {
+        ensure!(
+            project.id == project_id(&project.path),
+            "invalid project record"
+        );
+        if let Some(name) = name {
+            project.name = clean_name(name)?;
+        }
+        state::write(
+            &self.root.join(&project.id).join(RECORD_FILE),
+            &project,
+            false,
+        )?;
+        Ok(project)
     }
 
     pub fn remove(&self, id: &str) -> Result<Project> {

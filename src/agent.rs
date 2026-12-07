@@ -23,19 +23,40 @@ pub struct Options {
     pub model: String,
     pub effort: String,
     pub key_env: Option<String>,
+    pub connection_id: Option<String>,
+    pub data_dir: Option<PathBuf>,
     pub team: Option<workers::Plan>,
+    pub role_slug: Option<String>,
+    pub strict_delegation: bool,
     pub instructions: String,
     pub permissions: Option<Permissions>,
     pub mcp: Vec<crate::mcp::Server>,
     pub interactive: bool,
     pub images: Vec<Value>,
     pub stall_timeout: u64,
+    pub max_budget: Option<f64>,
+    pub allow_unpriced_budget: bool,
     pub auto_continues: usize,
     pub allow_edits: bool,
+    pub write_scope: Option<PathBuf>,
     pub check: Vec<String>,
     pub max_turns: u64,
     pub seconds: u64,
     pub completion_budget: u32,
+}
+
+impl Options {
+    pub fn key(&self) -> Result<Option<String>> {
+        if let Some(name) = &self.key_env {
+            return Ok(Some(
+                std::env::var(name).with_context(|| format!("set credential variable {name}"))?,
+            ));
+        }
+        if let (Some(id), Some(data)) = (&self.connection_id, &self.data_dir) {
+            return crate::vault::Vault::new(data).connection_key(id, &self.base_url);
+        }
+        Ok(std::env::var("HARNESS_API_KEY").ok())
+    }
 }
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -86,6 +107,7 @@ pub struct Agent {
     options: Options,
     model: Model,
     workspace: Workspace,
+    rate: Option<crate::prices::Rate>,
 }
 
 impl Agent {
@@ -100,12 +122,27 @@ impl Agent {
                     })
             });
         let workspace = Workspace::open(&options.workspace, writable, options.check.clone())?;
-        let key = match &options.key_env {
-            Some(name) => Some(
-                std::env::var(name).with_context(|| format!("set credential variable {name}"))?,
-            ),
-            None => std::env::var("HARNESS_API_KEY").ok(),
-        };
+        let key = options.key()?;
+        let rate = options
+            .data_dir
+            .as_ref()
+            .map(|data| crate::prices::get(data, &options.base_url, &options.model))
+            .transpose()?
+            .flatten();
+        if let Some(budget) = options.max_budget {
+            ensure!(
+                budget.is_finite() && budget >= 0.0,
+                "budget must be finite and nonnegative"
+            );
+            ensure!(
+                options.team.is_none(),
+                "use --team single with a spend budget"
+            );
+            ensure!(
+                rate.is_some() || options.allow_unpriced_budget,
+                "model price unavailable; configure it with models prices or use --allow-unpriced-budget"
+            );
+        }
         let model = Model::with_read_timeout(
             &options.base_url,
             options.model.clone(),
@@ -117,6 +154,7 @@ impl Agent {
             options,
             model,
             workspace,
+            rate,
         })
     }
 
@@ -223,16 +261,36 @@ impl Agent {
         trace.record("message", user.clone())?;
         messages.push(user);
         let mut remaining = u64::from(self.options.completion_budget);
+        let mut budget = self.options.max_budget;
         let mut asked_to_wait = false;
+        let mut asked_to_assign = false;
         for index in 1..=self.options.max_turns as usize {
             ensure!(remaining > 0, "completion token budget exhausted");
             let limit = remaining.min(4096);
+            let limit = match (self.rate, budget) {
+                (Some(rate), Some(remaining)) => {
+                    rate.reserve(remaining, limit, &messages, &tools)?
+                }
+                _ => limit,
+            };
             let turn = self
                 .model
                 .complete(&messages, &tools, limit as u32, index, trace, &mut |text| {
                     observer(Event::Text(text.to_owned()))
                 })
                 .await?;
+            if let Some(rate) = self.rate {
+                let cost = rate.charge(&turn.usage);
+                trace.record("usage_cost", json!({"turn":index,"estimated_usd":cost}))?;
+                if let Some(remaining) = &mut budget {
+                    *remaining -= cost.context("missing model usage for the spend budget")?;
+                    ensure!(
+                        *remaining >= -0.000000001,
+                        "estimated spend budget exhausted"
+                    );
+                    *remaining = remaining.max(0.0);
+                }
+            }
             let spent = turn.usage["completion_tokens"].as_u64().unwrap_or(limit);
             remaining = remaining.saturating_sub(spent);
             let assistant = turn.assistant();
@@ -240,6 +298,19 @@ impl Agent {
             messages.push(assistant);
             if turn.calls.is_empty() {
                 if let Some(pool) = &workers {
+                    let missing = pool.unassigned();
+                    if self.options.strict_delegation && !missing.is_empty() {
+                        ensure!(
+                            !asked_to_assign,
+                            "strict delegation incomplete for {}",
+                            missing.join(", ")
+                        );
+                        asked_to_assign = true;
+                        let message = json!({"role":"user","content":format!("Assign tasks to the remaining direct reports and read their results: {}", missing.join(", "))});
+                        trace.record("message", message.clone())?;
+                        messages.push(message);
+                        continue;
+                    }
                     let pending = pool.pending();
                     if !pending.is_empty() {
                         ensure!(!asked_to_wait, "agent ended with outstanding reports");
@@ -324,6 +395,18 @@ impl Agent {
         observer: &mut (dyn FnMut(Event) + Send),
     ) -> Result<()> {
         let name = call.function.name.as_str();
+        if matches!(name, "edit_file" | "write_file")
+            && let Some(scope) = &self.options.write_scope
+        {
+            let arguments: Value = serde_json::from_str(&call.function.arguments)?;
+            ensure!(
+                arguments["path"]
+                    .as_str()
+                    .is_some_and(|path| Path::new(path) == scope),
+                "writes in this run are limited to {}",
+                scope.display()
+            );
+        }
         if let Some(permissions) = &self.options.permissions {
             let arguments: Value = serde_json::from_str(&call.function.arguments)?;
             let target = arguments["path"].as_str().unwrap_or("");

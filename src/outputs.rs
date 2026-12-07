@@ -171,6 +171,16 @@ impl Store {
         Ok(&self.registry.records[self.index(selector)?])
     }
 
+    pub fn fingerprint(&self, workspace: &Path, relative: &Path) -> Result<String> {
+        let source = self.resolve_source(workspace, relative)?;
+        let bytes = read_bounded(&source, self.config.max_artifact_bytes)?;
+        ensure!(
+            bytes.len() <= self.config.max_artifact_bytes,
+            "artifact exceeds the configured size limit"
+        );
+        Ok(hex(Sha256::digest(bytes)))
+    }
+
     /// Snapshot `relative` from `workspace` as a new artifact revision.
     ///
     /// The workspace file is only read, never modified. Paths must be relative

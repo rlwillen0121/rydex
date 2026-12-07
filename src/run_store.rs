@@ -55,6 +55,8 @@ pub struct Continuation {
     pub endpoint: String,
     pub effort: String,
     pub key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
 }
 
 /// One persisted run record. Serialized as JSON in `runs/<id>/meta.json`.
@@ -71,6 +73,8 @@ pub struct RunRecord {
     pub effort: String,
     #[serde(default)]
     pub key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuation: Option<Continuation>,
     pub created_ms: u64,
@@ -135,6 +139,7 @@ impl RunStore {
                 endpoint: endpoint.into(),
                 effort: effort.into(),
                 key_env: None,
+                connection_id: None,
                 continuation: None,
                 created_ms: now,
                 updated_ms: now,

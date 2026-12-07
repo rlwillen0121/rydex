@@ -25,7 +25,7 @@ Run the same engine headlessly, with editing and a specific test command:
 
 Use `--prompt-file -` for stdin, `--output-format json` for a final run record, or `--output-format stream-json` for live events. Use `tui --inline` for scrollback or `tui --ax-screen-reader` for a line-oriented interface. In the fullscreen terminal, type `/help` to list commands.
 
-Project state defaults to `~/.local/state/rust-agent-harness`. Use `--data-dir` or `HARNESS_DATA_DIR` for a separate state directory outside the checkout. The optional test command runs with the local user's access in the workspace. Named connections use environment variable references for credentials.
+Project state defaults to `~/.local/state/rust-agent-harness`. Use `--data-dir` or `HARNESS_DATA_DIR` for a separate state directory outside the checkout. The optional test command runs with the local user's access in the workspace. Named connections accept environment variable references. To store a credential, initialize `secrets init` and use `connections set-secret --stdin`. macOS uses Keychain by default. An owner-only key file is available through `secrets init --key-file`.
 
 ## Work with a team
 
@@ -34,7 +34,7 @@ Project state defaults to `~/.local/state/rust-agent-harness`. Use `--data-dir` 
 "$harness" exec --team default 'Ask Reviewer to inspect the tests and summarize the result.'
 ```
 
-Read-only reports share the checkout. A write-enabled role uses a managed Git worktree when the parent run permits edits. Inspect its branch with `worktrees diff` and integrate it with `worktrees merge`. Use `--team single` to run one agent.
+Read-only reports share the checkout. A write-enabled role uses a managed Git worktree when the parent run permits edits. Inspect its branch with `worktrees diff` and integrate it with `worktrees merge`. Pass `--snapshot` to commit reviewed uncommitted changes in that managed worktree before the fast-forward. Use `--team single` to run one agent.
 
 ## Status
 

@@ -37,14 +37,18 @@ fn valid_slug(name: &str) -> bool {
 
 fn validate_selector(selector: &str) -> Result<()> {
     ensure!(
-        !selector.is_empty() && !selector.starts_with('-') && !selector.starts_with('/'),
-        "selector must be a plain managed worktree name"
-    );
-    ensure!(
         valid_slug(selector),
         "selector {selector:?} is not a valid managed name; use lowercase letters, digits, and dashes"
     );
     Ok(())
+}
+
+fn resolve_selector<'a>(root: &Path, selector: &'a str) -> Result<&'a str> {
+    let prefix = format!("harness/{}/", project_hash(root));
+    let name = selector.strip_prefix("refs/heads/").unwrap_or(selector);
+    let name = name.strip_prefix(&prefix).unwrap_or(name);
+    validate_selector(name)?;
+    Ok(name)
 }
 
 /// Run git with an explicit argument vector (no shell). Diagnostics stay
@@ -139,7 +143,7 @@ pub fn list(root: &Path) -> Result<Vec<Worktree>> {
     list_parsed(&repo_root(root)?)
 }
 
-pub fn create(root: &Path, data: &Path, name: &str) -> Result<Worktree> {
+pub fn create(root: &Path, data: &Path, name: &str, base: &str) -> Result<Worktree> {
     validate_selector(name)?;
     let root = repo_root(root)?;
     let dir = data.join("worktrees").join(project_hash(&root));
@@ -153,13 +157,13 @@ pub fn create(root: &Path, data: &Path, name: &str) -> Result<Worktree> {
     let branch = format!("harness/{}/{}", project_hash(&root), name);
     let path = path.to_str().context("worktree path is not valid UTF-8")?;
     // New branch from the requested repository HEAD; the branch is retained.
-    git(&root, &["worktree", "add", "-b", &branch, path, "HEAD"])?;
+    git(&root, &["worktree", "add", "-b", &branch, path, base])?;
     find(&root, name)
 }
 
 pub fn diff(root: &Path, selector: &str) -> Result<String> {
-    validate_selector(selector)?;
     let root = repo_root(root)?;
+    let selector = resolve_selector(&root, selector)?;
     let worktree = find(&root, selector)?;
     let branch = worktree
         .branch
@@ -188,27 +192,38 @@ pub fn diff(root: &Path, selector: &str) -> Result<String> {
     ))
 }
 
-pub fn merge(root: &Path, selector: &str) -> Result<String> {
-    validate_selector(selector)?;
+pub fn merge(root: &Path, selector: &str, snapshot: bool) -> Result<String> {
     let root = repo_root(root)?;
+    let selector = resolve_selector(&root, selector)?;
     let worktree = find(&root, selector)?;
     let branch = worktree
         .branch
         .clone()
         .context("managed worktree lost its branch")?;
-    ensure!(
-        is_clean(&worktree.path)?,
-        "source worktree has uncommitted changes"
-    );
+    let _target_lock = crate::tools::Workspace::open(&root, true, Vec::new())?;
+    let _source_lock = crate::tools::Workspace::open(&worktree.path, true, Vec::new())?;
     ensure!(is_clean(&root)?, "repository has uncommitted changes");
-    // Fast-forward only; git rejects anything else. The source branch is kept.
+    git(&root, &["merge-base", "--is-ancestor", "HEAD", &branch])
+        .context("target cannot fast-forward to the worktree")?;
+    if !is_clean(&worktree.path)? {
+        ensure!(
+            snapshot,
+            "source worktree has uncommitted changes; use --snapshot after reviewing the diff"
+        );
+        git(&worktree.path, &["diff", "--check", "HEAD"])?;
+        git(&worktree.path, &["add", "-A", "--", "."])?;
+        git(
+            &worktree.path,
+            &["commit", "-m", &format!("Save report {selector}")],
+        )?;
+    }
     let report = git(&root, &["merge", "--ff-only", &branch])?;
     Ok(report.trim_end().to_string())
 }
 
 pub fn discard(root: &Path, selector: &str) -> Result<()> {
-    validate_selector(selector)?;
     let root = repo_root(root)?;
+    let selector = resolve_selector(&root, selector)?;
     let worktree = find(&root, selector)?;
     let path = worktree
         .path

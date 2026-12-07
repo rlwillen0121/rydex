@@ -61,8 +61,8 @@ enum Command {
     /// Register a project.
     Init {
         folder: Option<PathBuf>,
-        #[arg(long)]
-        name: Option<String>,
+        #[command(flatten)]
+        config: ProjectArgs,
     },
     /// Show the selected project and recent runs.
     Status {
@@ -100,6 +100,12 @@ enum Command {
 
 #[derive(Args, Default)]
 pub struct Exec {
+    #[arg(long)]
+    strict_delegation: bool,
+    #[arg(long, hide = true, requires = "worker_depth")]
+    worker_role: Option<String>,
+    #[arg(long, hide = true, requires = "worker_role", value_parser = clap::value_parser!(u8).range(1..=5))]
+    worker_depth: Option<u8>,
     #[arg(long, value_enum, default_value = "default")]
     team: TeamChoice,
     #[arg(long, conflicts_with = "prompt")]
@@ -136,6 +142,10 @@ pub struct Exec {
     no_auto_continue: bool,
     #[arg(long, value_parser = clap::value_parser!(u64).range(0..=10))]
     max_auto_continues: Option<u64>,
+    #[arg(long, alias = "max-cost")]
+    max_budget: Option<f64>,
+    #[arg(long, requires = "max_budget")]
+    allow_unpriced_budget: bool,
     #[arg(short, long)]
     quiet: bool,
     #[arg(long)]
@@ -220,14 +230,75 @@ enum Projects {
     Create {
         #[arg(long, default_value = ".")]
         folder: PathBuf,
-        #[arg(long)]
-        name: Option<String>,
+        #[command(flatten)]
+        config: ProjectArgs,
+    },
+    Set {
+        selector: Option<String>,
+        #[command(flatten)]
+        config: ProjectArgs,
     },
     Remove {
         selector: String,
         #[arg(short, long)]
         yes: bool,
     },
+}
+
+#[derive(Args, Default)]
+struct ProjectArgs {
+    #[arg(long)]
+    name: Option<String>,
+    #[arg(long, value_enum)]
+    kind: Option<crate::projects::Kind>,
+    #[arg(long)]
+    client: Option<String>,
+    #[arg(long)]
+    brief: Option<String>,
+    #[arg(long)]
+    connection: Option<String>,
+    #[arg(long, value_parser = clap::value_parser!(u64).range(0..=10))]
+    max_auto_continues: Option<u64>,
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=5))]
+    max_depth: Option<u8>,
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=32))]
+    max_concurrent: Option<u64>,
+}
+
+fn configure_project(
+    app: &App,
+    mut project: crate::projects::Project,
+    args: ProjectArgs,
+) -> Result<crate::projects::Project> {
+    let settings = &mut project.settings;
+    if let Some(kind) = args.kind {
+        settings.kind = kind;
+    }
+    if let Some(client) = args.client {
+        settings.client = (!client.is_empty()).then_some(client);
+    }
+    if let Some(brief) = args.brief {
+        settings.brief = (!brief.is_empty()).then_some(brief);
+    }
+    if let Some(connection) = args.connection {
+        settings.connection = if connection == "none" {
+            None
+        } else {
+            let registry = crate::connections::load(&app.data_dir.join("connections.json"))?;
+            registry.get(Some(&connection))?;
+            Some(connection)
+        };
+    }
+    if let Some(max) = args.max_auto_continues {
+        settings.max_auto_continues = Some(max as usize);
+    }
+    if let Some(max) = args.max_depth {
+        settings.max_depth = Some(max);
+    }
+    if let Some(max) = args.max_concurrent {
+        settings.max_concurrent = Some(max as usize);
+    }
+    app.projects.save(project, args.name)
 }
 
 #[derive(Subcommand)]
@@ -240,6 +311,7 @@ enum Settings {
 #[derive(Subcommand)]
 enum Usage {
     Show,
+    Run { run: String },
     Csv,
 }
 
@@ -250,6 +322,8 @@ struct UsageTotals {
     prompt_tokens: u64,
     cached_prompt_tokens: u64,
     completion_tokens: u64,
+    priced_calls: usize,
+    estimated_usd: f64,
 }
 
 pub async fn main() -> Result<()> {
@@ -288,7 +362,7 @@ pub async fn main() -> Result<()> {
             } else {
                 project
             };
-            let workspace = if args.quick {
+            let workspace = if args.quick || args.worker_role.is_some() {
                 std::env::current_dir()?
             } else {
                 workspace
@@ -304,6 +378,9 @@ pub async fn main() -> Result<()> {
                 .unwrap_or_else(|| app.options(workspace));
             options.allow_edits = args.allow_edits;
             options.images = attach_images(&args.images)?;
+            options.max_budget = args.max_budget;
+            options.strict_delegation = args.strict_delegation;
+            options.allow_unpriced_budget = args.allow_unpriced_budget;
             if let Some(seconds) = args.stall_timeout {
                 options.stall_timeout = seconds;
             }
@@ -312,6 +389,7 @@ pub async fn main() -> Result<()> {
             if let Some(base_url) = &args.base_url {
                 if options.base_url != *base_url {
                     options.key_env = None;
+                    options.connection_id = None;
                 }
                 options.base_url.clone_from(base_url);
                 if let Some(model) = &args.model {
@@ -320,11 +398,18 @@ pub async fn main() -> Result<()> {
             } else if previous.is_none() || args.connection.is_some() {
                 app.use_connection(
                     &mut options,
-                    args.connection.as_deref(),
+                    args.connection.as_deref().or_else(|| {
+                        project
+                            .as_ref()
+                            .and_then(|p| p.settings.connection.as_deref())
+                    }),
                     args.model.as_deref(),
                 )?;
             } else if let Some(model) = &args.model {
                 options.model.clone_from(model);
+            }
+            if let Some(maximum) = project.as_ref().and_then(|p| p.settings.max_auto_continues) {
+                options.auto_continues = maximum;
             }
             if args.no_auto_continue {
                 options.auto_continues = 0;
@@ -341,7 +426,12 @@ pub async fn main() -> Result<()> {
                 options.completion_budget = budget;
             }
             if matches!(args.team, TeamChoice::Default) {
-                app.use_team(&mut options, project.as_ref())?;
+                app.use_role(
+                    &mut options,
+                    project.as_ref(),
+                    args.worker_role.as_deref(),
+                    args.worker_depth.unwrap_or_default(),
+                )?;
             }
             app.use_mcp(&mut options, project.as_ref())?;
             let prompt = read_prompt(args.prompt.as_deref(), args.prompt_file.as_deref())?;
@@ -371,7 +461,13 @@ pub async fn main() -> Result<()> {
                 .map(|run| app.options_for_run(run))
                 .unwrap_or_else(|| app.options(workspace));
             if saved.is_none() {
-                app.use_connection(&mut options, None, None)?;
+                app.use_connection(
+                    &mut options,
+                    project
+                        .as_ref()
+                        .and_then(|p| p.settings.connection.as_deref()),
+                    None,
+                )?;
             }
             options.allow_edits = args.allow_edits;
             options.check = parse_check(args.check.as_deref())?;
@@ -513,6 +609,7 @@ pub async fn main() -> Result<()> {
                         endpoint: options.base_url.clone(),
                         effort: options.effort.clone(),
                         key_env: options.key_env,
+                        connection_id: options.connection_id,
                     });
                     app.runs.save(&run)?;
                 }
@@ -522,11 +619,11 @@ pub async fn main() -> Result<()> {
                 )?;
             }
         },
-        Command::Init { folder, name } => {
+        Command::Init { folder, config } => {
             let project = app
                 .projects
-                .add(&folder.unwrap_or(workspace), name.as_deref())?;
-            output(format, &project)?;
+                .add(&folder.unwrap_or(workspace), config.name.as_deref())?;
+            output(format, &configure_project(&app, project, config)?)?;
         }
         Command::Projects { action } => match action {
             Projects::List => {
@@ -539,8 +636,15 @@ pub async fn main() -> Result<()> {
                     output(format, &projects)?;
                 }
             }
-            Projects::Create { folder, name } => {
-                output(format, &app.projects.add(&folder, name.as_deref())?)?
+            Projects::Create { folder, config } => {
+                let project = app.projects.add(&folder, config.name.as_deref())?;
+                output(format, &configure_project(&app, project, config)?)?;
+            }
+            Projects::Set { selector, config } => {
+                let project = app
+                    .project(selector.as_deref().or(cli.project.as_deref()))?
+                    .context("no registered project")?;
+                output(format, &configure_project(&app, project, config)?)?;
             }
             Projects::Show { selector } | Projects::Check { selector } => {
                 let project = app
@@ -569,13 +673,23 @@ pub async fn main() -> Result<()> {
             }
         },
         Command::Usage { action } => {
-            let runs = filtered_runs(&app, project_filter, false)?;
+            let runs = if let Some(Usage::Run { run }) = &action {
+                vec![app.pick_run(Some(run), project_filter)?]
+            } else {
+                filtered_runs(&app, project_filter, false)?
+            };
             let mut totals = UsageTotals {
                 runs: runs.len(),
                 ..Default::default()
             };
             for run in &runs {
                 for row in trace_rows(&app, run)? {
+                    if row["event"] == "usage_cost"
+                        && let Some(cost) = row["data"]["estimated_usd"].as_f64()
+                    {
+                        totals.priced_calls += 1;
+                        totals.estimated_usd += cost;
+                    }
                     if row["event"] != "request_end" {
                         continue;
                     }
@@ -590,12 +704,14 @@ pub async fn main() -> Result<()> {
             }
             if matches!(action, Some(Usage::Csv)) {
                 println!(
-                    "runs,calls,prompt_tokens,cached_prompt_tokens,completion_tokens\n{},{},{},{},{}",
+                    "runs,calls,prompt_tokens,cached_prompt_tokens,completion_tokens,priced_calls,estimated_usd\n{},{},{},{},{},{},{}",
                     totals.runs,
                     totals.calls,
                     totals.prompt_tokens,
                     totals.cached_prompt_tokens,
-                    totals.completion_tokens
+                    totals.completion_tokens,
+                    totals.priced_calls,
+                    totals.estimated_usd
                 );
             } else {
                 output(format, &totals)?;

@@ -92,14 +92,15 @@ impl Connection {
         })
     }
 
-    /// Reads the API key name from the environment; only names are ever stored, never secrets.
-    pub fn key(&self) -> Result<Option<String>> {
+    pub fn key(&self, data: &Path) -> Result<Option<String>> {
         match &self.key_env {
             Some(name) => {
                 validate_key_env(name)?;
-                Ok(std::env::var(name).ok())
+                Ok(Some(std::env::var(name).map_err(|_| {
+                    anyhow::anyhow!("set credential variable {name}")
+                })?))
             }
-            None => Ok(None),
+            None => crate::vault::Vault::new(data).connection_key(&self.id, &self.base_url),
         }
     }
 

@@ -1,3 +1,4 @@
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -63,6 +64,8 @@ pub enum Worktrees {
     },
     Merge {
         branch: String,
+        #[arg(long)]
+        snapshot: bool,
     },
     Discard {
         branch: String,
@@ -100,8 +103,12 @@ pub enum Connections {
     },
     SetSecret {
         id: String,
+        #[arg(long, conflicts_with_all = ["stdin", "clear"])]
+        from_env: Option<String>,
+        #[arg(long, conflicts_with = "clear")]
+        stdin: bool,
         #[arg(long)]
-        from_env: String,
+        clear: bool,
     },
     Tier {
         id: String,
@@ -120,6 +127,17 @@ pub enum Connections {
 
 #[derive(Subcommand)]
 pub enum Models {
+    Prices {
+        model: Option<String>,
+        #[arg(long)]
+        connection: Option<String>,
+        #[arg(long, requires_all = ["model","output"])]
+        input: Option<f64>,
+        #[arg(long, requires = "input")]
+        cached: Option<f64>,
+        #[arg(long, requires = "input")]
+        output: Option<f64>,
+    },
     List {
         #[arg(long)]
         connection: Option<String>,
@@ -221,6 +239,7 @@ pub enum Templates {
 pub enum Org {
     #[command(flatten)]
     Workflow(crate::org::Workflow),
+    Tune(crate::tuning::Tune),
     Show,
     Export,
     Import {
@@ -327,9 +346,10 @@ impl Admin {
         match self {
             Self::Worktrees { command } => match command {
                 Worktrees::List => output(format, &worktrees::list(root)?)?,
-                Worktrees::Create { branch } => {
-                    output(format, &worktrees::create(root, &app.data_dir, &branch)?)?
-                }
+                Worktrees::Create { branch } => output(
+                    format,
+                    &worktrees::create(root, &app.data_dir, &branch, "HEAD")?,
+                )?,
                 Worktrees::Diff { branch } => {
                     let diff = worktrees::diff(root, &branch)?;
                     if format == Format::Text {
@@ -338,7 +358,9 @@ impl Admin {
                         output(format, &json!({"diff":diff}))?;
                     }
                 }
-                Worktrees::Merge { branch } => output(format, &worktrees::merge(root, &branch)?)?,
+                Worktrees::Merge { branch, snapshot } => {
+                    output(format, &worktrees::merge(root, &branch, snapshot)?)?
+                }
                 Worktrees::Discard { branch, yes } => {
                     confirmed(yes)?;
                     worktrees::discard(root, &branch)?;
@@ -354,7 +376,8 @@ impl Admin {
                 let selection = match &command {
                     Models::List { connection }
                     | Models::Refresh { connection }
-                    | Models::Resolve { connection, .. } => connection.as_deref(),
+                    | Models::Resolve { connection, .. }
+                    | Models::Prices { connection, .. } => connection.as_deref(),
                 };
                 let connection = if selection.is_some() || registry.default.is_some() {
                     registry.get(selection)?.clone()
@@ -369,8 +392,45 @@ impl Admin {
                     )?
                 };
                 match command {
+                    Models::Prices {
+                        model,
+                        input,
+                        cached,
+                        output: completion,
+                        ..
+                    } => {
+                        let model = model.as_deref().map(|name| connection.resolve(Some(name)));
+                        if let Some(input) = input {
+                            let model = model.clone().context("choose a model")?;
+                            crate::prices::set(
+                                &app.data_dir,
+                                crate::prices::Entry {
+                                    endpoint: connection.base_url.clone(),
+                                    model,
+                                    rate: crate::prices::Rate {
+                                        input_per_million: input,
+                                        cached_per_million: cached.unwrap_or(input),
+                                        output_per_million: completion
+                                            .context("provide --output")?,
+                                    },
+                                },
+                            )?;
+                        }
+                        let prices = crate::prices::load(&app.data_dir)?
+                            .into_iter()
+                            .filter(|entry| {
+                                model.as_ref().is_none_or(|name| {
+                                    name == &entry.model && entry.endpoint == connection.base_url
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        output(format, &prices)?;
+                    }
                     Models::List { .. } | Models::Refresh { .. } => {
-                        output(format, &route(&connection)?.available().await?)?;
+                        output(
+                            format,
+                            &route(&app.data_dir, &connection)?.available().await?,
+                        )?;
                     }
                     Models::Resolve { model, .. } => output(
                         format,
@@ -384,6 +444,7 @@ impl Admin {
                 let mut chart = team::load(&app.data_dir, &project.id)?;
                 match command {
                     Org::Show | Org::Export => output(format, &chart)?,
+                    Org::Tune(args) => crate::tuning::run(app, project, args, format)?,
                     Org::Workflow(action) => crate::org::run(app, project, action, format).await?,
                     Org::Import { file, mode, yes } => {
                         confirmed(yes)?;
@@ -412,7 +473,7 @@ async fn connection_command(app: &App, command: Connections, format: Format) -> 
         Connections::Show { id } => output(format, registry.get(id.as_deref())?)?,
         Connections::Test { id } => {
             let connection = registry.get(id.as_deref())?;
-            let models = route(connection)?.available().await?;
+            let models = route(&app.data_dir, connection)?.available().await?;
             let advertised = models.iter().any(|model| model == &connection.model);
             output(
                 format,
@@ -441,12 +502,29 @@ async fn connection_command(app: &App, command: Connections, format: Format) -> 
             connections::save(&path, &registry)?;
             output(format, &registry.default)?;
         }
-        Connections::SetSecret { id, from_env } => {
+        Connections::SetSecret {
+            id,
+            from_env,
+            stdin,
+            clear,
+        } => {
             let mut connection = registry.get(Some(&id))?.clone();
-            connection.key_env = Some(from_env);
+            let secret = if let Some(name) = from_env {
+                Some(std::env::var(name).context("credential variable is unavailable")?)
+            } else if stdin {
+                let mut value = String::new();
+                std::io::stdin().take(32770).read_to_string(&mut value)?;
+                Some(value.trim_end_matches(['\r', '\n']).to_owned())
+            } else {
+                ensure!(clear, "use --from-env, --stdin, or --clear");
+                None
+            };
+            let vault = crate::vault::Vault::new(&app.data_dir);
+            vault.set_connection(&id, connection.base_url.clone(), secret)?;
+            connection.key_env = None;
             registry.upsert(connection)?;
             connections::save(&path, &registry)?;
-            output(format, registry.get(Some(&id))?)?;
+            output(format, &json!({"id":id,"stored":!clear}))?;
         }
         Connections::Tier {
             id,
@@ -478,12 +556,12 @@ async fn connection_command(app: &App, command: Connections, format: Format) -> 
     Ok(())
 }
 
-fn route(connection: &Connection) -> Result<Model> {
+fn route(data: &Path, connection: &Connection) -> Result<Model> {
     Model::new(
         &connection.base_url,
         connection.model.clone(),
         connection.effort.clone(),
-        connection.key()?,
+        connection.key(data)?,
     )
 }
 

@@ -30,6 +30,7 @@ struct Display {
     rows: Vec<(String, String)>,
     plan: Vec<PlanStep>,
     composer: String,
+    cursor: usize,
     status: String,
     scroll_back: usize,
     current_answer: Option<usize>,
@@ -41,6 +42,7 @@ impl Display {
             rows: Vec::new(),
             plan: Vec::new(),
             composer: String::new(),
+            cursor: 0,
             status: "ready".into(),
             scroll_back: 0,
             current_answer: None,
@@ -59,6 +61,26 @@ impl Display {
 
     fn push(&mut self, label: &str, text: impl Into<String>) {
         self.rows.push((label.to_owned(), text.into()));
+    }
+
+    fn insert(&mut self, text: &str) {
+        self.composer.insert_str(self.cursor, text);
+        self.cursor += text.len();
+    }
+
+    fn previous(&self) -> usize {
+        self.composer[..self.cursor]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(index, _)| index)
+    }
+
+    fn next(&self) -> usize {
+        self.cursor
+            + self.composer[self.cursor..]
+                .chars()
+                .next()
+                .map_or(0, char::len_utf8)
     }
 
     fn apply(&mut self, event: Event) {
@@ -170,13 +192,12 @@ pub async fn open(
                     roster.extend(display.plan.iter().map(|step| Entry { label: step.status.label(), text: &step.task }));
                 }
                 terminal.draw(|frame| {
-                    let visible = (usize::from(frame.area().height).saturating_sub(6) / 2).max(1);
-                    let scroll = transcript.len().saturating_sub(visible.saturating_add(display.scroll_back));
-                    let composer = format!("{}{}", display.composer, if plain { "_" } else { "▏" });
+                    let mut composer = display.composer.clone();
+                    composer.insert_str(display.cursor, if plain { "_" } else { "▏" });
                     draw(frame, &View {
                         project: &project, model: &options.model, effort: &options.effort,
                         status: &display.status, prompt: &composer, transcript: &transcript,
-                        roster: &roster, scroll: scroll.min(usize::from(u16::MAX)) as u16, plain,
+                        roster: &roster, scroll: display.scroll_back.min(usize::from(u16::MAX)) as u16, plain,
                     });
                 })?;
                 dirty = false;
@@ -189,7 +210,7 @@ pub async fn open(
                 };
                 match input? {
                     Input::Resize(_, _) => dirty = true,
-                    Input::Paste(text) => { display.composer.push_str(&text); dirty = true; }
+                    Input::Paste(text) => { display.insert(&text); dirty = true; }
                     Input::Key(key) if key.kind == KeyEventKind::Press => {
                         dirty = true;
                         match key.code {
@@ -198,7 +219,7 @@ pub async fn open(
                                 stop(&mut cancel);
                             }
                             KeyCode::Esc if busy => { stop(&mut cancel); display.status = "stopping".into(); }
-                            KeyCode::Esc => display.composer.clear(),
+                            KeyCode::Esc => { display.composer.clear(); display.cursor = 0; }
                             KeyCode::Char('y' | 'n') if approval.is_some() => {
                                 if let Some(reply) = approval.take() {
                                     let _ = reply.send(key.code == KeyCode::Char('y'));
@@ -206,16 +227,29 @@ pub async fn open(
                                 display.status = "working".into();
                             }
                             KeyCode::Char(ch) if key.modifiers.intersection(KeyModifiers::CONTROL | KeyModifiers::ALT).is_empty() =>
-                                display.composer.push(ch),
-                            KeyCode::Backspace => { display.composer.pop(); }
-                            KeyCode::PageUp => { display.scroll_back = (display.scroll_back + 3).min(display.rows.len()); }
-                            KeyCode::PageDown => display.scroll_back = display.scroll_back.saturating_sub(3),
-                            KeyCode::End => display.scroll_back = 0,
+                                display.insert(ch.encode_utf8(&mut [0; 4])),
+                            KeyCode::Backspace => {
+                                let previous = display.previous();
+                                display.composer.replace_range(previous..display.cursor, "");
+                                display.cursor = previous;
+                            }
+                            KeyCode::Delete => {
+                                let next = display.next();
+                                display.composer.replace_range(display.cursor..next, "");
+                            }
+                            KeyCode::Left => display.cursor = display.previous(),
+                            KeyCode::Right => display.cursor = display.next(),
+                            KeyCode::Home => display.cursor = 0,
+                            KeyCode::PageUp => display.scroll_back = display.scroll_back.saturating_add(5),
+                            KeyCode::PageDown => display.scroll_back = display.scroll_back.saturating_sub(5),
+                            KeyCode::End if key.modifiers.contains(KeyModifiers::CONTROL) => display.scroll_back = 0,
+                            KeyCode::End => display.cursor = display.composer.len(),
                             KeyCode::Enter if key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
-                                display.composer.push('\n'),
+                                display.insert("\n"),
                             KeyCode::Enter if !busy && !display.composer.trim().is_empty() => {
                                 display.scroll_back = 0;
                                 let prompt = std::mem::take(&mut display.composer);
+                                display.cursor = 0;
                                 if prompt.starts_with('/') {
                                     match command(&app, &mut options, &prompt, &mut history, &mut display) {
                                         Ok(exit) => quit = exit,
@@ -321,6 +355,7 @@ fn command(
             options.base_url = route.base_url;
             options.effort = route.effort;
             options.key_env = route.key_env;
+            options.connection_id = route.connection_id;
             *display = Display::new(Some(&run));
         }
         "/team" => {

@@ -121,15 +121,22 @@ impl App {
             model: std::env::var("HARNESS_MODEL").unwrap_or_else(|_| self.settings.model.clone()),
             effort: self.settings.effort.clone(),
             key_env: None,
+            connection_id: None,
+            data_dir: Some(self.data_dir.clone()),
             team: None,
+            role_slug: None,
+            strict_delegation: false,
             instructions: String::new(),
             permissions: None,
             mcp: Vec::new(),
             interactive: false,
             images: Vec::new(),
             stall_timeout: 60,
+            max_budget: None,
+            allow_unpriced_budget: false,
             auto_continues: 3,
             allow_edits: false,
+            write_scope: None,
             check: Vec::new(),
             max_turns: self.settings.max_turns,
             seconds: self.settings.seconds,
@@ -191,11 +198,13 @@ impl App {
         options.model = run.model.clone();
         options.effort = run.effort.clone();
         options.key_env.clone_from(&run.key_env);
+        options.connection_id.clone_from(&run.connection_id);
         if let Some(route) = &run.continuation {
             options.base_url.clone_from(&route.endpoint);
             options.model.clone_from(&route.model);
             options.effort.clone_from(&route.effort);
             options.key_env.clone_from(&route.key_env);
+            options.connection_id.clone_from(&route.connection_id);
         }
         options
     }
@@ -213,6 +222,7 @@ impl App {
             options.model = connection.resolve(model);
             options.effort.clone_from(&connection.effort);
             options.key_env.clone_from(&connection.key_env);
+            options.connection_id = Some(connection.id.clone());
         } else if let Some(model) = model {
             options.model = model.to_owned();
         }
@@ -220,11 +230,27 @@ impl App {
     }
 
     pub fn use_team(&self, options: &mut Options, project: Option<&Project>) -> Result<()> {
+        self.use_role(options, project, None, 0)
+    }
+
+    pub fn use_role(
+        &self,
+        options: &mut Options,
+        project: Option<&Project>,
+        role: Option<&str>,
+        depth: u8,
+    ) -> Result<()> {
         if let Some(project) = project {
             let team = crate::team::load(&self.data_dir, &project.id)?;
-            let plan =
-                crate::workers::Plan::from_team(self.data_dir.clone(), project.id.clone(), &team)?;
+            let plan = crate::workers::Plan::from_team(
+                self.data_dir.clone(),
+                project,
+                &team,
+                role,
+                depth,
+            )?;
             options.instructions = plan.lead_instructions.clone();
+            options.role_slug = Some(plan.lead_slug.clone());
             if !plan.roles.is_empty() {
                 options.team = Some(plan);
             }
@@ -257,10 +283,7 @@ impl App {
                 .as_ref()
                 .is_none_or(|policy| policy.mode != crate::permissions::Mode::Plan)
         {
-            let role = options
-                .team
-                .as_ref()
-                .map_or("assistant", |plan| plan.lead_slug.as_str());
+            let role = options.role_slug.as_deref().unwrap_or("assistant");
             options.mcp = crate::mcp::Registry::load(&self.data_dir, Some(&project.id))?
                 .entries
                 .into_iter()
@@ -332,6 +355,11 @@ impl App {
             &options.base_url,
             &options.effort,
         )?;
+        if options.key_env.is_some() || options.connection_id.is_some() {
+            record.key_env.clone_from(&options.key_env);
+            record.connection_id.clone_from(&options.connection_id);
+            self.runs.save(&record)?;
+        }
         let trace = self.runs.trace_path(&record.id)?;
         if !history.is_empty() {
             state::write(
@@ -345,7 +373,6 @@ impl App {
             () = stop => None,
         };
         record.updated_ms = now_ms();
-        record.key_env = options.key_env;
         match result {
             Some(Ok(response)) => {
                 match state::write(

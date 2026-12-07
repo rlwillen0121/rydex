@@ -236,6 +236,14 @@ pub enum SkillLibrary {
 
 #[derive(Subcommand)]
 pub enum Outputs {
+    Revise {
+        output: String,
+        instruction: String,
+        #[arg(long, conflicts_with = "new")]
+        run: Option<String>,
+        #[arg(long)]
+        new: bool,
+    },
     List {
         #[arg(long)]
         run: Option<String>,
@@ -276,6 +284,24 @@ pub enum Kit {
 
 #[derive(Subcommand)]
 pub enum Secrets {
+    Init {
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+        #[arg(long, requires = "key_file")]
+        import: bool,
+    },
+    Reset {
+        #[arg(short, long)]
+        yes: bool,
+    },
+    Undelete {
+        key: String,
+    },
+    KeepRemoved {
+        keys: Vec<String>,
+        #[arg(short, long)]
+        yes: bool,
+    },
     Status {
         #[arg(long)]
         probe: bool,
@@ -313,35 +339,41 @@ impl Library {
             Self::Mcp { command } => {
                 mcp_commands(app, Some(&required(project)?.id), command, format).await?
             }
-            Self::Outputs { command } => outputs_command(
-                app,
-                required(project)?,
-                command.unwrap_or(Outputs::List { run: None }),
-                format,
-            )?,
-            Self::Kit { command } => kit(app, command, format)?,
-            Self::Secrets {
-                command: Secrets::Status { probe },
-            } => {
-                let routes = crate::connections::load(&app.data_dir.join("connections.json"))?;
-                let bindings = routes
-                    .entries
-                    .into_iter()
-                    .filter_map(|route| {
-                        route.key_env.map(|key| {
-                            let supplied = if probe {
-                                Some(std::env::var_os(&key).is_some_and(|value| !value.is_empty()))
-                            } else {
-                                None
-                            };
-                            json!({"connection":route.id,"variable":key,"supplied":supplied})
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                output(
+            Self::Outputs { command } => {
+                outputs_command(
+                    app,
+                    required(project)?,
+                    command.unwrap_or(Outputs::List { run: None }),
                     format,
-                    &json!({"credential_source":"environment","bindings":bindings}),
-                )?;
+                )
+                .await?
+            }
+            Self::Kit { command } => kit(app, command, format)?,
+            Self::Secrets { command } => {
+                let vault = crate::vault::Vault::new(&app.data_dir);
+                match command {
+                    Secrets::Status { probe } => output(format, &vault.status(probe)?)?,
+                    Secrets::Init { key_file, import } => {
+                        output(format, &vault.init(key_file, import)?)?
+                    }
+                    Secrets::Reset { yes } => {
+                        ensure!(
+                            yes,
+                            "use --yes to move active credentials to the removed vault"
+                        );
+                        vault.reset()?;
+                        output(format, &vault.status(true)?)?;
+                    }
+                    Secrets::Undelete { key } => {
+                        vault.undelete(&key)?;
+                        output(format, &vault.status(true)?)?;
+                    }
+                    Secrets::KeepRemoved { keys, yes } => {
+                        ensure!(yes, "use --yes to discard removed credentials");
+                        vault.purge_removed(&keys)?;
+                        output(format, &vault.status(true)?)?;
+                    }
+                }
             }
         }
         Ok(())
@@ -462,6 +494,7 @@ async fn mcp_commands(
                 .context("unknown MCP server")?
                 .enabled = true;
             registry.save(&app.data_dir, project)?;
+            output(format, &json!({"server":name,"updated":true}))?;
         }
         Mcp::Disable { name } => {
             registry
@@ -469,6 +502,7 @@ async fn mcp_commands(
                 .context("unknown MCP server")?
                 .enabled = false;
             registry.save(&app.data_dir, project)?;
+            output(format, &json!({"server":name,"updated":true}))?;
         }
         Mcp::Update {
             name,
@@ -478,6 +512,7 @@ async fn mcp_commands(
             registry.get_mut(&name).context("unknown MCP server")?.roles =
                 if all_roles { Vec::new() } else { roles };
             registry.save(&app.data_dir, project)?;
+            output(format, &json!({"server":name,"updated":true}))?;
         }
         Mcp::SetSecret {
             name,
@@ -621,9 +656,85 @@ fn body(file: Option<PathBuf>, text: Option<String>) -> Result<Option<String>> {
     })
 }
 
-fn outputs_command(app: &App, project: &Project, command: Outputs, format: Format) -> Result<()> {
+async fn outputs_command(
+    app: &App,
+    project: &Project,
+    command: Outputs,
+    format: Format,
+) -> Result<()> {
     let mut store = outputs::Store::open(&app.data_dir, &project.id)?;
     match command {
+        Outputs::Revise {
+            output: selector,
+            instruction,
+            run,
+            new,
+        } => {
+            ensure!(
+                !instruction.trim().is_empty(),
+                "provide a revision instruction"
+            );
+            let initial = store.find(&selector)?.clone();
+            let prior = initial
+                .versions
+                .last()
+                .context("artifact has no current version")?;
+            let path = PathBuf::from(&initial.relative_path);
+            ensure!(
+                store.fingerprint(&project.path, &path)? == prior.sha256,
+                "the workspace file changed since registration"
+            );
+            let previous = if let Some(id) = &run {
+                Some(app.pick_run(Some(id), Some(&project.path))?)
+            } else if !new {
+                app.pick_run(Some(&prior.run), Some(&project.path)).ok()
+            } else {
+                None
+            };
+            let mut options = if let Some(run) = &previous {
+                app.options_for_run(run)
+            } else {
+                let mut options = app.options(project.path.clone());
+                app.use_connection(&mut options, project.settings.connection.as_deref(), None)?;
+                options
+            };
+            options.allow_edits = true;
+            options.write_scope = Some(path.clone());
+            app.use_permissions(&mut options, Some(project), None)?;
+            let history = previous
+                .as_ref()
+                .map(|run| app.history(run))
+                .transpose()?
+                .unwrap_or_default();
+            let prompt = format!(
+                "Revise the existing file {} according to this request. Read the file and apply the change there. Request: {instruction}",
+                path.display()
+            );
+            let run = app
+                .execute(
+                    options,
+                    prompt,
+                    history,
+                    async {
+                        let _ = tokio::signal::ctrl_c().await;
+                    },
+                    &mut |_| {},
+                )
+                .await?;
+            ensure!(
+                run.status == crate::run_store::RunStatus::Completed,
+                "revision run {} ended with {}",
+                run.id,
+                run.error.as_deref().unwrap_or("no final answer")
+            );
+            store = outputs::Store::open(&app.data_dir, &project.id)?;
+            ensure!(
+                store.fingerprint(&project.path, &path)? != prior.sha256,
+                "revision run {} left the file unchanged",
+                run.id
+            );
+            output(format, &store.register(&project.path, &path, &run.id)?)?;
+        }
         Outputs::List { run } => output(
             format,
             &store
