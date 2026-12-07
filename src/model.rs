@@ -180,6 +180,16 @@ pub struct Model {
 
 impl Model {
     pub fn new(base: &str, name: String, effort: String, key: Option<String>) -> Result<Self> {
+        Self::with_read_timeout(base, name, effort, key, Duration::from_secs(60))
+    }
+
+    pub fn with_read_timeout(
+        base: &str,
+        name: String,
+        effort: String,
+        key: Option<String>,
+        idle: Duration,
+    ) -> Result<Self> {
         let mut endpoint = Url::parse(base).context("parse model endpoint")?;
         ensure!(
             endpoint.username().is_empty()
@@ -202,6 +212,7 @@ impl Model {
         ));
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(5))
+            .read_timeout(idle)
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()?;
@@ -214,6 +225,33 @@ impl Model {
         })
     }
 
+    pub async fn available(&self) -> Result<Vec<String>> {
+        let mut url = self.endpoint.clone();
+        let path = url
+            .path()
+            .strip_suffix("/chat/completions")
+            .context("invalid model path")?;
+        url.set_path(&format!("{path}/models"));
+        let mut request = self.client.get(url).timeout(Duration::from_secs(8));
+        if let Some(key) = &self.key {
+            request = request.bearer_auth(key);
+        }
+        let response = request.send().await.context("request model list")?;
+        ensure!(
+            response.status().is_success(),
+            "model endpoint returned HTTP {}",
+            response.status()
+        );
+        let body: Value = response.json().await?;
+        let models = body["data"]
+            .as_array()
+            .context("response has no model list")?;
+        Ok(models
+            .iter()
+            .filter_map(|item| item["id"].as_str().map(str::to_owned))
+            .collect())
+    }
+
     pub async fn complete(
         &self,
         messages: &[Value],
@@ -221,13 +259,17 @@ impl Model {
         max_tokens: u32,
         turn_id: usize,
         trace: &mut Trace,
+        on_text: &mut (dyn FnMut(&str) + Send),
     ) -> Result<Turn> {
-        let payload = json!({
+        let mut payload = json!({
             "model": self.name, "reasoning_effort": self.effort,
-            "messages": messages, "tools": tools, "stream": true,
+            "messages": messages, "stream": true,
             "stream_options": {"include_usage":true},
             "temperature": 0, "max_tokens": max_tokens,
         });
+        if !tools.is_empty() {
+            payload["tools"] = json!(tools);
+        }
         let mut request = self.client.post(self.endpoint.clone()).json(&payload);
         if let Some(key) = &self.key {
             request = request.bearer_auth(key);
@@ -253,8 +295,11 @@ impl Model {
                     done = true;
                     break 'stream;
                 }
-                let activity =
-                    turn.accept(serde_json::from_slice(&event).context("decode SSE event")?)?;
+                let chunk: Value = serde_json::from_slice(&event).context("decode SSE event")?;
+                if let Some(text) = chunk["choices"][0]["delta"]["content"].as_str() {
+                    on_text(text);
+                }
+                let activity = turn.accept(chunk)?;
                 if first && activity {
                     trace.record("first_delta", json!({"turn":turn_id}))?;
                     first = false;

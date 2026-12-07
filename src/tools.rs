@@ -40,8 +40,23 @@ struct PathArgs {
 #[serde(deny_unknown_fields)]
 struct EditArgs {
     path: String,
+    old: Option<String>,
+    new: Option<String>,
+    edits: Option<Vec<Replacement>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Replacement {
     old: String,
     new: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriteArgs {
+    path: String,
+    content: String,
 }
 
 impl Workspace {
@@ -83,9 +98,20 @@ impl Workspace {
         if self.allow_edits {
             tools.push(definition(
                 "edit_file",
-                "Replace one unique exact substring in an existing workspace file.",
-                json!({"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}}),
-                &["path", "old", "new"],
+                "Apply exact replacements atomically. Use short unique strings copied from read_file. Batch changes to one file in edits.",
+                json!({
+                    "path":{"type":"string"},
+                    "edits":{"type":"array","items":{"type":"object","properties":{
+                        "old":{"type":"string"},"new":{"type":"string"}
+                    },"required":["old","new"],"additionalProperties":false}}
+                }),
+                &["path", "edits"],
+            ));
+            tools.push(definition(
+                "write_file",
+                "Create a new UTF-8 file at an unused workspace path.",
+                json!({"path":{"type":"string"},"content":{"type":"string"}}),
+                &["path", "content"],
             ));
         }
         if !self.check.is_empty() {
@@ -120,6 +146,10 @@ impl Workspace {
             "edit_file" if self.allow_edits => {
                 let args: EditArgs = serde_json::from_str(encoded)?;
                 self.edit(args, id, trace)
+            }
+            "write_file" if self.allow_edits => {
+                let args: WriteArgs = serde_json::from_str(encoded)?;
+                self.write_new(args)
             }
             "run_check" if !self.check.is_empty() => {
                 let args: Value = serde_json::from_str(encoded)?;
@@ -196,7 +226,16 @@ impl Workspace {
     fn edit(&self, args: EditArgs, id: &str, trace: &mut Trace) -> Result<Value> {
         let (directory, name) = self.parent(Path::new(&args.path))?;
         let (original, mode) = read_regular(&directory, name)?;
-        let replacement = replace_unique(&original, &args.old, &args.new)?;
+        let edits = match (args.edits, args.old, args.new) {
+            (Some(edits), None, None) if (1..=32).contains(&edits.len()) => edits,
+            (None, Some(old), Some(new)) => vec![Replacement { old, new }],
+            _ => bail!("provide 1 to 32 replacements in edits"),
+        };
+        let mut replacement = original.clone();
+        for (index, edit) in edits.into_iter().enumerate() {
+            replacement = replace_unique(&replacement, &edit.old, &edit.new)
+                .with_context(|| format!("replacement {}", index + 1))?;
+        }
         ensure!(
             replacement.len() <= FILE_LIMIT,
             "edited file exceeds 64 KiB"
@@ -204,32 +243,53 @@ impl Workspace {
         trace.record("edit_preimage", json!({
             "id":id, "path":args.path, "sha256":format!("{:x}", Sha256::digest(original.as_bytes())),
         }))?;
+        self.stage(&directory, replacement.as_bytes(), mode, |temp| {
+            ensure!(
+                read_regular(&directory, name)?.0 == original,
+                "file changed during edit"
+            );
+            fs::renameat(&directory, temp, &directory, name)?;
+            Ok(())
+        })?;
+        Ok(json!({"path":args.path,"edited":true}))
+    }
+
+    fn write_new(&self, args: WriteArgs) -> Result<Value> {
+        ensure!(args.content.len() <= FILE_LIMIT, "new file exceeds 64 KiB");
+        let (directory, name) = self.parent(Path::new(&args.path))?;
+        self.stage(&directory, args.content.as_bytes(), 0o600, |temp| {
+            fs::linkat(&directory, temp, &directory, name, AtFlags::empty())
+                .context("publish new file at an unused path")?;
+            Ok(())
+        })?;
+        Ok(json!({"path":args.path,"created":true}))
+    }
+
+    fn stage(
+        &self,
+        directory: &File,
+        bytes: &[u8],
+        mode: u32,
+        publish: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<()> {
         let temp = format!(
             ".agent-edit-{}-{}",
             std::process::id(),
             FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
         );
         let mut staged = File::from(fs::openat(
-            &directory,
+            directory,
             temp.as_str(),
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
             Mode::RUSR | Mode::WUSR,
         )?);
         let result = (|| -> Result<()> {
-            staged.write_all(replacement.as_bytes())?;
+            staged.write_all(bytes)?;
             staged.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))?;
-            ensure!(
-                read_regular(&directory, name)?.0 == original,
-                "file changed during edit"
-            );
-            fs::renameat(&directory, temp.as_str(), &directory, name)?;
-            Ok(())
+            publish(&temp)
         })();
-        if result.is_err() {
-            let _ = fs::unlinkat(&directory, temp.as_str(), AtFlags::empty());
-        }
-        result?;
-        Ok(json!({"path":args.path,"edited":true}))
+        let _ = fs::unlinkat(directory, temp.as_str(), AtFlags::empty());
+        result
     }
 
     async fn run_check(&self) -> Result<Value> {
