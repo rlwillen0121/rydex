@@ -36,7 +36,7 @@ enum TeamChoice {
 }
 
 #[derive(Parser)]
-#[command(version, about = "A lightweight Rust coding workspace")]
+#[command(version, about = "Toolrest, a lightweight Rust coding workspace")]
 struct Cli {
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,

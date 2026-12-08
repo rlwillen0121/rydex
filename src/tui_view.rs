@@ -1,6 +1,12 @@
 //! Render the terminal workspace from an immutable view of the session.
 
+mod composer;
+mod transcript;
+
 use std::path::Path;
+
+use crate::tui::session_menu::SessionMenu;
+use composer::Composer;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
@@ -13,6 +19,30 @@ pub struct Entry<'a> {
     pub text: &'a str,
 }
 
+pub struct TeamView<'a> {
+    pub roles: &'a [Entry<'a>],
+    pub selected: usize,
+    pub details: &'a str,
+    pub scroll: u16,
+    pub delegated: bool,
+}
+
+pub enum PanelView<'a> {
+    Team(TeamView<'a>),
+    Sessions(&'a SessionMenu),
+    Info {
+        title: &'a str,
+        text: &'a str,
+        scroll: u16,
+    },
+}
+
+pub enum ScrollLimit {
+    Hidden,
+    Transcript(u16),
+    Details(u16),
+}
+
 pub struct View<'a> {
     pub workspace: &'a Path,
     pub registered: bool,
@@ -22,12 +52,16 @@ pub struct View<'a> {
     pub effort: &'a str,
     pub status: &'a str,
     pub busy: bool,
+    pub observing: bool,
+    pub spinner: Option<usize>,
+    pub elapsed_seconds: Option<u64>,
     pub prompt: &'a str,
     pub cursor: usize,
     pub transcript: &'a [Entry<'a>],
     pub roster: &'a [Entry<'a>],
     pub commands: &'a [Entry<'a>],
     pub command_selection: usize,
+    pub panel: Option<PanelView<'a>>,
     /// Wrapped transcript lines to scroll back from the bottom.
     pub scroll: u16,
     pub plain: bool,
@@ -52,39 +86,78 @@ const MUTED: Color = Color::DarkGray;
 const BORDER: Color = Color::DarkGray;
 const MINT: Color = Color::Green;
 const GOLD: Color = Color::Yellow;
+const SPINNER: [char; 8] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'];
 
-pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) {
+pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
     let area = frame.area();
     if area.width < 2 || area.height < 2 {
-        return;
+        return ScrollLimit::Hidden;
     }
     let area = area.inner(Margin {
         horizontal: if area.width >= 48 { 2 } else { 0 },
         vertical: 0,
     });
-    let cursor = view
-        .prompt
-        .floor_char_boundary(view.cursor.min(view.prompt.len()));
-    let before = sanitize_terminal(&view.prompt[..cursor]);
-    let after = sanitize_terminal(&view.prompt[cursor..]);
-    let caret = if view.plain { "_" } else { "▏" };
-    let draft = format!("{before}{caret}{after}");
-    if area.height < 5 {
-        draw_header(frame, view, Rect { height: 1, ..area });
-        draw_composer(frame, view, tail(area, 1), &draft, &before, caret);
-        return;
-    }
-
     let notice = view
         .roster
         .iter()
         .find(|item| item.label == "Approval")
         .or_else(|| view.roster.iter().find(|item| item.label == "Request"));
-    let header = if area.height >= 10 { 2 } else { 1 };
     let notice_height = u16::from(notice.is_some());
+
+    if let Some(panel) = &view.panel {
+        let rows = Layout::vertical([
+            Constraint::Length(if area.height >= 8 { 2 } else { 1 }),
+            Constraint::Min(1),
+            Constraint::Length(notice_height),
+            Constraint::Length(1),
+        ])
+        .split(area);
+        draw_header(frame, view, rows[0]);
+        let limit = match panel {
+            PanelView::Team(team) => {
+                ScrollLimit::Details(draw_team(frame, view.plain, team, rows[1]))
+            }
+            PanelView::Sessions(menu) => {
+                menu.draw(frame, rows[1], view.plain);
+                ScrollLimit::Hidden
+            }
+            PanelView::Info {
+                title,
+                text,
+                scroll,
+            } => ScrollLimit::Details(draw_info(frame, view.plain, title, text, *scroll, rows[1])),
+        };
+        if let Some(item) = notice {
+            draw_notice(frame, view.plain, item, rows[2]);
+        }
+        draw_footer(frame, view, rows[3], notice.map(|item| item.label));
+        return limit;
+    }
+
+    let composer = Composer {
+        prompt: view.prompt,
+        cursor: view.cursor,
+        plain: view.plain,
+        registered: view.registered,
+    };
+    if area.height < 5 {
+        draw_header(frame, view, Rect { height: 1, ..area });
+        if let Some(item) = notice {
+            draw_notice(
+                frame,
+                view.plain,
+                item,
+                Rect::new(area.x, area.y + 1, area.width, 1),
+            );
+            draw_footer(frame, view, tail(area, 1), Some(item.label));
+        } else {
+            composer.draw(frame, tail(area, 1));
+        }
+        return ScrollLimit::Hidden;
+    }
+    let header = if area.height >= 10 { 2 } else { 1 };
     let available = area.height.saturating_sub(header + notice_height + 2);
-    let draft_rows = wrapped_rows(&draft, area.width.saturating_sub(2));
-    let composer_height = (draft_rows.clamp(1, 4) as u16 + 1).min(available.max(1));
+    let composer_height = composer.height(area.width).min(available.max(1));
     let palette = available
         .saturating_sub(composer_height)
         .min((view.commands.len().min(6) + usize::from(!view.commands.is_empty())) as u16);
@@ -99,17 +172,50 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) {
     .split(area);
 
     draw_header(frame, view, rows[0]);
-    draw_conversation(frame, view, rows[1]);
+    let limit = draw_conversation(frame, view, rows[1]);
     if let Some(item) = notice {
-        let line = Line::from(vec![
-            Span::styled(format!(" {}  ", item.label), strong(GOLD, view.plain)),
-            Span::styled(oneline(item.text), foreground(TEXT, view.plain)),
-        ]);
-        frame.render_widget(Paragraph::new(line), rows[2]);
+        draw_notice(frame, view.plain, item, rows[2]);
     }
     draw_commands(frame, view, rows[3]);
-    draw_composer(frame, view, rows[4], &draft, &before, caret);
+    composer.draw(frame, rows[4]);
     draw_footer(frame, view, rows[5], notice.map(|item| item.label));
+    ScrollLimit::Transcript(limit)
+}
+
+fn draw_info(
+    frame: &mut Frame<'_>,
+    plain: bool,
+    title: &str,
+    text: &str,
+    scroll: u16,
+    area: Rect,
+) -> u16 {
+    if area.is_empty() {
+        return 0;
+    }
+    let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
+    frame.render_widget(
+        Paragraph::new(Line::styled(title.to_owned(), strong(MINT, plain))),
+        rows[0],
+    );
+    let text = Paragraph::new(sanitize_terminal(text)).wrap(Wrap { trim: false });
+    let limit = paragraph_limit(&text, rows[1]);
+    frame.render_widget(text.scroll((scroll.min(limit), 0)), rows[1]);
+    limit
+}
+
+fn paragraph_limit(text: &Paragraph<'_>, area: Rect) -> u16 {
+    text.line_count(area.width.max(1))
+        .saturating_sub(usize::from(area.height))
+        .min(usize::from(u16::MAX)) as u16
+}
+
+fn draw_notice(frame: &mut Frame<'_>, plain: bool, item: &Entry<'_>, area: Rect) {
+    let line = Line::from(vec![
+        Span::styled(format!(" {}  ", item.label), strong(GOLD, plain)),
+        Span::styled(oneline(item.text), foreground(TEXT, plain)),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
 }
 
 fn tail(area: Rect, height: u16) -> Rect {
@@ -127,14 +233,17 @@ fn oneline(text: &str) -> String {
 
 fn draw_header(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
     let plain = view.plain;
-    let title = if area.width >= 43 {
-        "Rust Agent Harness"
-    } else {
-        "Rust Harness"
-    };
+    let title = "Toolrest";
     let status = oneline(view.status);
+    let mut caption = view.spinner.filter(|_| !plain).map_or_else(
+        || status.clone(),
+        |frame| format!("{} {status}", SPINNER[frame % SPINNER.len()]),
+    );
+    if let Some(seconds) = view.elapsed_seconds.filter(|_| area.width >= 56) {
+        caption.push_str(&format!(" · {seconds}s"));
+    }
     let status_width =
-        (Line::from(status.as_str()).width() + 2).min(usize::from(area.width / 3)) as u16;
+        (Line::from(caption.as_str()).width() + 2).min(usize::from(area.width / 2)) as u16;
     let top = Rect { height: 1, ..area };
     let left = Rect {
         width: area.width.saturating_sub(status_width),
@@ -166,7 +275,7 @@ fn draw_header(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
         _ => TEXT,
     };
     frame.render_widget(
-        Paragraph::new(Line::styled(status, strong(tone, plain))).right_aligned(),
+        Paragraph::new(Line::styled(caption, strong(tone, plain))).right_aligned(),
         right,
     );
     if area.height < 2 {
@@ -195,6 +304,79 @@ fn draw_header(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
     frame.render_widget(Paragraph::new(Line::from(context)), row);
 }
 
+fn draw_team(frame: &mut Frame<'_>, plain: bool, team: &TeamView<'_>, area: Rect) -> u16 {
+    if area.height < 2 {
+        frame.render_widget(Paragraph::new("Team"), area);
+        return 0;
+    }
+    let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(area);
+    let heading = Line::from(vec![
+        Span::styled("Team", strong(MINT, plain)),
+        Span::styled(
+            if team.delegated {
+                "  ·  Delegation enabled"
+            } else {
+                "  ·  Single assistant"
+            },
+            foreground(MUTED, plain),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(heading), rows[0]);
+    let wide = area.width >= 74;
+    let panes = if wide {
+        Layout::horizontal([Constraint::Length(29), Constraint::Min(1)]).split(rows[1])
+    } else {
+        let roster_height = (team.roles.len().min(4) as u16).min(rows[1].height.saturating_sub(1));
+        Layout::vertical([Constraint::Length(roster_height), Constraint::Min(1)]).split(rows[1])
+    };
+    if panes[0].height > 0 {
+        let visible = usize::from(panes[0].height);
+        let start = team.selected.saturating_sub(visible.saturating_sub(1));
+        let roles = team
+            .roles
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(visible)
+            .map(|(index, role)| {
+                let active = index == team.selected;
+                let marker = if active {
+                    if plain { "> " } else { "› " }
+                } else {
+                    "  "
+                };
+                Line::from(vec![
+                    Span::styled(
+                        format!("{marker}{}", oneline(role.label)),
+                        strong(if active { MINT } else { TEXT }, plain),
+                    ),
+                    Span::styled(
+                        format!("  {}", oneline(role.text)),
+                        foreground(MUTED, plain),
+                    ),
+                ])
+            })
+            .collect::<Vec<_>>();
+        frame.render_widget(Paragraph::new(roles), panes[0]);
+    }
+    let details = Block::new().padding(Padding::horizontal(u16::from(wide)));
+    let details = if wide && !plain {
+        details
+            .borders(Borders::LEFT)
+            .border_style(foreground(BORDER, plain))
+    } else {
+        details
+    };
+    let room = details.inner(panes[1]);
+    let text = Paragraph::new(sanitize_terminal(team.details)).wrap(Wrap { trim: true });
+    let limit = paragraph_limit(&text, room);
+    frame.render_widget(
+        text.scroll((team.scroll.min(limit), 0)).block(details),
+        panes[1],
+    );
+    limit
+}
+
 fn append_context(context: &mut Vec<Span<'static>>, text: String, plain: bool) {
     if !text.is_empty() {
         if !context.is_empty() {
@@ -204,13 +386,13 @@ fn append_context(context: &mut Vec<Span<'static>>, text: String, plain: bool) {
     }
 }
 
-fn draw_conversation(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
+fn draw_conversation(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) -> u16 {
     let plain = view.plain;
     let details = view
         .roster
         .iter()
         .any(|item| !matches!(item.label, "Assistant" | "Approval" | "Request"));
-    let columns = if area.width >= 92 && details {
+    let columns = if area.width >= 92 && details && !view.transcript.is_empty() {
         Layout::horizontal([Constraint::Min(54), Constraint::Length(29)]).split(area)
     } else {
         Layout::horizontal([Constraint::Min(0)]).split(area)
@@ -219,7 +401,7 @@ fn draw_conversation(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
         horizontal: u16::from(columns[0].width >= 42),
         vertical: 0,
     });
-    if view.transcript.is_empty() {
+    let limit = if view.transcript.is_empty() {
         let path = oneline(&view.workspace.display().to_string());
         let intro = vec![
             Line::default(),
@@ -244,17 +426,15 @@ fn draw_conversation(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
             ]),
         ];
         frame.render_widget(Paragraph::new(intro).wrap(Wrap { trim: true }), main);
+        0
     } else {
         let transcript =
-            Paragraph::new(transcript_lines(view.transcript, plain)).wrap(Wrap { trim: false });
-        let bottom = transcript
-            .line_count(main.width)
-            .saturating_sub(usize::from(main.height));
-        let scroll = bottom
-            .saturating_sub(usize::from(view.scroll))
-            .min(usize::from(u16::MAX));
-        frame.render_widget(transcript.scroll((scroll as u16, 0)), main);
-    }
+            Paragraph::new(transcript::lines(view.transcript, plain)).wrap(Wrap { trim: false });
+        let limit = paragraph_limit(&transcript, main);
+        let scroll = limit.saturating_sub(view.scroll);
+        frame.render_widget(transcript.scroll((scroll, 0)), main);
+        limit
+    };
 
     if columns.len() > 1 {
         let block = Block::new().padding(Padding::horizontal(2));
@@ -291,55 +471,7 @@ fn draw_conversation(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
             columns[1],
         );
     }
-}
-
-fn transcript_lines(entries: &[Entry<'_>], plain: bool) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    for entry in entries {
-        let author = match entry.label {
-            "you" | "user" | "human" => Some(("You", MINT)),
-            "assistant" | "agent" => Some(("Assistant", TEXT)),
-            _ => None,
-        };
-        let safe = sanitize_terminal(entry.text);
-        if let Some((name, tone)) = author {
-            lines.push(Line::styled(name, strong(tone, plain)));
-            let mut code = false;
-            for line in safe.split('\n') {
-                if line.trim_start().starts_with("```") {
-                    code = !code;
-                    lines.push(Line::styled(line.to_owned(), foreground(MUTED, plain)));
-                } else {
-                    lines.push(Line::styled(
-                        line.to_owned(),
-                        foreground(if code { MINT } else { TEXT }, plain),
-                    ));
-                }
-            }
-        } else {
-            let tone = if matches!(entry.label, "error" | "request" | "permission" | "approval") {
-                GOLD
-            } else {
-                MUTED
-            };
-            for (index, line) in safe.split('\n').enumerate() {
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        if index == 0 {
-                            format!("{}  ", oneline(entry.label))
-                        } else {
-                            "  ".into()
-                        },
-                        strong(tone, plain),
-                    ),
-                    Span::styled(line.to_owned(), foreground(TEXT, plain)),
-                ]));
-            }
-        }
-        lines.push(Line::default());
-    }
-    lines.pop();
-    lines
+    limit
 }
 
 fn draw_commands(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
@@ -375,80 +507,48 @@ fn draw_commands(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-fn wrapped_rows(text: &str, width: u16) -> usize {
-    Paragraph::new(text)
-        .wrap(Wrap { trim: false })
-        .line_count(width.max(1))
-}
-
-fn draw_composer(
-    frame: &mut Frame<'_>,
-    view: &View<'_>,
-    area: Rect,
-    draft: &str,
-    before: &str,
-    caret: &str,
-) {
-    let plain = view.plain;
-    let block = if !plain && area.height >= 2 {
-        Block::new()
-            .borders(Borders::TOP)
-            .border_style(foreground(BORDER, plain))
-    } else {
-        Block::new()
-    };
-    let inside = block.inner(area);
-    let cursor_line = wrapped_rows(&format!("{before}{caret}"), inside.width.saturating_sub(2));
-    let scroll = cursor_line
-        .saturating_sub(usize::from(inside.height))
-        .min(usize::from(u16::MAX));
-    let marker = Span::styled(if plain { "> " } else { "› " }, strong(MINT, plain));
-    let mut lines = Vec::new();
-    if view.prompt.is_empty() {
-        lines.push(Line::from(vec![
-            marker,
-            Span::styled(caret, strong(MINT, plain)),
-            Span::styled(" Ask about this folder", foreground(MUTED, plain)),
-        ]));
-    } else {
-        lines.extend(draft.split('\n').enumerate().map(|(index, line)| {
-            let prefix = if index == 0 {
-                marker.clone()
-            } else {
-                Span::raw("  ")
-            };
-            Line::from(vec![prefix, Span::raw(line)])
-        }));
-    }
-    frame.render_widget(
-        Paragraph::new(lines)
-            .block(block)
-            .wrap(Wrap { trim: false })
-            .style(foreground(TEXT, plain))
-            .scroll((scroll as u16, 0)),
-        area,
-    );
-}
-
 fn draw_footer(frame: &mut Frame<'_>, view: &View<'_>, area: Rect, notice: Option<&str>) {
     if area.is_empty() {
         return;
     }
-    let hints: &[(&str, &str)] = match notice {
-        Some("Approval") => &[("Ctrl+Y", "allow once"), ("Ctrl+N", "deny")],
-        Some("Request") if view.commands.is_empty() => {
-            &[("/decide", "answer request"), ("/decisions", "details")]
+    let hints: &[(&str, &str)] = if notice == Some("Approval") {
+        &[
+            ("Ctrl+Y", "allow once"),
+            ("Ctrl+N", "deny"),
+            ("Esc", "stop"),
+        ]
+    } else if let Some(panel) = &view.panel {
+        match panel {
+            PanelView::Team(_) => &[("Esc", "back"), ("↑/↓", "roles"), ("PgUp/Dn", "details")],
+            PanelView::Sessions(_) => &[("↑/↓", "select"), ("Enter", "open"), ("Esc", "back")],
+            PanelView::Info { .. } => &[("Esc", "back"), ("↑/↓", "scroll"), ("PgUp/Dn", "page")],
         }
-        _ if !view.commands.is_empty() => {
-            &[("↑/↓", "browse"), ("Tab", "complete"), ("Esc", "close")]
-        }
-        _ if view.busy => &[("Esc", "stop"), ("PgUp/Dn", "scroll"), ("/", "commands")],
-        _ => &[
+    } else if notice == Some("Request") && view.commands.is_empty() {
+        &[("/decide", "answer request"), ("/decisions", "details")]
+    } else if !view.commands.is_empty() {
+        &[("↑/↓", "browse"), ("Tab", "complete"), ("Esc", "close")]
+    } else if view.busy {
+        &[
+            ("Esc", "stop"),
+            ("Ctrl+T", "team"),
+            ("Ctrl+L", "activity"),
+            ("F1", "keys"),
+        ]
+    } else if view.observing {
+        &[
+            ("/stop", "stop session"),
+            ("Ctrl+O", "sessions"),
+            ("PgUp/Dn", "scroll"),
+            ("F1", "keys"),
+        ]
+    } else {
+        &[
             ("Enter", "send"),
             ("/", "commands"),
-            ("PgUp/Dn", "scroll"),
-            ("Ctrl+C", "quit"),
-        ],
+            ("Ctrl+O", "sessions"),
+            ("Ctrl+T", "team"),
+            ("F1", "keys"),
+        ]
     };
     let mut spans = Vec::new();
     let mut width = 0;
@@ -523,10 +623,14 @@ mod tests {
             effort: "low",
             status: "running",
             busy: false,
+            observing: false,
+            spinner: None,
+            elapsed_seconds: None,
             prompt: "fix the failing test",
             cursor: "fix the failing test".len(),
             commands: &[],
             command_selection: 0,
+            panel: None,
             transcript: &TRANSCRIPT,
             roster: if plain { &[] } else { &ROSTER },
             scroll: 0,
@@ -549,7 +653,11 @@ mod tests {
     fn render(width: u16, height: u16, view: &View<'_>) -> String {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("test backend");
-        terminal.draw(|frame| draw(frame, view)).expect("draw");
+        terminal
+            .draw(|frame| {
+                draw(frame, view);
+            })
+            .expect("draw");
         buffer_text(terminal.backend())
     }
 
@@ -557,12 +665,12 @@ mod tests {
     fn wide_screen_shows_branding_roster_and_footer() {
         let view = sample(false);
         let text = render(100, 24, &view);
-        assert!(text.contains("Rust Agent Harness"));
+        assert!(text.contains("Toolrest"));
         assert!(text.contains("session-7"));
         assert!(text.contains("A7"));
         assert!(text.contains("Session details"));
         assert!(text.contains("Enter"));
-        assert!(text.contains("Ctrl+C"));
+        assert!(text.contains("Ctrl+O sessions"));
         assert!(text.contains("fix the failing test"));
     }
 
@@ -570,7 +678,7 @@ mod tests {
     fn narrow_screen_drops_roster_and_survives() {
         let view = sample(false);
         let text = render(50, 12, &view);
-        assert!(text.contains("Rust Agent Harness"));
+        assert!(text.contains("Toolrest"));
         assert!(!text.contains("Session details"));
     }
 
@@ -578,7 +686,7 @@ mod tests {
     fn plain_mode_renders_without_panic() {
         let view = sample(true);
         let text = render(80, 20, &view);
-        assert!(text.contains("Rust Agent Harness"));
+        assert!(text.contains("Toolrest"));
     }
 
     #[test]
@@ -636,6 +744,48 @@ mod tests {
         assert!(text.contains("Write notes.txt"));
         assert!(text.contains("Ctrl+Y allow once"));
         assert!(text.contains("Ctrl+N deny"));
+    }
+
+    #[test]
+    fn team_panel_keeps_selected_role_visible_on_a_narrow_terminal() {
+        let mut view = sample(false);
+        let roles = [
+            Entry {
+                label: "Lead",
+                text: "working",
+            },
+            Entry {
+                label: "Builder",
+                text: "configured",
+            },
+            Entry {
+                label: "Reviewer",
+                text: "completed",
+            },
+        ];
+        view.panel = Some(PanelView::Team(TeamView {
+            roles: &roles,
+            selected: 2,
+            details: "Status  completed\nAccess  Read-only",
+            scroll: 0,
+            delegated: true,
+        }));
+        let text = render(44, 12, &view);
+        assert!(text.contains("› Reviewer"));
+        assert!(text.contains("Access  Read-only"));
+        assert!(text.contains("Esc back"));
+        assert!(!text.contains("fix the failing test"));
+    }
+
+    #[test]
+    fn activity_spinner_has_distinct_frames_and_respects_plain_mode() {
+        let mut view = sample(false);
+        view.spinner = Some(0);
+        assert!(render(80, 20, &view).contains("⠋ running"));
+        view.spinner = Some(1);
+        assert!(render(80, 20, &view).contains("⠙ running"));
+        view.plain = true;
+        assert!(!render(80, 20, &view).contains('⠙'));
     }
 
     #[test]

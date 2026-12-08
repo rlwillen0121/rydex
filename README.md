@@ -1,4 +1,4 @@
-# Rust Agent Harness
+# Toolrest
 
 A native terminal workspace and headless runner for coding agents. One binary handles streaming, tools, session history, and project configuration. The default route is the local Qwen4 endpoint at `http://127.0.0.1:8296/v1`.
 
@@ -25,7 +25,9 @@ Run the same engine headlessly, with editing and a specific test command:
 
 Use `--prompt-file -` to read the task from stdin. When `exec` receives both a positional task and piped input, it includes the pipe as delimited context. `--output-format json` emits the final attempt record, and `--output-format stream-json` emits live events. Use `tui --inline` for scrollback or `tui --ax-screen-reader` for a line-oriented interface.
 
-In the fullscreen terminal, type `/` to see commands, use ↑ and ↓ to browse, and press Tab to complete the highlighted command. Use `/help` for the full list. When an approval is pending, Ctrl+Y allows it once and Ctrl+N denies it.
+In the fullscreen terminal, type `/` to see commands, use ↑ and ↓ to browse, and press Tab to complete the highlighted command. Ctrl+O opens saved sessions in the current workspace. Type to filter, then press Enter to open the selected conversation. Toolrest keeps a separate draft for each session while the terminal is open.
+
+Use `/team` or Ctrl+T to inspect roles and recent worker activity, Ctrl+L for recent tool activity, and F1 for keyboard help. Esc closes a panel. In the composer, Alt+Enter or Ctrl+J inserts a new line. Multiline paste stays in the draft until you press Enter. While work is active, Esc stops it. When approval is pending, Ctrl+Y allows it once and Ctrl+N denies it.
 
 Add `--portable-output` to `exec` or `resume --exec` to use portable JSON result and event envelopes. The native JSON output also records the execution outcome in `exec_outcome`.
 

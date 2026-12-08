@@ -1,9 +1,13 @@
+use std::collections::BTreeMap;
 use std::io::{self, IsTerminal, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use crossterm::event::{Event as Input, EventStream, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    DisableBracketedPaste, EnableBracketedPaste, Event as Input, EventStream, KeyCode, KeyEvent,
+    KeyEventKind, KeyModifiers,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -17,7 +21,10 @@ use crate::agent::{Event, Options, PlanStep};
 use crate::app::App;
 use crate::decisions::{Card, Reply};
 use crate::run_store::{Control, RunRecord, RunStatus};
-use crate::tui_view::{Entry, View, draw, sanitize_terminal};
+use crate::tui_view::{Entry, PanelView, ScrollLimit, TeamView, View, draw, sanitize_terminal};
+
+pub(crate) mod session_menu;
+use session_menu::{MenuAction, SessionMenu};
 
 struct CommandSpec {
     command: &'static str,
@@ -30,13 +37,19 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         command: "/help",
         usage: "/help",
-        description: "List available commands",
+        description: "Open keyboard help (F1)",
         aliases: &[],
     },
     CommandSpec {
         command: "/sessions",
         usage: "/sessions",
-        description: "Browse recent sessions in this workspace",
+        description: "Browse recent sessions in this workspace (Ctrl+O)",
+        aliases: &[],
+    },
+    CommandSpec {
+        command: "/activity",
+        usage: "/activity",
+        description: "Inspect recent tool and decision activity (Ctrl+L)",
         aliases: &[],
     },
     CommandSpec {
@@ -90,7 +103,7 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         command: "/team",
         usage: "/team [role]",
-        description: "Inspect the configured team",
+        description: "Browse team roles and activity (Ctrl+T)",
         aliases: &[],
     },
     CommandSpec {
@@ -282,12 +295,185 @@ enum Update {
     Done(Box<Result<RunRecord>>),
 }
 
+struct TeamMenu {
+    roles: Vec<crate::team::Role>,
+    reports: Vec<RunRecord>,
+    lead: String,
+    selected: usize,
+    scroll: u16,
+    delegated: bool,
+}
+
+#[derive(Clone, Copy)]
+enum InfoPane {
+    Keys,
+    Plan,
+    Activity,
+}
+
+enum Panel {
+    Team(TeamMenu),
+    Sessions(SessionMenu),
+    Info { page: InfoPane, scroll: u16 },
+}
+
+impl Panel {
+    fn scroll(scroll: &mut u16, down: bool) {
+        *scroll = if down {
+            scroll.saturating_add(4)
+        } else {
+            scroll.saturating_sub(4)
+        };
+    }
+}
+
+impl TeamMenu {
+    fn open(app: &App, options: &Options, attempt: Option<&str>) -> Result<Self> {
+        let lead = options
+            .team
+            .as_ref()
+            .map(|plan| plan.lead_slug.as_str())
+            .or(options.role_slug.as_deref())
+            .unwrap_or("assistant");
+        let mut roles = if let Some(plan) = &options.team {
+            plan.roster.clone()
+        } else {
+            project_roles(app, options)?
+        };
+        if let Some(index) = roles.iter().position(|role| role.slug == lead) {
+            let lead_role = roles.remove(index);
+            roles.insert(0, lead_role);
+        } else {
+            let mut role = crate::team::Role::new(lead, "Assistant");
+            role.read_only = !options.can_write();
+            roles.insert(0, role);
+        }
+        let mut menu = Self {
+            roles,
+            reports: Vec::new(),
+            lead: lead.to_owned(),
+            selected: 0,
+            scroll: 0,
+            delegated: options
+                .team
+                .as_ref()
+                .is_some_and(|plan| !plan.roles.is_empty()),
+        };
+        menu.refresh(app, attempt)?;
+        Ok(menu)
+    }
+
+    fn refresh(&mut self, app: &App, attempt: Option<&str>) -> Result<()> {
+        self.reports = if let Some(attempt) = attempt.filter(|_| self.roles.len() > 1) {
+            app.runs
+                .list()?
+                .into_iter()
+                .filter(|record| record.team_run_id.as_deref() == Some(attempt))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(())
+    }
+
+    fn report(&self, slug: &str) -> Option<&RunRecord> {
+        self.reports
+            .iter()
+            .filter(|record| record.role.as_deref() == Some(slug))
+            .max_by_key(|record| (record.status == RunStatus::Running, record.updated_ms))
+    }
+
+    fn select(&mut self, down: bool) {
+        self.selected = if down {
+            (self.selected + 1) % self.roles.len()
+        } else {
+            (self.selected + self.roles.len() - 1) % self.roles.len()
+        };
+        self.scroll = 0;
+    }
+
+    fn entries<'a>(&'a self, lead_status: &'a str) -> Vec<Entry<'a>> {
+        self.roles
+            .iter()
+            .map(|role| Entry {
+                label: &role.name,
+                text: if role.slug == self.lead {
+                    lead_status
+                } else {
+                    self.report(&role.slug)
+                        .map_or("configured", |run| crate::cli::label(run.status))
+                },
+            })
+            .collect()
+    }
+
+    fn details(&self, options: &Options, lead_status: &str) -> String {
+        let role = &self.roles[self.selected];
+        let report = self.report(&role.slug);
+        let lead = role.slug == self.lead;
+        let connection = if lead {
+            options.connection_id.as_deref()
+        } else {
+            role.connection
+                .as_deref()
+                .or(options.connection_id.as_deref())
+        };
+        let (model, effort) = if let Some(report) = report {
+            (report.model.as_str(), report.effort.as_str())
+        } else if lead {
+            (options.model.as_str(), options.effort.as_str())
+        } else {
+            let (model, effort) = if role.connection.is_some() {
+                ("Connection default", "Connection default")
+            } else {
+                (options.model.as_str(), options.effort.as_str())
+            };
+            (
+                role.model.as_deref().unwrap_or(model),
+                role.effort.as_deref().unwrap_or(effort),
+            )
+        };
+        let status = if lead {
+            lead_status
+        } else {
+            report.map_or("configured", |record| crate::cli::label(record.status))
+        };
+        let mut details = format!(
+            "{}\n\nStatus  {status}\nModel   {model}\nEffort  {effort}\nAccess  {}",
+            if lead { "Session lead" } else { "Worker role" },
+            if role.read_only {
+                "Read-only"
+            } else {
+                "Edits subject to session permissions"
+            }
+        );
+        if let Some(connection) = report
+            .and_then(|run| run.connection_id.as_deref())
+            .or(connection)
+        {
+            details.push_str(&format!("\nConnection  {connection}"));
+        }
+        if let Some(manager) = &role.reports_to {
+            details.push_str(&format!("\nReports to  {manager}"));
+        }
+        if let Some(attempt) = report.and_then(|run| run.number) {
+            details.push_str(&format!("\nAttempt  A{attempt}"));
+        }
+        if !role.instructions.trim().is_empty() {
+            details.push_str("\n\nInstructions\n");
+            details.push_str(role.instructions.trim());
+        }
+        details
+    }
+}
+
 struct Display {
     rows: Vec<(String, String)>,
     plan: Vec<PlanStep>,
     composer: String,
     cursor: usize,
     status: String,
+    attempt_started_ms: Option<u64>,
     active_run_id: Option<String>,
     active_session_id: Option<String>,
     active_run_number: Option<u64>,
@@ -299,7 +485,11 @@ struct Display {
     history_draft: String,
     pending_approval: Option<String>,
     pending_decision: Option<(String, Card)>,
+    history_unavailable: bool,
     command_selection: usize,
+    panel: Option<Panel>,
+    drafts: BTreeMap<Option<String>, (String, usize)>,
+    launcher_scope: Option<std::path::PathBuf>,
 }
 
 fn byte_offset_at_column(text: &str, start: usize, end: usize, column: usize) -> usize {
@@ -310,6 +500,14 @@ fn byte_offset_at_column(text: &str, start: usize, end: usize, column: usize) ->
     offset
 }
 
+fn clean_paste(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .filter(|character| matches!(character, '\n' | '\t') || !character.is_control())
+        .collect()
+}
+
 impl Display {
     fn new(previous: Option<&RunRecord>) -> Self {
         let mut display = Self {
@@ -317,7 +515,12 @@ impl Display {
             plan: Vec::new(),
             composer: String::new(),
             cursor: 0,
-            status: "ready".into(),
+            status: previous
+                .map_or("ready", |run| crate::cli::label(run.status))
+                .into(),
+            attempt_started_ms: previous
+                .filter(|run| run.status == RunStatus::Running)
+                .map(|run| run.created_ms),
             active_run_id: previous.map(|run| run.id.clone()),
             active_session_id: previous.map(session_key).map(str::to_owned),
             active_run_number: previous.and_then(|run| run.number),
@@ -329,7 +532,11 @@ impl Display {
             history_draft: String::new(),
             pending_approval: None,
             pending_decision: None,
+            history_unavailable: false,
             command_selection: 0,
+            panel: None,
+            drafts: BTreeMap::new(),
+            launcher_scope: None,
         };
         if let Some(run) = previous {
             display.push("you", run.prompt.clone());
@@ -379,6 +586,174 @@ impl Display {
                         || (command.command != token && !command.aliases.contains(&token))
                 })
         })
+    }
+
+    fn open_team(&mut self, app: &App, options: &Options) {
+        match TeamMenu::open(app, options, self.active_run_id.as_deref()) {
+            Ok(menu) => self.panel = Some(Panel::Team(menu)),
+            Err(error) => self.push("team", format!("{error:#}")),
+        }
+    }
+
+    fn open_sessions(&mut self, app: &App, options: &Options) {
+        match SessionMenu::load(app, &options.workspace, self.active_session_id.as_deref()) {
+            Ok(menu) => self.panel = Some(Panel::Sessions(menu)),
+            Err(error) => self.push("sessions", format!("{error:#}")),
+        }
+    }
+
+    fn team_menu(&self) -> Option<&TeamMenu> {
+        match &self.panel {
+            Some(Panel::Team(menu)) => Some(menu),
+            _ => None,
+        }
+    }
+
+    fn handle_panel_key(
+        &mut self,
+        key: KeyEvent,
+        app: &App,
+        options: &mut Options,
+        history: &mut Vec<Value>,
+    ) {
+        let action = match &mut self.panel {
+            Some(Panel::Sessions(menu)) => menu.key(key),
+            Some(Panel::Team(menu)) => {
+                match key.code {
+                    KeyCode::Up => menu.select(false),
+                    KeyCode::Down => menu.select(true),
+                    KeyCode::PageUp => Panel::scroll(&mut menu.scroll, false),
+                    KeyCode::PageDown => Panel::scroll(&mut menu.scroll, true),
+                    _ => {}
+                }
+                MenuAction::Stay
+            }
+            Some(Panel::Info { scroll, .. }) => {
+                match key.code {
+                    KeyCode::Up => *scroll = scroll.saturating_sub(1),
+                    KeyCode::Down => *scroll = scroll.saturating_add(1),
+                    KeyCode::PageUp => Panel::scroll(scroll, false),
+                    KeyCode::PageDown => Panel::scroll(scroll, true),
+                    KeyCode::Home => *scroll = 0,
+                    _ => {}
+                }
+                MenuAction::Stay
+            }
+            None => MenuAction::Stay,
+        };
+        match action {
+            MenuAction::Stay => {}
+            MenuAction::Close => self.panel = None,
+            MenuAction::Open(id) => {
+                let result = app
+                    .pick_run(Some(&id), Some(&options.workspace))
+                    .and_then(|run| focus_record(app, options, history, self, run));
+                if let Err(error) = result {
+                    self.panel = None;
+                    self.push("sessions", format!("{error:#}"));
+                }
+            }
+        }
+    }
+
+    fn show_info(&mut self, page: InfoPane) {
+        self.panel = Some(Panel::Info { page, scroll: 0 });
+    }
+
+    fn info(&self, page: InfoPane) -> (&'static str, String) {
+        match page {
+            InfoPane::Keys => (
+                "Keyboard and commands",
+                format!(
+                    "Ctrl+O  Browse sessions\nCtrl+T  Inspect team\nCtrl+L  Show recent activity\nF1  Show keys\nAlt+Enter or Ctrl+J  Insert a line break\nPgUp / PgDn  Scroll transcript\nCtrl+End  Jump to the latest message\nCtrl+Y / Ctrl+N  Answer a live approval\n\n{}",
+                    command_help(),
+                ),
+            ),
+            InfoPane::Plan => (
+                "Plan",
+                if self.plan.is_empty() {
+                    "Plan steps appear here when the assistant provides them.".into()
+                } else {
+                    self.plan
+                        .iter()
+                        .map(|step| format!("{:<10} {}", step.status.label(), step.task))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                },
+            ),
+            InfoPane::Activity => {
+                let mut lines = self
+                    .rows
+                    .iter()
+                    .rev()
+                    .filter(|(label, _)| {
+                        matches!(
+                            label.as_str(),
+                            "tool" | "approval" | "decision" | "activity snapshot"
+                        )
+                    })
+                    .take(14)
+                    .map(|(label, text)| format!("{label}  {text}"))
+                    .collect::<Vec<_>>();
+                lines.reverse();
+                if lines.is_empty() {
+                    lines.push(
+                        "Tool calls and decisions appear here as the session progresses.".into(),
+                    );
+                }
+                (
+                    "Recent activity",
+                    format!("{}\n\n{}", self.status, lines.join("\n")),
+                )
+            }
+        }
+    }
+
+    fn switch_to(&mut self, mut next: Self) {
+        next.launcher_scope.clone_from(&self.launcher_scope);
+        next.drafts = std::mem::take(&mut self.drafts);
+        if !self.composer.is_empty() {
+            next.drafts.insert(
+                self.active_session_id.clone(),
+                (std::mem::take(&mut self.composer), self.cursor),
+            );
+        }
+        if let Some((draft, cursor)) = next.drafts.remove(&next.active_session_id) {
+            next.cursor = cursor;
+            next.composer = draft;
+        }
+        *self = next;
+    }
+
+    fn restore_transcript(&mut self, app: &App, current: &RunRecord) {
+        let mut attempts = vec![current.clone()];
+        let mut seen = std::collections::HashSet::from([current.id.clone()]);
+        while attempts.len() < 200 {
+            let Some(parent) = attempts.last().and_then(|run| run.resumed_from.as_ref()) else {
+                break;
+            };
+            if !seen.insert(parent.clone()) {
+                break;
+            }
+            let Some(run) = app.runs.load(parent).ok().filter(|run| {
+                run.project == current.project && run.team_run_id == current.team_run_id
+            }) else {
+                break;
+            };
+            attempts.push(run);
+        }
+        self.rows
+            .retain(|(label, _)| !matches!(label.as_str(), "you" | "assistant"));
+        self.prompt_history.clear();
+        let mut rows = Vec::new();
+        for run in attempts.into_iter().rev() {
+            self.remember_prompt(&run.prompt);
+            rows.push(("you".to_owned(), run.prompt));
+            if let Some(answer) = run.answer {
+                rows.push(("assistant".to_owned(), answer));
+            }
+        }
+        self.rows.splice(..0, rows);
     }
 
     fn push(&mut self, label: &str, text: impl Into<String>) {
@@ -637,8 +1012,9 @@ struct AlternateScreen;
 impl AlternateScreen {
     fn enter() -> Result<Self> {
         enable_raw_mode()?;
-        if let Err(error) = execute!(io::stdout(), EnterAlternateScreen) {
+        if let Err(error) = execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste) {
             let _ = disable_raw_mode();
+            let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen);
             return Err(error.into());
         }
         Ok(Self)
@@ -648,7 +1024,12 @@ impl AlternateScreen {
 impl Drop for AlternateScreen {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+        let _ = execute!(
+            io::stdout(),
+            DisableBracketedPaste,
+            LeaveAlternateScreen,
+            crossterm::cursor::Show
+        );
     }
 }
 
@@ -685,8 +1066,13 @@ pub async fn open_with_prompt(
         .transpose()?
         .unwrap_or_default();
     let mut display = Display::new(previous.as_ref());
+    if previous.is_none() {
+        display.launcher_scope.clone_from(&options.write_scope);
+    }
     refresh_saved_decision(&app, &mut display)?;
-    display.seed_prompt_history(&history);
+    if let Some(run) = &previous {
+        display.restore_transcript(&app, run);
+    }
     if let Some(prompt) = initial_prompt {
         display.composer = prompt;
         display.cursor = display.composer.len();
@@ -699,6 +1085,11 @@ pub async fn open_with_prompt(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut watch = tokio::time::interval(Duration::from_millis(750));
     watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut animate = tokio::time::interval(Duration::from_millis(100));
+    animate.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut team_watch = tokio::time::interval(Duration::from_secs(1));
+    team_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut spinner = 0usize;
     let (updates, mut events) = mpsc::unbounded_channel();
     let mut cancel = None;
     let mut approval: Option<oneshot::Sender<bool>> = None;
@@ -707,7 +1098,21 @@ pub async fn open_with_prompt(
     let mut dirty = true;
     let app = Arc::new(app);
     while !quit || busy {
+        let animating = !plain
+            && (busy || display.observing_run)
+            && display.pending_approval.is_none()
+            && display.pending_decision.is_none();
         tokio::select! {
+            _ = animate.tick(), if animating => {
+                spinner = spinner.wrapping_add(1);
+                dirty = true;
+            }
+            _ = team_watch.tick(), if display.team_menu().is_some() && (busy || display.observing_run) => {
+                if let Some(Panel::Team(menu)) = &mut display.panel {
+                    let _ = menu.refresh(&app, display.active_run_id.as_deref());
+                    dirty = true;
+                }
+            }
             _ = tick.tick(), if dirty => {
                 let transcript = display.rows.iter().map(|(label, text)| Entry { label, text }).collect::<Vec<_>>();
                 let session_label = display.active_session_id.as_deref()
@@ -745,18 +1150,58 @@ pub async fn open_with_prompt(
                     roster.push(Entry { label: "Plan", text: "" });
                     roster.extend(display.plan.iter().map(|step| Entry { label: step.status.label(), text: &step.task }));
                 }
-                let commands = command_entries(&display.composer, display.cursor);
+                let commands = if approval.is_none() {
+                    command_entries(&display.composer, display.cursor)
+                } else {
+                    Vec::new()
+                };
+                let team_entries = display.team_menu().map(|menu| menu.entries(&display.status));
+                let team_details = display.team_menu().map(|menu| menu.details(&options, &display.status));
+                let team = display.team_menu().zip(team_entries.as_deref()).zip(team_details.as_deref())
+                    .map(|((menu, roles), details)| TeamView {
+                        roles,
+                        selected: menu.selected,
+                        details,
+                        scroll: menu.scroll,
+                        delegated: menu.delegated,
+                    });
+                let info = match display.panel {
+                    Some(Panel::Info { page, .. }) => Some(display.info(page)),
+                    _ => None,
+                };
+                let panel = match &display.panel {
+                    Some(Panel::Team(_)) => team.map(PanelView::Team),
+                    Some(Panel::Sessions(menu)) => Some(PanelView::Sessions(menu)),
+                    Some(Panel::Info { scroll, .. }) => info.as_ref().map(|(title, text)| PanelView::Info {
+                        title, text, scroll: *scroll,
+                    }),
+                    None => None,
+                };
+                let mut limit = ScrollLimit::Hidden;
+                let elapsed_seconds = display.attempt_started_ms.filter(|_| busy || display.observing_run)
+                    .map(|started| crate::run_store::now_ms().saturating_sub(started) / 1000);
                 terminal.draw(|frame| {
-                    draw(frame, &View {
+                    limit = draw(frame, &View {
                         workspace: &options.workspace, registered: options.project_scope.is_some(),
                         session: &session_label, attempt: display.active_run_number,
                         model: &options.model, effort: &options.effort,
-                        status: &display.status, busy, prompt: &display.composer, cursor: display.cursor,
+                        status: &display.status, busy, observing: display.observing_run,
+                        spinner: animating.then_some(spinner), elapsed_seconds,
+                        prompt: &display.composer, cursor: display.cursor,
                         transcript: &transcript, roster: &roster, commands: &commands,
-                        command_selection: display.command_selection,
+                        command_selection: display.command_selection, panel,
                         scroll: display.scroll_back.min(usize::from(u16::MAX)) as u16, plain,
                     });
                 })?;
+                match limit {
+                    ScrollLimit::Transcript(max) => display.scroll_back = display.scroll_back.min(usize::from(max)),
+                    ScrollLimit::Details(max) => match display.panel.as_mut() {
+                        Some(Panel::Team(menu)) => menu.scroll = menu.scroll.min(max),
+                        Some(Panel::Info { scroll, .. }) => *scroll = (*scroll).min(max),
+                        _ => {}
+                    },
+                    ScrollLimit::Hidden => {}
+                }
                 dirty = false;
             }
             _ = watch.tick(), if display.observing_run && !busy => {
@@ -774,10 +1219,7 @@ pub async fn open_with_prompt(
                 if run.status != RunStatus::Running {
                     display.observing_run = false;
                     history = app.history(&run)?;
-                    display.seed_prompt_history(&history);
-                    if let Some(answer) = run.answer.as_deref() {
-                        display.push("assistant", answer);
-                    }
+                    display.restore_transcript(&app, &run);
                     if let Some(error) = run.error.as_deref() {
                         display.push("error", error);
                     }
@@ -789,6 +1231,9 @@ pub async fn open_with_prompt(
                         );
                     }
                     refresh_saved_decision(&app, &mut display)?;
+                    if let Some(Panel::Team(menu)) = &mut display.panel {
+                        let _ = menu.refresh(&app, display.active_run_id.as_deref());
+                    }
                 }
                 dirty = true;
             }
@@ -800,9 +1245,15 @@ pub async fn open_with_prompt(
                 };
                 match input? {
                     Input::Resize(_, _) => dirty = true,
-                    Input::Paste(text) => {
+                    Input::Paste(text) if matches!(display.panel, Some(Panel::Sessions(_))) => {
+                        if let Some(Panel::Sessions(menu)) = &mut display.panel {
+                            menu.paste(&text);
+                        }
+                        dirty = true;
+                    }
+                    Input::Paste(text) if display.panel.is_none() => {
                         display.command_selection = 0;
-                        display.insert(&text);
+                        display.insert(&clean_paste(&text));
                         dirty = true;
                     }
                     Input::Key(key) if key.kind == KeyEventKind::Press => {
@@ -811,7 +1262,11 @@ pub async fn open_with_prompt(
                             display.command_selection = 0;
                         }
                         match key.code {
-                            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) && !display.composer.is_empty() => {
+                            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) && display.panel.is_some() => {
+                                display.panel = None;
+                            }
+                            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL)
+                                && !display.composer.is_empty() => {
                                 display.composer.clear();
                                 display.cursor = 0;
                                 display.history_index = None;
@@ -819,6 +1274,11 @@ pub async fn open_with_prompt(
                             KeyCode::Char('c' | 'd') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                                 quit = true;
                                 stop(&mut cancel);
+                            }
+                            KeyCode::Esc if display.panel.is_some() => display.panel = None,
+                            KeyCode::Esc if approval.is_some() => {
+                                stop(&mut cancel);
+                                display.status = "stopping".into();
                             }
                             KeyCode::Esc if !command_entries(&display.composer, display.cursor).is_empty() => {
                                 display.composer.clear();
@@ -839,6 +1299,26 @@ pub async fn open_with_prompt(
                                     }
                                 }
                                 display.status = "working".into();
+                            }
+                            KeyCode::Char('t') if key.modifiers == KeyModifiers::CONTROL && approval.is_none() => {
+                                if display.team_menu().is_some() {
+                                    display.panel = None;
+                                } else {
+                                    display.open_team(&app, &options);
+                                }
+                            }
+                            KeyCode::Char('o') if key.modifiers == KeyModifiers::CONTROL && approval.is_none() && !busy => {
+                                if matches!(display.panel, Some(Panel::Sessions(_))) {
+                                    display.panel = None;
+                                } else {
+                                    display.open_sessions(&app, &options);
+                                }
+                            }
+                            KeyCode::F(1) if approval.is_none() => display.show_info(InfoPane::Keys),
+                            KeyCode::Char('l') if key.modifiers == KeyModifiers::CONTROL && approval.is_none() =>
+                                display.show_info(InfoPane::Activity),
+                            _ if display.panel.is_some() => {
+                                display.handle_panel_key(key, &app, &mut options, &mut history);
                             }
                             KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                                 display.cursor = display.line_start();
@@ -896,6 +1376,31 @@ pub async fn open_with_prompt(
                             KeyCode::Enter if key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
                                 display.insert("\n"),
                             KeyCode::Enter if display.has_partial_command() => display.complete_selected_command(),
+                            KeyCode::Enter if display.composer.trim() == "/team" && approval.is_none() => {
+                                display.composer.clear();
+                                display.cursor = 0;
+                                display.open_team(&app, &options);
+                            }
+                            KeyCode::Enter if display.composer.trim() == "/sessions" && approval.is_none() && !busy => {
+                                display.composer.clear();
+                                display.cursor = 0;
+                                display.open_sessions(&app, &options);
+                            }
+                            KeyCode::Enter if display.composer.trim() == "/help" && approval.is_none() => {
+                                display.composer.clear();
+                                display.cursor = 0;
+                                display.show_info(InfoPane::Keys);
+                            }
+                            KeyCode::Enter if display.composer.trim() == "/plan" && approval.is_none() => {
+                                display.composer.clear();
+                                display.cursor = 0;
+                                display.show_info(InfoPane::Plan);
+                            }
+                            KeyCode::Enter if display.composer.trim() == "/activity" && approval.is_none() => {
+                                display.composer.clear();
+                                display.cursor = 0;
+                                display.show_info(InfoPane::Activity);
+                            }
                             KeyCode::Enter if busy && busy_command(&display.composer) => {
                                 let prompt = std::mem::take(&mut display.composer);
                                 display.cursor = 0;
@@ -905,7 +1410,26 @@ pub async fn open_with_prompt(
                                     display.push("command", format!("{error:#}"));
                                 }
                             }
+                            KeyCode::Enter if display.observing_run
+                                && !display.composer.trim().is_empty() && !display.composer.starts_with('/') => {
+                                display.replace("command", "This session is still active. Your draft is ready when it finishes.");
+                            }
                             KeyCode::Enter if !busy && !display.composer.trim().is_empty() => {
+                                if !display.composer.starts_with('/') {
+                                    let decision = refresh_saved_decision(&app, &mut display);
+                                    if let Err(error) = decision {
+                                        display.replace("command", format!("Could not read the saved decision: {error:#}"));
+                                        continue;
+                                    }
+                                    if display.pending_decision.as_ref().is_some_and(|(id, _)| options.resumed_from.as_ref() == Some(id)) {
+                                        display.replace("command", "Resolve the saved decision with /decide. Your draft is preserved.");
+                                        continue;
+                                    }
+                                    if display.history_unavailable {
+                                        display.replace("command", "Reopen the session or use /new before sending. Your draft is preserved.");
+                                        continue;
+                                    }
+                                }
                                 display.scroll_back = 0;
                                 let prompt = std::mem::take(&mut display.composer);
                                 display.cursor = 0;
@@ -917,16 +1441,11 @@ pub async fn open_with_prompt(
                                     }
                                     continue;
                                 }
-                                if display.observing_run {
-                                    display.push(
-                                        "command",
-                                        "This session is still active. Use /stop or /pause, or /new to start a separate conversation.",
-                                    );
-                                    continue;
-                                }
                                 display.push("you", prompt.clone());
                                 display.current_answer = None;
                                 display.status = "working".into();
+                                display.history_unavailable = false;
+                                display.attempt_started_ms = Some(crate::run_store::now_ms());
                                 busy = true;
                                 let (request_stop, receive_stop) = oneshot::channel();
                                 cancel = Some(request_stop);
@@ -954,22 +1473,37 @@ pub async fn open_with_prompt(
                         if let Ok(run) = app.runs.load(&id) {
                             display.active_run_number = run.number;
                             display.active_session_id = Some(session_key(&run).to_owned());
+                            display.attempt_started_ms = Some(run.created_ms);
                         }
                         options.resumed_from = Some(id.clone());
                         display.active_run_id = Some(id);
                         display.status = "working".into();
                     }
                     Update::Part(Event::Approval { tool, target, reply }) => {
+                        display.panel = None;
                         display.pending_approval = Some(format!("{tool} {target}"));
                         display.status = "needs approval".into();
                         approval = Some(reply);
                     }
                     Update::Part(event) => display.apply(event),
                     Update::Done(result) => {
+                        let history_available = if let Ok(run) = result.as_ref() {
+                            match app.history(run) {
+                                Ok(messages) => {
+                                    history = messages;
+                                    true
+                                }
+                                Err(error) => {
+                                    history.clear();
+                                    display.push("error", format!("Could not load session history: {error:#}"));
+                                    false
+                                }
+                            }
+                        } else {
+                            true
+                        };
                         match *result {
                             Ok(run) if run.status == RunStatus::Completed => {
-                                history = app.history(&run)?;
-                                display.seed_prompt_history(&history);
                                 options.resumed_from = Some(run.id.clone());
                                 display.active_run_id = Some(run.id.clone());
                                 display.active_session_id = Some(session_key(&run).to_owned());
@@ -1003,13 +1537,22 @@ pub async fn open_with_prompt(
                                     display.pending_decision = None;
                                 }
                             }
-                            Err(error) => { options.resumed_from = None; display.status = "failed".into(); display.push("error", format!("{error:#}")); }
+                            Err(error) => { display.status = "failed".into(); display.push("error", format!("{error:#}")); }
+                        }
+                        if !history_available {
+                            options.resumed_from = None;
+                            display.history_unavailable = true;
+                            display.status = "history unavailable".into();
                         }
                         display.current_answer = None;
+                        display.attempt_started_ms = None;
                         busy = false;
                         cancel = None;
                         approval = None;
                         display.pending_approval = None;
+                        if let Some(Panel::Team(menu)) = &mut display.panel {
+                            let _ = menu.refresh(&app, display.active_run_id.as_deref());
+                        }
                     }
                 }
             }
@@ -1054,16 +1597,14 @@ fn command(
         "/new" => {
             history.clear();
             options.resumed_from = None;
-            display.rows.clear();
-            display.plan.clear();
-            display.active_run_id = None;
-            display.active_session_id = None;
-            display.active_run_number = None;
-            display.observing_run = false;
-            display.pending_decision = None;
-            display.status = "ready".into();
+            options.write_scope.clone_from(&display.launcher_scope);
+            display.switch_to(Display::new(None));
         }
         "/help" => display.push("commands", command_help()),
+        "/activity" => {
+            let (label, details) = display.info(InfoPane::Activity);
+            display.push(label, details);
+        }
         "/model" => {
             if !argument.is_empty() {
                 app.use_connection(options, None, Some(argument))?;
@@ -1675,6 +2216,9 @@ fn set_options_for_run(app: &App, options: &mut Options, run: &RunRecord) {
     options.resumed_from = route.resumed_from;
     options.key_env = route.key_env;
     options.connection_id = route.connection_id;
+    options.write_scope = route.write_scope;
+    options.explicit_model = route.explicit_model;
+    options.explicit_effort = route.explicit_effort;
 }
 
 fn continue_from_run(
@@ -1685,11 +2229,7 @@ fn continue_from_run(
     run: &RunRecord,
 ) -> Result<()> {
     ensure!(run.status != RunStatus::Running, "session is still active");
-    *history = app.history(run)?;
-    set_options_for_run(app, options, run);
-    *display = Display::new(Some(run));
-    refresh_saved_decision(app, display)?;
-    display.seed_prompt_history(history);
+    focus_record(app, options, history, display, run.clone())?;
     display.status = format!(
         "ready to continue session · attempt A{}",
         run.number.unwrap_or_default()
@@ -1704,26 +2244,25 @@ fn focus_record(
     display: &mut Display,
     run: RunRecord,
 ) -> Result<()> {
-    set_options_for_run(app, options, &run);
-    *display = Display::new(Some(&run));
-    refresh_saved_decision(app, display)?;
+    ensure!(
+        display.launcher_scope.is_none() || run.write_scope == display.launcher_scope,
+        "this editor is restricted to its original file"
+    );
+    let mut next = Display::new(Some(&run));
+    refresh_saved_decision(app, &mut next)?;
+    let messages;
     if run.status == RunStatus::Running {
-        history.clear();
-        display.observing_run = true;
-        display.status = format!(
-            "observing session attempt A{}",
-            run.number.unwrap_or_default()
-        );
-        display.push("activity snapshot", activity_snapshot(app, &run)?);
+        messages = Vec::new();
+        next.observing_run = true;
+        next.status = "observing".into();
+        next.push("activity snapshot", activity_snapshot(app, &run)?);
     } else {
-        *history = app.history(&run)?;
-        display.seed_prompt_history(history);
-        display.status = format!(
-            "focused session · attempt A{} · {}",
-            run.number.unwrap_or_default(),
-            crate::cli::label(run.status)
-        );
+        messages = app.history(&run)?;
     }
+    next.restore_transcript(app, &run);
+    set_options_for_run(app, options, &run);
+    display.switch_to(next);
+    *history = messages;
     Ok(())
 }
 
@@ -2009,10 +2548,13 @@ async fn open_inline(
         .transpose()?
         .unwrap_or_default();
     let mut display = Display::new(previous.as_ref());
+    if previous.is_none() {
+        display.launcher_scope.clone_from(&options.write_scope);
+    }
     refresh_saved_decision(&app, &mut display)?;
     display.seed_prompt_history(&history);
     println!(
-        "Rust Agent Harness  {}  {}",
+        "Toolrest  {}  {}",
         sanitize_terminal(&options.workspace.display().to_string()),
         sanitize_terminal(&options.model)
     );
@@ -2275,6 +2817,35 @@ mod tests {
         assert!(summary.contains("turn=2"));
         assert!(!summary.contains("do-not-print-this"));
         assert!(!summary.contains("also-secret"));
+    }
+
+    #[test]
+    fn session_focus_restores_saved_write_scope_and_keeps_drafts_separate() {
+        let (_data, workspace, app, mut run, _owner) = run_fixture(RunStatus::Completed, None);
+        let mut options = app.options(workspace.path().to_owned());
+        let mut display = Display::new(None);
+        let mut history = Vec::new();
+        display.insert("draft for a new conversation");
+        run.write_scope = Some("notes.md".into());
+        app.runs.save(&run).unwrap();
+        focus_record(&app, &mut options, &mut history, &mut display, run.clone()).unwrap();
+        assert_eq!(
+            options.write_scope.as_deref(),
+            Some(std::path::Path::new("notes.md"))
+        );
+        assert!(display.composer.is_empty());
+        display.insert("draft for the saved session");
+
+        command(&app, &mut options, "/new", &mut history, &mut display).unwrap();
+        assert!(options.write_scope.is_none());
+        assert_eq!(display.composer, "draft for a new conversation");
+        focus_record(&app, &mut options, &mut history, &mut display, run).unwrap();
+        assert_eq!(display.composer, "draft for the saved session");
+    }
+
+    #[test]
+    fn paste_normalizes_line_endings_and_preserves_tabs() {
+        assert_eq!(clean_paste("one\r\n\ttwo\rthree\0"), "one\n\ttwo\nthree");
     }
 
     #[test]
