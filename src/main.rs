@@ -1,9 +1,10 @@
 mod admin;
 mod agent;
 mod app;
+mod budget;
 mod cli;
 mod connections;
-mod tuning;
+mod decisions;
 mod knowledge;
 mod library;
 mod mcp;
@@ -13,6 +14,7 @@ mod outputs;
 mod permissions;
 mod prices;
 mod projects;
+mod run_peers;
 mod run_store;
 mod skills;
 mod state;
@@ -21,6 +23,7 @@ mod tools;
 mod trace;
 mod tui;
 mod tui_view;
+mod tuning;
 mod vault;
 mod workers;
 mod worktrees;
@@ -66,7 +69,20 @@ async fn main() -> Result<()> {
         .take_while(|arg| arg != "--")
         .any(|arg| arg == "--trace" || arg.to_string_lossy().starts_with("--trace="));
     if !legacy {
-        return cli::main().await;
+        if let Err(error) = cli::main().await {
+            eprintln!("Error: {error:#}");
+            let code = if error.is::<tools::WorkspaceBusy>() {
+                6
+            } else if let Some(outcome) = error.downcast_ref::<run_store::Outcome>() {
+                outcome.exit_code()
+            } else {
+                error
+                    .downcast_ref::<cli::Exit>()
+                    .map_or(1, |exit| exit.code)
+            };
+            std::process::exit(i32::from(code));
+        }
+        return Ok(());
     }
     let args = LegacyArgs::parse();
     let agent = Agent::new(Options {
@@ -74,19 +90,32 @@ async fn main() -> Result<()> {
         base_url: args.base_url,
         model: args.model,
         effort: args.effort,
+        explicit_model: true,
+        explicit_effort: true,
+        protocol: Default::default(),
         key_env: None,
         connection_id: None,
         data_dir: None,
         team: None,
         role_slug: None,
+        team_run_id: None,
+        allow_peer_messages: false,
+        resumed_from: None,
         strict_delegation: false,
+        staffing_goal: Default::default(),
         instructions: String::new(),
         permissions: None,
+        decision_policy: None,
+        approval: None,
         mcp: Vec::new(),
+        project_scope: None,
+        knowledge_tools: false,
         interactive: false,
         images: Vec::new(),
         stall_timeout: 60,
+        wait_for_reset: false,
         max_budget: None,
+        budget_owner: None,
         allow_unpriced_budget: false,
         auto_continues: 0,
         allow_edits: args.allow_edits,

@@ -1,21 +1,21 @@
 # Workflow coverage
 
-Reference CLI `0.1.9-dev1` at `b98a4816758a`. The Rust implementation is in progress. The first column after each surface describes implemented paths. Compatibility includes behavior and output.
+The harness covers local terminal and headless workflows with direct provider APIs. Runtime state and tool decisions live in the harness data directory. The terminal and headless runner share a single binary and the same engine.
 
 | Surface | Implemented | Remaining |
 | --- | --- | --- |
-| Terminal | Native transcript, composer, streaming, keyboard scrollback, role and plan sidebar, approvals, session open, model switch, worktree list, inline and screen-reader modes | Full role inspection, decision tray, peer messaging, editing shortcuts, run and worktree interaction |
-| Headless run | Prompt, file or stdin, single or team execution, attachments, structured events, final answer file, permission modes, stall timeout, bounded plan continuation, strict delegation, estimated USD budget for single-agent runs | Usage-reset waits, decision policies, piped context plus positional prompt, budgeted worker chains, merge decisions |
-| Run history | Run list and filters, transcript, logs, continuation from ended runs, alternate model for continuation, interrupted owner detection and tool-result recovery | Session chain identity, pause and remote control, stable reference numbers after history changes, provider-native resume |
-| Projects | Register, select, show, list and remove local projects, quick mode, project kinds and provider settings, report limits | Setup interview, trust, saved ephemeral chats, complete project settings |
-| Connections and models | OpenAI-compatible connections, environment-based and encrypted stored credentials, live list/test, alias and tier mapping, configurable rates | Provider-specific transport and sign-in, presets, catalog price refresh and remapping workflow |
-| Team and worktrees | Chart, role and template management, nested Qwen report dispatch and delivery, worktree create/list/diff/merge/discard | Peer messages, conflict handling, template plugins and full import compatibility |
-| Org assistant | Show/import/export, model drafts and revisions, review/apply/undo/dismiss/restore for chart proposals, deterministic run summaries and edit retry trials with history and rollback | Cross-agent import discovery, integration recommendations, hybrid tuning, benchmark loop |
-| Knowledge and notes | Item and relation registry, search, retirement, notes and plan | Full engagement graph, retrieved run context, reference schema compatibility |
-| Permissions | Persistent modes and rules, interactive decisions, folder and reference records | Full folder grants, durable decision requests, per-action approvals and rule discovery |
-| MCP and skills | Project and library registries, tool discovery and calls over stdio and Streamable HTTP, role-scoped skill loading, imports and links | MCP OAuth, connector presets, assisted install, skill evaluation and suggestions |
-| Outputs and kit | Versioned artifact registration, preview, scoped model-assisted revision, notes, portable configuration import/export | Automatic artifact tracking, broader kit compatibility |
-| Usage and maintenance | Token and cache counts, estimated spend, CSV, model endpoint check, shell completions, vault recovery | Per-role usage, full diagnostics and provider-specific credential lifecycle |
+| Terminal | Native transcript, editable history, plan and role inspection, start with a prompt, session switching, pause and stop, live tool approvals, saved decisions, project save, worktree diff, inline and screen-reader modes | Desktop event subscriptions and concurrent decision panels |
+| Headless sessions | Piped context, images, typed completion and failure outcomes, portable results and live events, bounded plan continuation, deadline-aware retry, explicit merge holds, strict delegation, and a shared session budget | Replay of transient text and richer live event metadata |
+| Session history | Stable project attempt numbers, continuations, local control, interrupted tool recovery, saved replies, replay of lifecycle metadata, and scoped peer messaging | Session archive import and scheduling controls for paused sessions |
+| Projects | Registration, templates, local agent definition import, setup, saved quick sessions, trust inspection, staffing, review, report limits, and budget | Desktop trust approval and automatic storage retention |
+| Connections and models | Direct Chat Completions, Responses and Messages, route-bound continuation, cached first-party model discovery, connection enablement, tier mappings, vault or environment credentials and explicit local price overrides | Automatic price catalog for direct providers that do not expose pricing through their APIs |
+| Team and worktrees | Charts, nested reports, bounded staffing, scoped inboxes, branch reviews, isolated writer worktrees, and preflight | Automatic branch review and broader plugin interoperability |
+| Team chart and tuning | Chart proposals, local skill discovery and recommendations, explicit install and undo, attempt recaps, local and hybrid tuning, and independent benchmark trials | Broader integration recommendations |
+| Knowledge and notes | Engagement graph, bounded read-only search and recall with evidence IDs, note revisions, retirement and plan | Agent-authored graph changes and graph migration |
+| Permissions | Persistent rules, descriptor-relative registered folders and references, live approvals and saved decisions with exact one-time native file approval | Provider-side safety classifier and durable approval for other effectful tools |
+| MCP and skills | Stdio and Streamable HTTP, native PKCE OAuth, vault-backed tokens, live library links and scoped overrides, local connector assistance and role-scoped skills | Live interoperability with more OAuth providers and richer installation assistance |
+| Outputs and kit | Registration, version capture and restore, notes and revision, native project bundles, and portable skills, connectors, and team templates with digest-bound apply and rollback | Broader external bundle interoperability |
+| Usage and maintenance | Trace-derived spend, calendar ranges, per-role and model views, overview and safe CSV export, endpoint check, shell completions and vault recovery | Full host diagnostics and cost refresh from provider feeds |
 
 ## Performance
 
@@ -29,4 +29,3 @@ The held-out `flatten-empty-parent-v1` fixture ran through the normal Rust `exec
 The Rust runner used five model calls per trial after adding batched edits. Median uncached input was 2,172 tokens for Rust and 3,458 for Pi. Median completion was 503 and 680 tokens respectively. The preceding exact-match edit implementation used nine, including three rejected edit attempts. Timing runs through the final grader. One small fixture is insufficient to establish general quality or speed.
 
 A separate 15-launch `--version` check measured median startup of 8.0 ms for Rust and 417.7 ms for Pi on the development Mac.
-

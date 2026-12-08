@@ -2,10 +2,19 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Result, ensure};
+use clap::ValueEnum;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
+use crate::model::Protocol;
 use crate::state;
+
+pub mod auth;
+pub mod catalog;
+
+fn enabled_by_default() -> bool {
+    true
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Connection {
@@ -13,8 +22,52 @@ pub struct Connection {
     pub base_url: String,
     pub model: String,
     pub effort: String,
+    #[serde(default)]
+    pub protocol: Protocol,
     pub key_env: Option<String>,
     pub tiers: BTreeMap<String, String>,
+    /// Disabled connections are retained for inspection and later re-enabling, but cannot be routed.
+    #[serde(default = "enabled_by_default")]
+    pub enabled: bool,
+}
+
+/// First-party endpoint presets. They provide a provider URL and wire protocol; callers still
+/// choose a model so the harness never silently pins an outdated model name.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, ValueEnum)]
+pub enum Preset {
+    #[serde(rename = "anthropic")]
+    Anthropic,
+    #[value(name = "openai")]
+    #[serde(rename = "openai")]
+    OpenAi,
+    #[value(name = "openai-chat")]
+    #[serde(rename = "openai-chat")]
+    OpenAiChat,
+}
+
+impl Preset {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::OpenAi => "openai",
+            Self::OpenAiChat => "openai-chat",
+        }
+    }
+
+    pub fn base_url(self) -> &'static str {
+        match self {
+            Self::Anthropic => "https://api.anthropic.com/v1",
+            Self::OpenAi | Self::OpenAiChat => "https://api.openai.com/v1",
+        }
+    }
+
+    pub fn protocol(self) -> Protocol {
+        match self {
+            Self::Anthropic => Protocol::AnthropicMessages,
+            Self::OpenAi => Protocol::OpenAiResponses,
+            Self::OpenAiChat => Protocol::ChatCompletions,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -26,10 +79,11 @@ pub struct Connections {
 fn validate_id(id: &str) -> Result<()> {
     ensure!(
         !id.is_empty()
+            && id.len() <= 200
             && id
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')),
-        "invalid connection id: {id:?}"
+        "invalid connection id (expected 1-200 ASCII letters, numbers, dots, underscores, or hyphens): {id:?}"
     );
     Ok(())
 }
@@ -68,12 +122,24 @@ fn validate_key_env(name: &str) -> Result<()> {
 }
 
 impl Connection {
+    #[cfg(test)]
     pub fn new(
         id: &str,
         base_url: &str,
         model: &str,
         effort: &str,
         key_env: Option<&str>,
+    ) -> Result<Self> {
+        Self::with_protocol(id, base_url, model, effort, key_env, Protocol::default())
+    }
+
+    pub fn with_protocol(
+        id: &str,
+        base_url: &str,
+        model: &str,
+        effort: &str,
+        key_env: Option<&str>,
+        protocol: Protocol,
     ) -> Result<Self> {
         validate_id(id)?;
         validate_endpoint(base_url)?;
@@ -87,8 +153,10 @@ impl Connection {
             base_url: base_url.to_string(),
             model: model.to_string(),
             effort: effort.to_string(),
+            protocol,
             key_env: key_env.map(str::to_string),
             tiers: BTreeMap::new(),
+            enabled: true,
         })
     }
 
@@ -135,12 +203,19 @@ impl Connection {
         ensure!(
             self.tiers
                 .iter()
-                .all(|(tier, model)| !tier.trim().is_empty() && !model.trim().is_empty()),
-            "connection {}: tier entries must be non-empty",
+                .all(|(tier, model)| valid_mapping_part(tier) && valid_mapping_part(model)),
+            "connection {}: tier names and model IDs must be trimmed printable text no longer than 200 characters",
             self.id
         );
         Ok(())
     }
+}
+
+fn valid_mapping_part(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.len() <= 200
+        && !value.chars().any(char::is_control)
+        && value == value.trim()
 }
 
 impl Connections {
@@ -158,6 +233,17 @@ impl Connections {
             .ok_or_else(|| anyhow::anyhow!("unknown connection: {id}"))
     }
 
+    /// Resolve a connection for routing, refusing providers the user has turned off.
+    pub fn get_enabled(&self, id: Option<&str>) -> Result<&Connection> {
+        let connection = self.get(id)?;
+        ensure!(
+            connection.enabled,
+            "connection {} is disabled; enable it before routing requests",
+            connection.id
+        );
+        Ok(connection)
+    }
+
     pub fn upsert(&mut self, entry: Connection) -> Result<()> {
         entry.validate()?;
         match self
@@ -169,7 +255,11 @@ impl Connections {
             None => self.entries.push(entry),
         }
         if self.default.is_none() {
-            self.default = self.entries.first().map(|entry| entry.id.clone());
+            self.default = self
+                .entries
+                .iter()
+                .find(|entry| entry.enabled)
+                .map(|entry| entry.id.clone());
         }
         Ok(())
     }
@@ -182,9 +272,34 @@ impl Connections {
             .ok_or_else(|| anyhow::anyhow!("unknown connection: {id}"))?;
         let entry = self.entries.remove(pos);
         if self.default.as_deref() == Some(id) {
-            self.default = self.entries.first().map(|entry| entry.id.clone());
+            self.default = self
+                .entries
+                .iter()
+                .find(|entry| entry.enabled)
+                .map(|entry| entry.id.clone());
         }
         Ok(entry)
+    }
+
+    /// Enable or disable an existing connection without deleting its credentials or tier mappings.
+    pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<&Connection> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == id)
+            .ok_or_else(|| anyhow::anyhow!("unknown connection: {id}"))?;
+        entry.enabled = enabled;
+
+        if !enabled && self.default.as_deref() == Some(id) {
+            self.default = self
+                .entries
+                .iter()
+                .find(|entry| entry.enabled)
+                .map(|entry| entry.id.clone());
+        } else if enabled && self.default.is_none() {
+            self.default = Some(id.to_string());
+        }
+        self.get(Some(id))
     }
 
     fn validate(&self) -> Result<()> {
@@ -199,8 +314,10 @@ impl Connections {
         }
         if let Some(id) = &self.default {
             ensure!(
-                self.entries.iter().any(|entry| &entry.id == id),
-                "default connection {id:?} is not defined"
+                self.entries
+                    .iter()
+                    .any(|entry| &entry.id == id && entry.enabled),
+                "default connection {id:?} is not defined or is disabled"
             );
         }
         Ok(())
@@ -273,6 +390,41 @@ mod tests {
         entry.tiers.insert("default".into(), "gpt-turbo".into());
         assert_eq!(entry.resolve(None), "gpt-turbo");
         assert_eq!(entry.resolve(Some("pinned")), "pinned");
+    }
+
+    #[test]
+    fn legacy_connections_default_to_chat_completions_and_presets_are_explicit() {
+        let legacy: Connection = serde_json::from_str(
+            r#"{"id":"legacy","base_url":"https://api.example.com/v1","model":"m","effort":"low","key_env":null,"tiers":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.protocol, Protocol::default());
+        assert_eq!(Preset::Anthropic.base_url(), "https://api.anthropic.com/v1");
+        assert_eq!(Preset::Anthropic.protocol(), Protocol::AnthropicMessages);
+        assert_eq!(Preset::OpenAi.protocol(), Protocol::OpenAiResponses);
+        assert_eq!(Preset::OpenAiChat.protocol(), Protocol::ChatCompletions);
+    }
+
+    #[test]
+    fn disabled_connections_are_preserved_and_default_moves_to_an_enabled_entry() {
+        let legacy: Connection = serde_json::from_str(
+            r#"{"id":"legacy","base_url":"https://api.example.com/v1","model":"m","effort":"low","key_env":null,"tiers":{}}"#,
+        )
+        .unwrap();
+        assert!(legacy.enabled);
+
+        let mut registry = Connections::default();
+        registry.upsert(sample("first")).unwrap();
+        registry.upsert(sample("second")).unwrap();
+        registry.set_enabled("first", false).unwrap();
+        assert!(registry.get_enabled(Some("first")).is_err());
+        assert_eq!(registry.get_enabled(None).unwrap().id, "second");
+        assert_eq!(registry.default.as_deref(), Some("second"));
+        assert!(!registry.get(Some("first")).unwrap().enabled);
+        registry.set_enabled("second", false).unwrap();
+        assert_eq!(registry.default, None);
+        registry.set_enabled("first", true).unwrap();
+        assert_eq!(registry.default.as_deref(), Some("first"));
     }
 
     #[test]

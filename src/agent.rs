@@ -1,11 +1,14 @@
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
-use crate::model::Model;
+use crate::budget::Budget;
+use crate::decisions::{Decisions, NeedsDecision, Policy};
+use crate::model::{Model, Protocol};
 use crate::permissions::{Decision, Mode, Permissions};
+use crate::run_store::Outcome;
 use crate::tools::Workspace;
 use crate::trace::Trace;
 use crate::workers;
@@ -22,19 +25,32 @@ pub struct Options {
     pub base_url: String,
     pub model: String,
     pub effort: String,
+    pub explicit_model: bool,
+    pub explicit_effort: bool,
+    pub protocol: Protocol,
     pub key_env: Option<String>,
     pub connection_id: Option<String>,
     pub data_dir: Option<PathBuf>,
     pub team: Option<workers::Plan>,
     pub role_slug: Option<String>,
+    pub team_run_id: Option<String>,
+    pub allow_peer_messages: bool,
+    pub resumed_from: Option<String>,
     pub strict_delegation: bool,
+    pub staffing_goal: crate::projects::StaffingGoal,
     pub instructions: String,
     pub permissions: Option<Permissions>,
+    pub decision_policy: Option<Policy>,
+    pub approval: Option<crate::decisions::Approval>,
     pub mcp: Vec<crate::mcp::Server>,
+    pub project_scope: Option<String>,
+    pub knowledge_tools: bool,
     pub interactive: bool,
     pub images: Vec<Value>,
     pub stall_timeout: u64,
+    pub wait_for_reset: bool,
     pub max_budget: Option<f64>,
+    pub budget_owner: Option<String>,
     pub allow_unpriced_budget: bool,
     pub auto_continues: usize,
     pub allow_edits: bool,
@@ -46,11 +62,36 @@ pub struct Options {
 }
 
 impl Options {
+    pub fn can_write(&self) -> bool {
+        if self
+            .permissions
+            .as_ref()
+            .is_some_and(|policy| policy.mode == Mode::Plan)
+        {
+            return false;
+        }
+        self.allow_edits
+            || self.approval.is_some()
+            || self.interactive
+            || self.permissions.as_ref().is_some_and(|policy| {
+                matches!(policy.mode, Mode::AcceptEdits | Mode::BypassPermissions)
+                    || policy.rules.iter().any(|rule| {
+                        matches!(rule.tool.as_str(), "edit_file" | "write_file")
+                            && rule.effect == crate::permissions::Effect::Allow
+                    })
+            })
+    }
+
     pub fn key(&self) -> Result<Option<String>> {
+        if let (Some(id), Some(data)) = (&self.connection_id, &self.data_dir) {
+            let registry = crate::connections::load(&data.join("connections.json"))?;
+            registry.get_enabled(Some(id))?;
+        }
         if let Some(name) = &self.key_env {
-            return Ok(Some(
-                std::env::var(name).with_context(|| format!("set credential variable {name}"))?,
-            ));
+            return Ok(Some(std::env::var(name).map_err(|_| {
+                anyhow::Error::new(Outcome::AuthError)
+                    .context(format!("set credential variable {name}"))
+            })?));
         }
         if let (Some(id), Some(data)) = (&self.connection_id, &self.data_dir) {
             return crate::vault::Vault::new(data).connection_key(id, &self.base_url);
@@ -84,6 +125,10 @@ impl StepStatus {
 }
 
 pub enum Event {
+    Started {
+        id: String,
+        session_id: String,
+    },
     Text(String),
     Plan(Vec<PlanStep>),
     Tool {
@@ -101,6 +146,7 @@ pub enum Event {
 pub struct Response {
     pub answer: String,
     pub messages: Vec<Value>,
+    pub outcome: Outcome,
 }
 
 pub struct Agent {
@@ -112,16 +158,29 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(options: Options) -> Result<Self> {
-        let writable = options.allow_edits
-            || options.interactive
-            || options.permissions.as_ref().is_some_and(|policy| {
-                matches!(policy.mode, Mode::AcceptEdits | Mode::BypassPermissions)
-                    || policy.rules.iter().any(|rule| {
-                        matches!(rule.tool.as_str(), "edit_file" | "write_file")
-                            && rule.effect == crate::permissions::Effect::Allow
-                    })
-            });
-        let workspace = Workspace::open(&options.workspace, writable, options.check.clone())?;
+        let (folders, references) =
+            options
+                .permissions
+                .as_ref()
+                .map_or((&[][..], &[][..]), |permissions| {
+                    (
+                        permissions.folders.as_slice(),
+                        permissions.references.as_slice(),
+                    )
+                });
+        let folders = if options.team_run_id.is_some() {
+            &[][..]
+        } else {
+            folders
+        };
+        let workspace = Workspace::open_scoped(
+            &options.workspace,
+            options.can_write(),
+            options.check.clone(),
+            folders,
+            references,
+            options.write_scope.as_deref(),
+        )?;
         let key = options.key()?;
         let rate = options
             .data_dir
@@ -135,19 +194,16 @@ impl Agent {
                 "budget must be finite and nonnegative"
             );
             ensure!(
-                options.team.is_none(),
-                "use --team single with a spend budget"
-            );
-            ensure!(
-                rate.is_some() || options.allow_unpriced_budget,
+                options.budget_owner.is_some() || rate.is_some() || options.allow_unpriced_budget,
                 "model price unavailable; configure it with models prices or use --allow-unpriced-budget"
             );
         }
-        let model = Model::with_read_timeout(
+        let model = Model::with_protocol_and_read_timeout(
             &options.base_url,
             options.model.clone(),
             options.effort.clone(),
             key,
+            options.protocol,
             Duration::from_secs(options.stall_timeout),
         )?;
         Ok(Self {
@@ -186,6 +242,8 @@ impl Agent {
             json!({
                 "workspace":self.workspace.path, "endpoint":self.model.endpoint.as_str(),
                 "requested_model":self.model.name, "reasoning_effort":self.model.effort,
+                "protocol": self.options.protocol, "role": self.options.role_slug,
+                "staffing_goal": self.options.staffing_goal,
                 "allow_edits":self.options.allow_edits,"max_turns":self.options.max_turns,
                 "seconds":self.options.seconds,"completion_budget":self.options.completion_budget,
             }),
@@ -194,12 +252,56 @@ impl Agent {
             .file_name()
             .and_then(|part| part.to_str())
             .unwrap_or_default();
+        let budget = if let Some(id) = &self.options.team_run_id {
+            let data = self
+                .options
+                .data_dir
+                .as_ref()
+                .context("worker data directory is missing")?;
+            let store = crate::run_store::RunStore::open(data)?;
+            let root = store.load(id)?;
+            let owner = root.budget_owner.as_deref().unwrap_or(id);
+            let budget = Budget::inherit(&store.directory(owner)?)?;
+            ensure!(
+                root.budget_owner.is_none() || budget.is_some(),
+                "shared budget ledger is missing"
+            );
+            budget
+        } else if let Some(id) = &self.options.budget_owner {
+            let data = self
+                .options
+                .data_dir
+                .as_ref()
+                .context("budget data directory is missing")?;
+            let directory = crate::run_store::RunStore::open(data)?.directory(id)?;
+            let budget =
+                Budget::inherit(&directory)?.context("session budget ledger is missing")?;
+            if let Some(cap) = self.options.max_budget {
+                budget.tighten(cap)?;
+            }
+            Some(budget)
+        } else if let Some(maximum) = self.options.max_budget {
+            Some(Budget::start(
+                &parent,
+                maximum,
+                self.options.allow_unpriced_budget,
+            )?)
+        } else {
+            None
+        };
         let result = tokio::time::timeout(
             Duration::from_secs(self.options.seconds),
-            self.converse(prompt, messages, &mut trace, observer, run_id),
+            self.converse(
+                prompt,
+                messages,
+                &mut trace,
+                observer,
+                run_id,
+                budget.as_ref(),
+            ),
         )
         .await
-        .context("task deadline exceeded")
+        .map_err(|_| anyhow::Error::new(Outcome::Stalled).context("task deadline exceeded"))
         .and_then(|result| result);
         match &result {
             Ok(_) => trace.record("run_end", json!({"state":"answered"}))?,
@@ -218,9 +320,51 @@ impl Agent {
         trace: &mut Trace,
         observer: &mut (dyn FnMut(Event) + Send),
         run_id: &str,
+        budget: Option<&Budget>,
     ) -> Result<Response> {
+        let started = Instant::now();
         let mut tools = self.workspace.definitions();
-        let planning = self.options.interactive || self.options.team.is_some();
+        let knowledge_scope = self
+            .options
+            .data_dir
+            .as_ref()
+            .zip(self.options.project_scope.as_ref());
+        let peers = knowledge_scope.filter(|_| {
+            self.options.allow_peer_messages
+                && self.options.team_run_id.is_none()
+                && run_id.starts_with("r-")
+        });
+        if peers.is_some() {
+            tools.extend(crate::run_peers::tools());
+        }
+        if self.options.knowledge_tools && knowledge_scope.is_some() {
+            tools.extend(crate::knowledge::run_tool_definitions());
+        }
+        let output_scope = match (&self.options.data_dir, &self.options.project_scope) {
+            (Some(data), Some(project))
+                if self.options.team_run_id.is_none()
+                    && run_id.starts_with("r-")
+                    && self
+                        .options
+                        .permissions
+                        .as_ref()
+                        .is_none_or(|policy| policy.mode != Mode::Plan) =>
+            {
+                tools.push(json!({"type":"function","function":{
+                    "name":"register_output","description":"Save a versioned snapshot of an artifact produced for the user inside this workspace.",
+                    "parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}
+                }}));
+                Some((data, project))
+            }
+            _ => None,
+        };
+        let mut decisions = self.options.decision_policy.as_ref().map(Policy::run);
+        let mut approval = self.options.approval.clone();
+        if decisions.is_some() {
+            tools.extend(Decisions::tools());
+        }
+        let planning =
+            self.options.interactive || self.options.team.is_some() || decisions.is_some();
         if planning {
             tools.push(json!({"type":"function","function":{
                 "name":"update_plan","description":"Replace the task plan when coordinating multiple steps.",
@@ -230,10 +374,20 @@ impl Agent {
                     },"required":["task","status"]}}
                 },"required":["steps"]}
             }}));
+            tools.push(json!({"type":"function","function":{
+                "name":"mark_blocked","description":"End the run when an unmet prerequisite prevents safe progress.",
+                "parameters":{"type":"object","properties":{"reason":{"type":"string"}},"required":["reason"],"additionalProperties":false}
+            }}));
         }
         let mut plan = Vec::<PlanStep>::new();
         let mut auto_continues = self.options.auto_continues;
-        let mut mcp = crate::mcp::Tools::open(&self.options.mcp, self.workspace()).await?;
+        let mut mcp = crate::mcp::Tools::open(
+            &self.options.mcp,
+            self.workspace(),
+            self.options.data_dir.as_deref(),
+            self.options.project_scope.as_deref(),
+        )
+        .await?;
         tools.append(&mut mcp.schemas);
         let mut workers = self
             .options
@@ -247,9 +401,25 @@ impl Agent {
             .first()
             .is_none_or(|message| message["role"] != "system")
         {
-            let content = format!("{SYSTEM}{}", self.options.instructions);
+            let guidance = self
+                .options
+                .team
+                .as_ref()
+                .map_or("", |_| self.options.staffing_goal.guidance());
+            let content = format!("{SYSTEM}{}{guidance}", self.options.instructions);
             messages.insert(0, json!({"role":"system","content":content}));
         }
+        let context = if let (Some(data), Some(project)) =
+            (&self.options.data_dir, &self.options.project_scope)
+        {
+            crate::knowledge::Store::open(data, project)?.context_block(prompt, 800)
+        } else {
+            None
+        };
+        let prompt = context.map_or_else(
+            || prompt.to_owned(),
+            |context| format!("{context}\n\n{prompt}"),
+        );
         let content = if self.options.images.is_empty() {
             json!(prompt)
         } else {
@@ -261,34 +431,58 @@ impl Agent {
         trace.record("message", user.clone())?;
         messages.push(user);
         let mut remaining = u64::from(self.options.completion_budget);
-        let mut budget = self.options.max_budget;
         let mut asked_to_wait = false;
         let mut asked_to_assign = false;
         for index in 1..=self.options.max_turns as usize {
             ensure!(remaining > 0, "completion token budget exhausted");
-            let limit = remaining.min(4096);
-            let limit = match (self.rate, budget) {
-                (Some(rate), Some(remaining)) => {
-                    rate.reserve(remaining, limit, &messages, &tools)?
+            let ceiling = remaining.min(4096);
+            let mut attempts = 0;
+            let (turn, limit, reservation) = loop {
+                let (limit, reservation) = match budget {
+                    Some(budget) => budget.reserve(self.rate, ceiling, &messages, &tools)?,
+                    None => (ceiling, None),
+                };
+                let attempt = self
+                    .model
+                    .complete(&messages, &tools, limit as u32, index, trace, &mut |text| {
+                        observer(Event::Text(text.to_owned()))
+                    })
+                    .await;
+                match attempt {
+                    Ok(turn) => break (turn, limit, reservation),
+                    Err(error) => {
+                        let http = error.downcast_ref::<crate::model::HttpError>();
+                        if http.is_some_and(|http| matches!(http.status.as_u16(), 401 | 403 | 429))
+                            && let Some(reservation) = reservation
+                        {
+                            reservation.settle(Some(0.0))?;
+                        }
+                        let delay = http
+                            .filter(|http| http.status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+                            .and_then(|http| http.retry_after)
+                            .map(|delay| delay.max(Duration::from_millis(100)));
+                        let deadline = Duration::from_secs(self.options.seconds);
+                        let Some(delay) = delay.filter(|delay| {
+                            self.options.wait_for_reset
+                                && attempts < 3
+                                && *delay < deadline.saturating_sub(started.elapsed())
+                        }) else {
+                            return Err(error);
+                        };
+                        attempts += 1;
+                        trace.record(
+                            "rate_limit_wait",
+                            json!({"turn":index,"delay_ms":delay.as_millis(),"attempt":attempts}),
+                        )?;
+                        tokio::time::sleep(delay).await;
+                    }
                 }
-                _ => limit,
             };
-            let turn = self
-                .model
-                .complete(&messages, &tools, limit as u32, index, trace, &mut |text| {
-                    observer(Event::Text(text.to_owned()))
-                })
-                .await?;
             if let Some(rate) = self.rate {
                 let cost = rate.charge(&turn.usage);
                 trace.record("usage_cost", json!({"turn":index,"estimated_usd":cost}))?;
-                if let Some(remaining) = &mut budget {
-                    *remaining -= cost.context("missing model usage for the spend budget")?;
-                    ensure!(
-                        *remaining >= -0.000000001,
-                        "estimated spend budget exhausted"
-                    );
-                    *remaining = remaining.max(0.0);
+                if let Some(reservation) = reservation {
+                    reservation.settle(cost)?;
                 }
             }
             let spent = turn.usage["completion_tokens"].as_u64().unwrap_or(limit);
@@ -300,11 +494,11 @@ impl Agent {
                 if let Some(pool) = &workers {
                     let missing = pool.unassigned();
                     if self.options.strict_delegation && !missing.is_empty() {
-                        ensure!(
-                            !asked_to_assign,
-                            "strict delegation incomplete for {}",
-                            missing.join(", ")
-                        );
+                        if asked_to_assign {
+                            return Err(anyhow::Error::new(Outcome::DelegationIncomplete).context(
+                                format!("strict delegation incomplete for {}", missing.join(", ")),
+                            ));
+                        }
                         asked_to_assign = true;
                         let message = json!({"role":"user","content":format!("Assign tasks to the remaining direct reports and read their results: {}", missing.join(", "))});
                         trace.record("message", message.clone())?;
@@ -313,13 +507,17 @@ impl Agent {
                     }
                     let pending = pool.pending();
                     if !pending.is_empty() {
-                        ensure!(!asked_to_wait, "agent ended with outstanding reports");
+                        if asked_to_wait {
+                            return Err(anyhow::Error::new(Outcome::DelegationIncomplete)
+                                .context("agent ended with outstanding reports"));
+                        }
                         asked_to_wait = true;
                         messages.push(json!({"role":"user","content":format!("Wait for the outstanding reports before finalizing: {}", pending.join(", "))}));
                         continue;
                     }
                 }
-                if auto_continues > 0 && plan.iter().any(|step| step.status != StepStatus::Done) {
+                let pending_plan = plan.iter().any(|step| step.status != StepStatus::Done);
+                if auto_continues > 0 && pending_plan {
                     auto_continues -= 1;
                     let pending = plan
                         .iter()
@@ -332,9 +530,27 @@ impl Agent {
                     messages.push(message);
                     continue;
                 }
+                let mut outcome = if pending_plan {
+                    Outcome::IncompletePlan
+                } else if plan.is_empty() {
+                    Outcome::CompletedUnplanned
+                } else {
+                    Outcome::Completed
+                };
+                if let (Some(pool), Some(decisions)) = (&workers, &mut decisions)
+                    && !pending_plan
+                {
+                    let pending = pool.unmerged()?;
+                    if !pending.is_empty()
+                        && !decisions.merges(serde_json::to_value(pending)?, trace)?
+                    {
+                        outcome = Outcome::UnmergedConflicts;
+                    }
+                }
                 return Ok(Response {
                     answer: turn.text,
                     messages,
+                    outcome,
                 });
             }
             for call in turn.calls.values() {
@@ -350,28 +566,66 @@ impl Agent {
                     running: true,
                     ok: true,
                 });
-                let result = if name == "update_plan" && planning {
+                let mut approved_preimage_sha256 = None;
+                let result = if let Some(decisions) = &mut decisions
+                    && Decisions::handles(name)
+                {
+                    decisions.execute(name, &call.function.arguments, trace)
+                } else if name == "update_plan" && planning {
                     update_plan(&call.function.arguments, &mut plan, observer)
+                } else if name == "mark_blocked" && planning {
+                    mark_blocked(&call.function.arguments)
+                } else if let Err(error) = self
+                    .authorize(call, trace, observer, decisions.as_mut(), &mut approval)
+                    .await
+                    .map(|preimage| approved_preimage_sha256 = preimage)
+                {
+                    Err(error)
                 } else if let Some(pool) = workers.as_mut()
-                    && matches!(name.as_str(), "spawn_report" | "wait_report")
+                    && team_tool(name)
                 {
                     pool.execute(name, &call.function.arguments).await
+                } else if name == "register_output"
+                    && let Some((data, project)) = output_scope
+                {
+                    self.register_output(data, project, run_id, &call.function.arguments)
+                } else if self.options.knowledge_tools
+                    && crate::knowledge::handles_run_tool(name)
+                    && let Some((data, project)) = knowledge_scope
+                {
+                    crate::knowledge::Store::open(data, project)?
+                        .run_tool(name, &call.function.arguments)
+                } else if let Some((data, project)) = peers
+                    && crate::run_peers::handles(name)
+                {
+                    crate::run_peers::call(data, project, run_id, name, &call.function.arguments)
+                } else if mcp.contains(name) {
+                    mcp.call(name, &call.function.arguments).await
                 } else {
-                    match self.authorize(call, trace, observer).await {
-                        Ok(()) if mcp.contains(name) => {
-                            mcp.call(name, &call.function.arguments).await
-                        }
-                        Ok(()) => {
-                            self.workspace
-                                .execute(name, &call.function.arguments, &call.id, trace)
-                                .await
-                        }
-                        Err(error) => Err(error),
-                    }
+                    self.workspace
+                        .execute(
+                            name,
+                            &call.function.arguments,
+                            &call.id,
+                            trace,
+                            approved_preimage_sha256.as_deref(),
+                        )
+                        .await
                 };
-                let output = match result {
-                    Ok(value) => value,
-                    Err(error) => json!({"error":format!("{error:#}")}),
+                let (output, blocked) = match result {
+                    Ok(value) => (value, None),
+                    Err(mut error) => {
+                        let blocked = if let Some(pending) = error.downcast_mut::<NeedsDecision>() {
+                            pending.0.tool_call_id = Some(call.id.clone());
+                            true
+                        } else {
+                            error.is::<Outcome>()
+                        };
+                        (
+                            json!({"error":format!("{error:#}")}),
+                            blocked.then_some(error),
+                        )
+                    }
                 };
                 trace.record(
                     "tool_result",
@@ -382,6 +636,9 @@ impl Agent {
                     running: false,
                     ok: output.get("error").is_none() && output["ok"] != false,
                 });
+                if let Some(error) = blocked {
+                    return Err(error);
+                }
                 messages.push(json!({"role":"tool","tool_call_id":call.id,"content":serde_json::to_string(&output)?}));
             }
         }
@@ -393,7 +650,9 @@ impl Agent {
         call: &crate::model::ToolCall,
         trace: &mut Trace,
         observer: &mut (dyn FnMut(Event) + Send),
-    ) -> Result<()> {
+        decisions: Option<&mut Decisions<'_>>,
+        approval: &mut Option<crate::decisions::Approval>,
+    ) -> Result<Option<String>> {
         let name = call.function.name.as_str();
         if matches!(name, "edit_file" | "write_file")
             && let Some(scope) = &self.options.write_scope
@@ -410,31 +669,132 @@ impl Agent {
         if let Some(permissions) = &self.options.permissions {
             let arguments: Value = serde_json::from_str(&call.function.arguments)?;
             let target = arguments["path"].as_str().unwrap_or("");
+            if name == "register_output" {
+                ensure!(
+                    permissions.evaluate_action("read_file", &arguments, self.workspace(), &[])
+                        == Decision::Allow,
+                    "artifact registration requires read access to the file"
+                );
+            }
             let explicit = (self.options.allow_edits && matches!(name, "edit_file" | "write_file"))
-                || (!self.options.check.is_empty() && name == "run_check");
-            let approved = match permissions.evaluate(name, target) {
+                || (!self.options.check.is_empty() && name == "run_check")
+                || (self.options.team.is_some() && team_tool(name))
+                || name == "register_output"
+                || (self.options.allow_peer_messages && crate::run_peers::handles(name));
+            let single_approval = approval
+                .as_ref()
+                .is_some_and(|approval| approval.tool == name && approval.arguments == arguments);
+            let mut approved_preimage_sha256 = single_approval
+                .then(|| {
+                    approval
+                        .as_ref()
+                        .and_then(|approval| approval.preimage_sha256.clone())
+                })
+                .flatten();
+            if single_approval {
+                approval.take();
+            }
+            let approved = match permissions.evaluate_action(
+                name,
+                &arguments,
+                self.workspace(),
+                &self.options.check,
+            ) {
                 Decision::Allow => true,
                 Decision::Deny => false,
-                Decision::Ask if explicit => true,
+                Decision::Ask if explicit || single_approval => true,
                 Decision::Ask if self.options.interactive => {
+                    let preimage = if name == "edit_file" {
+                        Some(self.workspace.preimage_sha256(Path::new(target))?)
+                    } else {
+                        None
+                    };
                     let (reply, response) = tokio::sync::oneshot::channel();
                     observer(Event::Approval {
                         tool: name.to_string(),
                         target: target.to_string(),
                         reply,
                     });
-                    response.await.unwrap_or(false)
+                    let approved = response.await.unwrap_or(false);
+                    if approved {
+                        approved_preimage_sha256 = preimage;
+                    }
+                    approved
                 }
-                Decision::Ask => false,
+                Decision::Ask => {
+                    if let Some(decisions) = decisions {
+                        let preimage = if name == "edit_file" {
+                            Some(self.workspace.preimage_sha256(Path::new(target))?)
+                        } else {
+                            None
+                        };
+                        decisions.permission(
+                            name,
+                            target,
+                            &arguments,
+                            preimage.as_deref(),
+                            trace,
+                        )?;
+                    }
+                    false
+                }
             };
             trace.record(
                 "permission",
                 json!({"id":call.id,"tool":name,"allowed":approved}),
             )?;
+            if single_approval && approved {
+                trace.record("decision_applied", json!({"tool":name,"id":call.id}))?;
+            }
             ensure!(approved, "permission denied for {name}");
+            return Ok(approved_preimage_sha256);
         }
-        Ok(())
+        Ok(None)
     }
+
+    fn register_output(
+        &self,
+        data: &Path,
+        project: &str,
+        run_id: &str,
+        encoded: &str,
+    ) -> Result<Value> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Artifact {
+            path: PathBuf,
+        }
+        let artifact: Artifact = serde_json::from_str(encoded)?;
+        let record = crate::outputs::Store::open(data, project)?.register(
+            self.workspace(),
+            &artifact.path,
+            run_id,
+        )?;
+        let version = record
+            .versions
+            .last()
+            .context("artifact version is missing")?;
+        Ok(
+            json!({"id":record.id,"path":record.relative_path,"version":version.number,"bytes":version.bytes}),
+        )
+    }
+}
+
+fn mark_blocked(encoded: &str) -> Result<Value> {
+    let arguments: Value = serde_json::from_str(encoded)?;
+    let reason = arguments["reason"].as_str().unwrap_or_default().trim();
+    ensure!(
+        !reason.is_empty() && reason.len() <= 4096,
+        "provide a blocked reason of 1 to 4096 bytes"
+    );
+    Err(anyhow::Error::new(Outcome::Blocked).context(reason.to_owned()))
+}
+
+fn team_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "spawn_report" | "wait_report" | "send_team_message" | "read_team_messages"
+    )
 }
 
 fn update_plan(

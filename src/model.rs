@@ -1,16 +1,80 @@
 use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
-use reqwest::{Client, Url};
-use serde::Serialize;
+use reqwest::{Client, Response, StatusCode, Url};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::trace::Trace;
 
+mod transport;
+use transport::StreamMapper;
+
 const MAX_EVENT_BYTES: usize = 512 * 1024;
 const MAX_TOOL_CALLS: usize = 16;
+const MAX_PROVIDER_STATE_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+/// Provider wire format used for model requests and streaming responses.
+pub enum Protocol {
+    #[default]
+    #[value(name = "chat-completions")]
+    ChatCompletions,
+    #[value(name = "openai-responses")]
+    OpenAiResponses,
+    #[value(name = "anthropic-messages")]
+    AnthropicMessages,
+}
+
+impl Protocol {
+    fn route(self) -> &'static str {
+        match self {
+            Self::ChatCompletions => "chat/completions",
+            Self::OpenAiResponses => "responses",
+            Self::AnthropicMessages => "messages",
+        }
+    }
+
+    fn state_key(self) -> &'static str {
+        match self {
+            Self::ChatCompletions => "chat_completions",
+            Self::OpenAiResponses => "openai_responses",
+            Self::AnthropicMessages => "anthropic_messages",
+        }
+    }
+}
+
+#[derive(Debug)]
+/// A sanitized provider HTTP failure with a parsed retry hint when supplied.
+pub struct HttpError {
+    pub status: StatusCode,
+    pub retry_after: Option<Duration>,
+}
+
+impl fmt::Display for HttpError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "model endpoint returned HTTP {}", self.status)
+    }
+}
+
+impl std::error::Error for HttpError {}
+
+fn checked_response(response: Response) -> Result<Response> {
+    if response.status().is_success() {
+        return Ok(response);
+    }
+    let status = response.status();
+    let retry_after = transport::retry_after(response.headers().get(reqwest::header::RETRY_AFTER));
+    Err(HttpError {
+        status,
+        retry_after,
+    }
+    .into())
+}
 
 #[derive(Default, Serialize)]
 pub struct ToolCall {
@@ -34,6 +98,7 @@ pub struct Turn {
     model: Option<String>,
     finish: Option<String>,
     pub calls: BTreeMap<usize, ToolCall>,
+    provider_state: Option<Value>,
 }
 
 impl Turn {
@@ -48,6 +113,9 @@ impl Turn {
         if !self.calls.is_empty() {
             message["tool_calls"] = json!(self.calls.values().collect::<Vec<_>>());
         }
+        if let Some(provider_state) = &self.provider_state {
+            message["_provider_state"] = provider_state.clone();
+        }
         message
     }
 
@@ -58,8 +126,29 @@ impl Turn {
         if let Some(model) = event["model"].as_str() {
             self.model = Some(model.to_owned());
         }
-        if event["usage"].is_object() {
-            self.usage = event["usage"].clone();
+        if let Some(usage) = event["usage"].as_object() {
+            let merged = self.usage.as_object_mut();
+            if let Some(merged) = merged {
+                for (key, value) in usage {
+                    if let Some(incoming) = value.as_object()
+                        && let Some(existing) = merged.get_mut(key).and_then(Value::as_object_mut)
+                    {
+                        for (nested_key, nested_value) in incoming {
+                            existing.insert(nested_key.clone(), nested_value.clone());
+                        }
+                        continue;
+                    }
+                    merged.insert(key.clone(), value.clone());
+                }
+            } else {
+                self.usage = Value::Object(usage.clone());
+            }
+            if let (Some(prompt), Some(completion)) = (
+                self.usage["prompt_tokens"].as_u64(),
+                self.usage["completion_tokens"].as_u64(),
+            ) {
+                self.usage["total_tokens"] = json!(prompt.saturating_add(completion));
+            }
         }
         let Some(choice) = event["choices"].get(0) else {
             return Ok(false);
@@ -175,19 +264,34 @@ pub struct Model {
     pub endpoint: Url,
     pub name: String,
     pub effort: String,
+    pub protocol: Protocol,
     key: Option<String>,
 }
 
 impl Model {
-    pub fn new(base: &str, name: String, effort: String, key: Option<String>) -> Result<Self> {
-        Self::with_read_timeout(base, name, effort, key, Duration::from_secs(60))
-    }
-
-    pub fn with_read_timeout(
+    pub fn with_protocol(
         base: &str,
         name: String,
         effort: String,
         key: Option<String>,
+        protocol: Protocol,
+    ) -> Result<Self> {
+        Self::with_protocol_and_read_timeout(
+            base,
+            name,
+            effort,
+            key,
+            protocol,
+            Duration::from_secs(60),
+        )
+    }
+
+    pub fn with_protocol_and_read_timeout(
+        base: &str,
+        name: String,
+        effort: String,
+        key: Option<String>,
+        protocol: Protocol,
         idle: Duration,
     ) -> Result<Self> {
         let mut endpoint = Url::parse(base).context("parse model endpoint")?;
@@ -207,8 +311,9 @@ impl Model {
             "use HTTPS or a loopback HTTP endpoint"
         );
         endpoint.set_path(&format!(
-            "{}/chat/completions",
-            endpoint.path().trim_end_matches('/')
+            "{}/{}",
+            endpoint.path().trim_end_matches('/'),
+            protocol.route()
         ));
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(5))
@@ -221,27 +326,22 @@ impl Model {
             endpoint,
             name,
             effort,
+            protocol,
             key,
         })
     }
 
     pub async fn available(&self) -> Result<Vec<String>> {
         let mut url = self.endpoint.clone();
+        let suffix = format!("/{}", self.protocol.route());
         let path = url
             .path()
-            .strip_suffix("/chat/completions")
-            .context("invalid model path")?;
+            .strip_suffix(&suffix)
+            .context("invalid model path")?
+            .to_owned();
         url.set_path(&format!("{path}/models"));
-        let mut request = self.client.get(url).timeout(Duration::from_secs(8));
-        if let Some(key) = &self.key {
-            request = request.bearer_auth(key);
-        }
-        let response = request.send().await.context("request model list")?;
-        ensure!(
-            response.status().is_success(),
-            "model endpoint returned HTTP {}",
-            response.status()
-        );
+        let request = self.auth(self.client.get(url).timeout(Duration::from_secs(8)));
+        let response = checked_response(request.send().await.context("request model list")?)?;
         let body: Value = response.json().await?;
         let models = body["data"]
             .as_array()
@@ -261,48 +361,49 @@ impl Model {
         trace: &mut Trace,
         on_text: &mut (dyn FnMut(&str) + Send),
     ) -> Result<Turn> {
-        let mut payload = json!({
-            "model": self.name, "reasoning_effort": self.effort,
-            "messages": messages, "stream": true,
-            "stream_options": {"include_usage":true},
-            "temperature": 0, "max_tokens": max_tokens,
-        });
-        if !tools.is_empty() {
-            payload["tools"] = json!(tools);
-        }
-        let mut request = self.client.post(self.endpoint.clone()).json(&payload);
-        if let Some(key) = &self.key {
-            request = request.bearer_auth(key);
-        }
+        let payload = transport::request_payload(
+            self.protocol,
+            self.endpoint.as_str(),
+            &self.name,
+            &self.effort,
+            messages,
+            tools,
+            max_tokens,
+        )?;
+        let request = self.auth(self.client.post(self.endpoint.clone()).json(&payload));
         trace.record(
             "request_start",
             json!({"turn":turn_id,"messages":messages.len()}),
         )?;
-        let response = request.send().await.context("send model request")?;
-        ensure!(
-            response.status().is_success(),
-            "model endpoint returned HTTP {}",
-            response.status()
-        );
+        let response = checked_response(request.send().await.context("send model request")?)?;
         let mut incoming = response.bytes_stream();
         let mut sse = Sse::default();
+        let mut mapper = StreamMapper::new(self.protocol);
         let mut turn = Turn::default();
         let mut first = true;
         let mut done = false;
         'stream: while let Some(chunk) = incoming.next().await {
             for event in sse.push(&chunk.context("read model stream")?)? {
                 if event == b"[DONE]" {
-                    done = true;
+                    done = self.protocol == Protocol::ChatCompletions;
                     break 'stream;
                 }
-                let chunk: Value = serde_json::from_slice(&event).context("decode SSE event")?;
-                if let Some(text) = chunk["choices"][0]["delta"]["content"].as_str() {
-                    on_text(text);
+                let provider_event: Value =
+                    serde_json::from_slice(&event).context("decode SSE event")?;
+                let mapped = mapper.map(provider_event)?;
+                for chunk in mapped.chunks {
+                    if let Some(text) = chunk["choices"][0]["delta"]["content"].as_str() {
+                        on_text(text);
+                    }
+                    let activity = turn.accept(chunk)?;
+                    if first && activity {
+                        trace.record("first_delta", json!({"turn":turn_id}))?;
+                        first = false;
+                    }
                 }
-                let activity = turn.accept(chunk)?;
-                if first && activity {
-                    trace.record("first_delta", json!({"turn":turn_id}))?;
-                    first = false;
+                if mapped.terminal {
+                    done = true;
+                    break 'stream;
                 }
             }
         }
@@ -314,13 +415,40 @@ impl Model {
             }),
         )?;
         turn.validate(done)?;
-        if let Some(returned) = &turn.model {
+        if self.protocol == Protocol::ChatCompletions
+            && let Some(returned) = &turn.model
+        {
             ensure!(
                 returned == &self.name,
                 "model endpoint returned an unexpected model"
             );
         }
+        if let Some(items) = mapper.provider_items()? {
+            ensure!(
+                serde_json::to_vec(&items)?.len() <= MAX_PROVIDER_STATE_BYTES,
+                "provider continuation state exceeds the size limit"
+            );
+            turn.provider_state = Some(json!({
+                "protocol": self.protocol.state_key(),
+                "endpoint": self.endpoint.as_str(),
+                "model": self.name,
+                "items": items,
+            }));
+        }
         Ok(turn)
+    }
+
+    fn auth(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match (self.protocol, self.key.as_deref()) {
+            (Protocol::AnthropicMessages, Some(key)) => request
+                .header("x-api-key", key)
+                .header("anthropic-version", "2023-06-01"),
+            (Protocol::AnthropicMessages, None) => {
+                request.header("anthropic-version", "2023-06-01")
+            }
+            (_, Some(key)) => request.bearer_auth(key),
+            (_, None) => request,
+        }
     }
 }
 

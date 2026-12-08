@@ -1,21 +1,28 @@
 //! Persistent per-project permission modes, rules, folders, and references.
 //!
 //! State lives under `crate::state::private_dir` and is keyed by project id.
-//! The module never touches the project workspace: `folders` and `references`
-//! are recorded as metadata and used only for conservative gating decisions,
-//! and nothing is auto-granted from them.
+//! Registered folder and reference roots are passed to `Workspace` explicitly;
+//! reference roots remain read-only at both the policy and filesystem layers.
 
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Result, ensure};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-const READ_ONLY_TOOLS: &[&str] = &["list_dir", "read_file", "glob", "grep"];
+const READ_ONLY_TOOLS: &[&str] = &[
+    "list_dir",
+    "read_file",
+    "glob",
+    "grep",
+    "knowledge_search",
+    "knowledge_recall",
+];
 const WRITE_TOOLS: &[&str] = &["edit_file", "write_file", "edit", "write", "apply_patch"];
 const SHELL_TOOLS: &[&str] = &["run_check", "run_command", "bash", "shell", "run", "exec"];
 
-/// Permission mode with stable spellings preserved on the wire.
+/// Permission mode names accepted by the CLI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 pub enum Mode {
     #[value(name = "auto")]
@@ -62,12 +69,114 @@ pub struct Rule {
 }
 
 impl Rule {
+    #[cfg(test)]
     pub fn new(effect: Effect, tool: &str, prefix: Option<&str>) -> Self {
         Self {
             effect,
             tool: tool.to_owned(),
             prefix: prefix.map(str::to_owned),
         }
+    }
+
+    /// Parse the CLI form `allow:tool[:prefix]` or `deny:tool[:prefix]`.
+    pub fn parse(text: &str) -> Result<Self> {
+        let rule = Self::parse_syntax(text)?;
+        rule.validate_for_add()?;
+        Ok(rule)
+    }
+
+    /// Parse a syntactically valid removal request, including an old broad allow rule that new adds reject.
+    pub fn parse_for_removal(text: &str) -> Result<Self> {
+        Self::parse_syntax(text)
+    }
+
+    fn parse_syntax(text: &str) -> Result<Self> {
+        let text = text.trim();
+        ensure!(
+            !text.is_empty() && text.len() <= 1000,
+            "rule must be 1 to 1000 characters"
+        );
+        ensure!(
+            !text.chars().any(char::is_control),
+            "permission rule contains a control character"
+        );
+        let (effect, target) = text
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("use allow:tool[:prefix] or deny:tool[:prefix]"))?;
+        let (tool, prefix) = target
+            .split_once(':')
+            .map_or((target, None), |(tool, prefix)| (tool, Some(prefix)));
+        ensure!(matches!(effect, "allow" | "deny"), "use allow or deny");
+        ensure!(
+            !tool.is_empty()
+                && tool
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')),
+            "tool name must contain only letters, numbers, '_' or '-'"
+        );
+        let prefix = prefix.map(str::trim);
+        let effect = if effect == "allow" {
+            Effect::Allow
+        } else {
+            Effect::Deny
+        };
+        Ok(Self {
+            effect,
+            tool: tool.to_owned(),
+            prefix: prefix.map(str::to_owned),
+        })
+    }
+
+    fn validate_for_add(&self) -> Result<()> {
+        let effect = self.effect;
+        let tool = self.tool.as_str();
+        let prefix = self.prefix.as_deref();
+        if effect == Effect::Allow && (is_tool(tool, WRITE_TOOLS) || is_tool(tool, SHELL_TOOLS)) {
+            ensure!(
+                prefix.is_some_and(|prefix| !prefix.is_empty()),
+                "allow rules for write and command tools need a path or command prefix"
+            );
+            ensure!(
+                prefix.is_some_and(|prefix| valid_allow_prefix(tool, prefix)),
+                "allow rule prefix must be specific and cannot contain parent traversal"
+            );
+        }
+        if let Some(prefix) = prefix {
+            ensure!(!prefix.is_empty(), "rule prefix cannot be empty");
+        }
+        Ok(())
+    }
+
+    pub fn equivalent(&self, other: &Self) -> bool {
+        if self.effect != other.effect || !self.tool.eq_ignore_ascii_case(&other.tool) {
+            return false;
+        }
+        match (self.prefix.as_deref(), other.prefix.as_deref()) {
+            (None, None) => true,
+            (Some(left), Some(right)) => {
+                let left_path = left.contains('/') || left.contains('\\');
+                let right_path = right.contains('/') || right.contains('\\');
+                if is_path_tool(&self.tool) || (left_path && right_path) {
+                    Path::new(left.trim())
+                        .components()
+                        .eq(Path::new(right.trim()).components())
+                } else if left_path || right_path {
+                    false
+                } else {
+                    left.split_whitespace().eq(right.split_whitespace())
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn usable_allow(&self) -> bool {
+        self.effect != Effect::Allow
+            || !(is_tool(&self.tool, WRITE_TOOLS) || is_tool(&self.tool, SHELL_TOOLS))
+            || self
+                .prefix
+                .as_deref()
+                .is_some_and(|prefix| valid_allow_prefix(&self.tool, prefix))
     }
 }
 
@@ -108,7 +217,9 @@ impl Permissions {
     pub fn load(data: &Path, project_id: &str) -> Result<Self> {
         let file = Self::state_file(data, project_id)?;
         if file.exists() {
-            crate::state::read(&file)
+            let mut permissions: Self = crate::state::read(&file)?;
+            permissions.normalize();
+            Ok(permissions)
         } else {
             Ok(Self::default())
         }
@@ -116,28 +227,139 @@ impl Permissions {
 
     pub fn save(&self, data: &Path, project_id: &str) -> Result<()> {
         let file = Self::state_file(data, project_id)?;
-        crate::state::write(&file, self, false)
+        let mut normalized = self.clone();
+        normalized.normalize();
+        crate::state::write(&file, &normalized, false)
     }
 
+    fn normalize(&mut self) {
+        let mut rules = Vec::new();
+        for rule in self.rules.drain(..) {
+            let clean = Rule {
+                effect: rule.effect,
+                tool: rule.tool.trim().to_owned(),
+                prefix: rule.prefix.map(|prefix| prefix.trim().to_owned()),
+            };
+            if clean.tool.is_empty()
+                || clean.tool.chars().any(char::is_control)
+                || clean
+                    .prefix
+                    .as_deref()
+                    .is_some_and(|prefix| prefix.chars().any(char::is_control))
+                || clean.prefix.as_deref() == Some("")
+                || rules
+                    .iter()
+                    .any(|existing: &Rule| existing.equivalent(&clean))
+            {
+                continue;
+            }
+            rules.push(clean);
+        }
+        self.rules = rules;
+        self.folders = unique_paths(std::mem::take(&mut self.folders));
+        self.references = unique_paths(std::mem::take(&mut self.references));
+    }
+
+    #[cfg(test)]
     pub fn evaluate(&self, tool: &str, target: &str) -> Decision {
-        // 1. Explicit deny always takes priority.
-        if self
-            .rules
+        self.evaluate_target(tool, target, None)
+    }
+
+    /// Evaluate an actual tool call. File paths must resolve below the workspace or a registered root, and
+    /// `run_check` rules see the configured command rather than the tool's empty JSON object.
+    pub fn evaluate_action(
+        &self,
+        tool: &str,
+        arguments: &Value,
+        workspace: &Path,
+        check: &[String],
+    ) -> Decision {
+        let workspace = workspace
+            .canonicalize()
+            .unwrap_or_else(|_| workspace.to_path_buf());
+        if is_path_tool(tool) {
+            let Some(raw) = arguments.get("path").and_then(Value::as_str) else {
+                return Decision::Deny;
+            };
+            let Some((target, absolute)) = self.action_path(raw, &workspace) else {
+                return Decision::Deny;
+            };
+            return self.evaluate_target(tool, &target, Some((&workspace, Some(&absolute))));
+        }
+        let target = if is_tool(tool, SHELL_TOOLS) {
+            check.join(" ")
+        } else {
+            ["command", "cmd", "query"]
+                .iter()
+                .find_map(|key| arguments.get(key).and_then(Value::as_str))
+                .unwrap_or_default()
+                .to_owned()
+        };
+        self.evaluate_target(tool, &target, Some((&workspace, None)))
+    }
+
+    fn action_path(&self, raw: &str, workspace: &Path) -> Option<(String, PathBuf)> {
+        let requested = Path::new(raw);
+        if !requested.is_absolute() {
+            let relative = normalize_relative(raw)?;
+            let absolute = workspace.join(&relative);
+            return Some((relative.to_string_lossy().into_owned(), absolute));
+        }
+        let absolute = normalize_absolute(requested)?;
+        if absolute.starts_with(workspace) {
+            let relative = absolute.strip_prefix(workspace).ok()?.to_path_buf();
+            return Some((relative.to_string_lossy().into_owned(), absolute));
+        }
+        let root = self
+            .folders
             .iter()
-            .any(|r| r.effect == Effect::Deny && r.matches(tool, target))
-        {
+            .chain(&self.references)
+            .filter_map(|registered| registered_root(registered, workspace))
+            .filter(|root| absolute.starts_with(root))
+            .max_by_key(|root| root.components().count())?;
+        let relative = absolute.strip_prefix(&root).ok()?.to_path_buf();
+        Some((relative.to_string_lossy().into_owned(), absolute))
+    }
+
+    fn evaluate_target(
+        &self,
+        tool: &str,
+        target: &str,
+        workspace: Option<(&Path, Option<&Path>)>,
+    ) -> Decision {
+        // 1. Explicit deny always takes priority.
+        if self.rules.iter().any(|r| {
+            r.effect == Effect::Deny
+                && r.matches(tool, target, workspace.and_then(|(_, path)| path))
+        }) {
             return Decision::Deny;
         }
         // 4. Plan mode blocks every write or shell action.
         if self.mode == Mode::Plan && (is_tool(tool, WRITE_TOOLS) || is_tool(tool, SHELL_TOOLS)) {
             return Decision::Deny;
         }
+        // Reference folders are readable but never writable, including in bypass mode and under an allow rule.
+        if is_tool(tool, WRITE_TOOLS) {
+            if let Some((_, Some(path))) = workspace {
+                if self.references.iter().any(|reference| {
+                    path_in_registered_folder(path, reference, workspace.map(|(root, _)| root))
+                }) {
+                    return Decision::Deny;
+                }
+            } else if self
+                .references
+                .iter()
+                .any(|reference| path_starts_with(target, reference))
+            {
+                return Decision::Deny;
+            }
+        }
         // 2. Explicit allow rules next.
-        if self
-            .rules
-            .iter()
-            .any(|r| r.effect == Effect::Allow && r.matches(tool, target))
-        {
+        if self.rules.iter().any(|r| {
+            r.effect == Effect::Allow
+                && r.usable_allow()
+                && r.matches(tool, target, workspace.and_then(|(_, path)| path))
+        }) {
             return Decision::Allow;
         }
         // 3. Read-only tools are allowed (explicit denies above already ran).
@@ -148,25 +370,23 @@ impl Permissions {
         if self.mode == Mode::BypassPermissions {
             return Decision::Allow;
         }
-        // 6. Folders gate write tools by path component; never auto-grant
-        //    anything outside the recorded folders.
-        if is_tool(tool, WRITE_TOOLS)
-            && !target.is_empty()
-            && !self.folders.is_empty()
-            && !self
-                .folders
-                .iter()
-                .any(|folder| path_starts_with(target, folder))
-        {
-            return Decision::Ask;
+        // dontAsk never emits an approval request, including for a path outside the folder scope.
+        if self.mode == Mode::DontAsk {
+            return Decision::Deny;
+        }
+        // 6. Registered folders scope auto-accepted edits; Workspace receives this same explicit root set.
+        if is_tool(tool, WRITE_TOOLS) && !self.folders.is_empty() {
+            let in_granted_folder = self.folders.iter().any(|folder| match workspace {
+                Some((root, Some(path))) => path_in_registered_folder(path, folder, Some(root)),
+                _ => !target.is_empty() && path_starts_with(target, folder),
+            });
+            if !in_granted_folder {
+                return Decision::Ask;
+            }
         }
         // 7. acceptEdits authorizes edit/write tools.
         if self.mode == Mode::AcceptEdits && is_tool(tool, WRITE_TOOLS) {
             return Decision::Allow;
-        }
-        // 8. dontAsk denies whenever no rule matched above.
-        if self.mode == Mode::DontAsk {
-            return Decision::Deny;
         }
         // 9. default and auto ask.
         Decision::Ask
@@ -174,12 +394,19 @@ impl Permissions {
 }
 
 impl Rule {
-    fn matches(&self, tool: &str, target: &str) -> bool {
+    fn matches(&self, tool: &str, target: &str, path_target: Option<&Path>) -> bool {
         if !tool.eq_ignore_ascii_case(&self.tool) {
             return false;
         }
         match &self.prefix {
             None => true,
+            Some(prefix) if is_path_tool(tool) => {
+                if Path::new(prefix).is_absolute() {
+                    path_target.is_some_and(|path| path.starts_with(Path::new(prefix)))
+                } else {
+                    path_starts_with(target, Path::new(prefix))
+                }
+            }
             Some(prefix) => prefix_matches(prefix, target),
         }
     }
@@ -187,6 +414,209 @@ impl Rule {
 
 fn is_tool(tool: &str, known: &[&str]) -> bool {
     known.iter().any(|name| tool.eq_ignore_ascii_case(name))
+}
+
+fn is_path_tool(tool: &str) -> bool {
+    is_tool(tool, READ_ONLY_TOOLS) || is_tool(tool, WRITE_TOOLS)
+}
+
+fn valid_allow_prefix(tool: &str, prefix: &str) -> bool {
+    if is_path_tool(tool) {
+        let mut normals = 0;
+        for component in Path::new(prefix).components() {
+            match component {
+                Component::Normal(_) => normals += 1,
+                Component::CurDir | Component::RootDir => {}
+                Component::ParentDir | Component::Prefix(_) => return false,
+            }
+        }
+        normals > 0
+    } else {
+        safe_command_prefix(prefix)
+    }
+}
+
+fn safe_command_prefix(prefix: &str) -> bool {
+    let words: Vec<&str> = prefix.split_whitespace().collect();
+    if words.is_empty()
+        || words.iter().any(|word| {
+            !word
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_.@/\\:+-".contains(&byte))
+        })
+    {
+        return false;
+    }
+    let program = words[0]
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(words[0])
+        .to_ascii_lowercase();
+    let program = program
+        .strip_suffix(".exe")
+        .or_else(|| program.strip_suffix(".cmd"))
+        .or_else(|| program.strip_suffix(".bat"))
+        .unwrap_or(&program);
+    const UNSAFE: &[&str] = &[
+        "rm",
+        "rmdir",
+        "del",
+        "rd",
+        "erase",
+        "sudo",
+        "su",
+        "chmod",
+        "chown",
+        "mkfs",
+        "dd",
+        "shutdown",
+        "reboot",
+        "bash",
+        "sh",
+        "zsh",
+        "dash",
+        "ksh",
+        "fish",
+        "pwsh",
+        "powershell",
+        "cmd",
+        "env",
+        "xargs",
+        "eval",
+        "exec",
+        "source",
+        "timeout",
+        "time",
+        "nice",
+        "find",
+        "perl",
+        "ruby",
+        "php",
+        "awk",
+        "osascript",
+        "node",
+        "nodejs",
+        "deno",
+        "bun",
+        "python",
+        "python3",
+        "py",
+        "ipython",
+        "lua",
+        "rscript",
+        "npx",
+        "bunx",
+        "pnpx",
+        "uvx",
+        "pipx",
+    ];
+    if UNSAFE.contains(&program) {
+        return false;
+    }
+    let second = words
+        .get(1)
+        .copied()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if program == "git"
+        && matches!(
+            second.as_str(),
+            "push" | "reset" | "clean" | "checkout" | "restore" | "rebase"
+        )
+    {
+        return false;
+    }
+    !matches!(
+        (program, words.len()),
+        ("git", 1)
+            | ("cargo", 1)
+            | ("npm", 1)
+            | ("pnpm", 1)
+            | ("yarn", 1)
+            | ("bun", 1)
+            | ("go", 1)
+            | ("dotnet", 1)
+            | ("docker", 1)
+            | ("gh", 1)
+            | ("kubectl", 1)
+            | ("terraform", 1)
+            | ("aws", 1)
+            | ("az", 1)
+            | ("gcloud", 1)
+            | ("helm", 1)
+            | ("podman", 1)
+            | ("nerdctl", 1)
+    )
+}
+
+fn normalize_relative(path: &str) -> Option<PathBuf> {
+    if path.is_empty() || path.contains('\0') {
+        return None;
+    }
+    let mut normalized = PathBuf::new();
+    for component in Path::new(path).components() {
+        match component {
+            Component::Normal(part) if part != ".git" => normalized.push(part),
+            Component::CurDir => {}
+            Component::Normal(_)
+            | Component::ParentDir
+            | Component::RootDir
+            | Component::Prefix(_) => {
+                return None;
+            }
+        }
+    }
+    Some(normalized)
+}
+
+fn normalize_absolute(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => normalized.push(Path::new("/")),
+            Component::Normal(part) if part != ".git" => normalized.push(part),
+            Component::CurDir => {}
+            Component::Normal(_) | Component::ParentDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(normalized)
+}
+
+fn registered_root(path: &Path, workspace: &Path) -> Option<PathBuf> {
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        workspace.join(normalize_relative(path.to_str()?)?)
+    };
+    let path = path.canonicalize().ok()?;
+    path.is_dir().then_some(path)
+}
+
+fn unique_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut unique = Vec::new();
+    for path in paths {
+        if !unique.contains(&path) {
+            unique.push(path);
+        }
+    }
+    unique
+}
+
+fn path_in_registered_folder(target: &Path, folder: &Path, workspace: Option<&Path>) -> bool {
+    let folder = if folder.is_absolute() {
+        folder.to_path_buf()
+    } else if let Some(workspace) = workspace {
+        let Some(relative) = folder.to_str().and_then(normalize_relative) else {
+            return false;
+        };
+        workspace.join(relative)
+    } else {
+        return path_starts_with(target.to_str().unwrap_or_default(), folder);
+    };
+    target.starts_with(folder)
 }
 
 /// Deterministic prefix check. Whitespace-separated prefixes compare command
@@ -240,6 +670,7 @@ fn path_starts_with(target: &str, prefix: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn rules() -> Permissions {
         Permissions {
@@ -298,6 +729,23 @@ mod tests {
             permissions.evaluate("run_check", "cargo test"),
             Decision::Deny
         );
+        assert_eq!(
+            permissions.evaluate("knowledge_search", "secrets"),
+            Decision::Allow
+        );
+        let dont_ask = Permissions {
+            mode: Mode::DontAsk,
+            rules: vec![Rule::new(Effect::Deny, "knowledge_recall", None)],
+            ..Default::default()
+        };
+        assert_eq!(
+            dont_ask.evaluate("knowledge_search", "identity"),
+            Decision::Allow
+        );
+        assert_eq!(
+            dont_ask.evaluate("knowledge_recall", "identity"),
+            Decision::Deny
+        );
     }
 
     #[test]
@@ -322,6 +770,15 @@ mod tests {
         };
         assert_eq!(silent.evaluate("run_check", "cargo test"), Decision::Deny);
         assert_eq!(silent.evaluate("read_file", "src/main.rs"), Decision::Allow);
+        let silent_scoped = Permissions {
+            mode: Mode::DontAsk,
+            folders: vec![PathBuf::from("src")],
+            ..Default::default()
+        };
+        assert_eq!(
+            silent_scoped.evaluate("edit_file", "docs/notes.md"),
+            Decision::Deny
+        );
 
         // Folders never auto-grant outside the recorded folders.
         let scoped = Permissions {
@@ -331,7 +788,7 @@ mod tests {
         };
         assert_eq!(scoped.evaluate("edit_file", "src/main.rs"), Decision::Allow);
         assert_eq!(scoped.evaluate("edit_file", "docs/notes.md"), Decision::Ask);
-        // References are metadata only and never grant.
+        // Reference folders are read-only.
         let referenced = Permissions {
             mode: Mode::Default,
             references: vec![PathBuf::from("src/main.rs")],
@@ -339,8 +796,234 @@ mod tests {
         };
         assert_eq!(
             referenced.evaluate("edit_file", "src/main.rs"),
+            Decision::Deny
+        );
+    }
+
+    #[test]
+    fn action_context_matches_check_and_enforces_folder_grants() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let allowed = workspace.join("src");
+        let reference = workspace.join("docs");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&reference).unwrap();
+        let scoped = Permissions {
+            mode: Mode::AcceptEdits,
+            folders: vec![allowed.clone()],
+            references: vec![reference],
+            ..Default::default()
+        };
+        assert_eq!(
+            scoped.evaluate_action("edit_file", &json!({"path":"src/main.rs"}), &workspace, &[]),
+            Decision::Allow
+        );
+        assert_eq!(
+            scoped.evaluate_action(
+                "edit_file",
+                &json!({"path":"src-old/main.rs"}),
+                &workspace,
+                &[]
+            ),
             Decision::Ask
         );
+        assert_eq!(
+            scoped.evaluate_action("edit_file", &json!({}), &workspace, &[]),
+            Decision::Deny
+        );
+        assert_eq!(
+            scoped.evaluate_action(
+                "edit_file",
+                &json!({"path":"../outside.rs"}),
+                &workspace,
+                &[]
+            ),
+            Decision::Deny
+        );
+        // Reference-only paths stay read-only even if bypass mode or an allow rule is set.
+        let reference_write = Permissions {
+            mode: Mode::BypassPermissions,
+            rules: vec![Rule::new(Effect::Allow, "edit_file", Some("docs/"))],
+            references: vec![workspace.join("docs")],
+            ..Default::default()
+        };
+        assert_eq!(
+            reference_write.evaluate_action(
+                "edit_file",
+                &json!({"path":"docs/guide.md"}),
+                &workspace,
+                &[]
+            ),
+            Decision::Deny
+        );
+
+        let check = Permissions {
+            rules: vec![Rule::new(Effect::Allow, "run_check", Some("cargo test"))],
+            ..Default::default()
+        };
+        assert_eq!(
+            check.evaluate_action(
+                "run_check",
+                &json!({}),
+                &workspace,
+                &["cargo".into(), "test".into(), "--locked".into()]
+            ),
+            Decision::Allow
+        );
+        assert_eq!(
+            check.evaluate_action(
+                "run_check",
+                &json!({}),
+                &workspace,
+                &["cargo".into(), "fmt".into()]
+            ),
+            Decision::Ask
+        );
+        // The configured command is policy context only; the tool still takes no model supplied command.
+    }
+
+    #[test]
+    fn registered_external_roots_are_bounded_and_reference_roots_stay_read_only() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let allowed = root.path().join("allowed");
+        let reference = allowed.join("reference");
+        let other = root.path().join("other");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&reference).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let allowed = allowed.canonicalize().unwrap();
+        let reference = reference.canonicalize().unwrap();
+        let other = other.canonicalize().unwrap();
+        let permissions = Permissions {
+            mode: Mode::AcceptEdits,
+            rules: vec![
+                Rule::new(Effect::Allow, "edit_file", Some("src/")),
+                Rule::new(
+                    Effect::Deny,
+                    "edit_file",
+                    Some(allowed.join("secret.rs").to_str().unwrap()),
+                ),
+            ],
+            folders: vec![allowed.clone()],
+            references: vec![reference.clone()],
+        };
+        assert_eq!(
+            permissions.evaluate_action(
+                "read_file",
+                &json!({"path":allowed.join("notes.md")}),
+                &workspace,
+                &[]
+            ),
+            Decision::Allow
+        );
+        assert_eq!(
+            permissions.evaluate_action(
+                "edit_file",
+                &json!({"path":allowed.join("notes.md")}),
+                &workspace,
+                &[]
+            ),
+            Decision::Allow
+        );
+        assert_eq!(
+            permissions.evaluate_action(
+                "edit_file",
+                &json!({"path":allowed.join("secret.rs")}),
+                &workspace,
+                &[]
+            ),
+            Decision::Deny
+        );
+        assert_eq!(
+            permissions.evaluate_action(
+                "edit_file",
+                &json!({"path":reference.join("guide.md")}),
+                &workspace,
+                &[]
+            ),
+            Decision::Deny
+        );
+        let bypass = Permissions {
+            mode: Mode::BypassPermissions,
+            rules: vec![Rule::new(Effect::Allow, "edit_file", Some("guide.md"))],
+            folders: vec![allowed],
+            references: vec![reference.clone()],
+        };
+        assert_eq!(
+            bypass.evaluate_action(
+                "read_file",
+                &json!({"path":other.join("private.md")}),
+                &workspace,
+                &[]
+            ),
+            Decision::Deny
+        );
+        assert_eq!(
+            bypass.evaluate_action(
+                "edit_file",
+                &json!({"path":reference.join("guide.md")}),
+                &workspace,
+                &[]
+            ),
+            Decision::Deny
+        );
+        assert_eq!(
+            bypass.evaluate_action(
+                "read_file",
+                &json!({"path":reference.join("guide.md")}),
+                &workspace,
+                &[]
+            ),
+            Decision::Allow
+        );
+        let plan = Permissions {
+            mode: Mode::Plan,
+            folders: vec![reference.parent().unwrap().to_path_buf()],
+            references: vec![reference.clone()],
+            ..Default::default()
+        };
+        assert_eq!(
+            plan.evaluate_action(
+                "edit_file",
+                &json!({"path":reference.join("guide.md")}),
+                &workspace,
+                &[]
+            ),
+            Decision::Deny
+        );
+        assert_eq!(
+            plan.evaluate_action(
+                "read_file",
+                &json!({"path":reference.join("guide.md")}),
+                &workspace,
+                &[]
+            ),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn rule_management_rejects_blanket_and_traversal_allows() {
+        assert!(Rule::parse("allow:edit_file").is_err());
+        assert!(Rule::parse("allow:edit_file:src/../secrets.rs").is_err());
+        assert!(Rule::parse("allow:run_check:  ").is_err());
+        assert!(Rule::parse("allow:run_check:git push").is_err());
+        assert!(Rule::parse("allow:run_check:python script.py").is_err());
+        assert!(Rule::parse("allow:edit_file:src\nsecret").is_err());
+        let legacy = Rule::parse_for_removal("allow:edit_file").unwrap();
+        assert_eq!(
+            Permissions {
+                rules: vec![legacy],
+                ..Default::default()
+            }
+            .evaluate("edit_file", "src/main.rs"),
+            Decision::Ask
+        );
+        let first = Rule::parse("allow:edit_file:src/").unwrap();
+        let duplicate = Rule::parse("allow:EDIT_FILE:src").unwrap();
+        assert!(first.equivalent(&duplicate));
     }
 
     #[test]
@@ -367,5 +1050,23 @@ mod tests {
             serde_json::from_str::<Mode>(&json).unwrap(),
             Mode::BypassPermissions
         );
+    }
+
+    #[test]
+    fn saved_rules_are_deduplicated_for_discovery() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let original = Permissions {
+            rules: vec![
+                Rule::new(Effect::Allow, "edit_file", Some("src/")),
+                Rule::new(Effect::Allow, "EDIT_FILE", Some("src/")),
+            ],
+            folders: vec![PathBuf::from("src"), PathBuf::from("src")],
+            ..Default::default()
+        };
+        original.save(&state, "proj-one").unwrap();
+        let loaded = Permissions::load(&state, "proj-one").unwrap();
+        assert_eq!(loaded.rules.len(), 1);
+        assert_eq!(loaded.folders, vec![PathBuf::from("src")]);
     }
 }

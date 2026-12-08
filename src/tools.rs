@@ -24,11 +24,30 @@ const DIR_LIMIT: usize = 200;
 static FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub struct Workspace {
-    root: File,
+    roots: Vec<AccessRoot>,
     pub path: PathBuf,
     allow_edits: bool,
     check: Vec<String>,
+    write_scope: Option<PathBuf>,
 }
+
+struct AccessRoot {
+    path: PathBuf,
+    directory: File,
+    writable: bool,
+    reference: bool,
+}
+
+#[derive(Debug)]
+pub struct WorkspaceBusy;
+
+impl std::fmt::Display for WorkspaceBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another writable harness run owns this directory")
+    }
+}
+
+impl std::error::Error for WorkspaceBusy {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -61,36 +80,99 @@ struct WriteArgs {
 
 impl Workspace {
     pub fn open(path: &Path, allow_edits: bool, check: Vec<String>) -> Result<Self> {
+        Self::open_scoped(path, allow_edits, check, &[], &[], None)
+    }
+
+    /// Open the workspace and the explicitly registered roots for this role.
+    /// Descendants are always opened relative to pinned directory descriptors.
+    pub fn open_scoped(
+        path: &Path,
+        allow_edits: bool,
+        check: Vec<String>,
+        allowed_roots: &[PathBuf],
+        reference_roots: &[PathBuf],
+        write_scope: Option<&Path>,
+    ) -> Result<Self> {
         let path = path.canonicalize().context("resolve workspace")?;
-        let root = File::from(fs::open(
-            &path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?);
+        let root = open_absolute_directory(&path).context("open workspace root")?;
         if allow_edits {
-            fs::flock(&root, FlockOperation::NonBlockingLockExclusive)
-                .context("another writable harness run owns this directory")?;
+            match fs::flock(&root, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => {}
+                Err(rustix::io::Errno::WOULDBLOCK) => return Err(WorkspaceBusy.into()),
+                Err(error) => return Err(error).context("lock writable workspace"),
+            }
+        }
+        let mut roots = vec![AccessRoot {
+            path: path.clone(),
+            directory: root.try_clone()?,
+            writable: allow_edits,
+            reference: false,
+        }];
+        for registered in allowed_roots {
+            add_registered_root(&mut roots, &path, registered, allow_edits, false)?;
+        }
+        for registered in reference_roots {
+            add_registered_root(&mut roots, &path, registered, false, true)?;
+        }
+        let write_scope = write_scope
+            .map(|scope| normalize_scope(scope, &path))
+            .transpose()?;
+        if let Some(scope) = &write_scope {
+            ensure!(
+                roots
+                    .iter()
+                    .any(|root| root.writable && scope.starts_with(&root.path))
+                    && !roots
+                        .iter()
+                        .any(|root| root.reference && scope.starts_with(&root.path)),
+                "write scope is outside a writable registered root"
+            );
         }
         Ok(Self {
-            root,
+            roots,
             path,
             allow_edits,
             check,
+            write_scope,
         })
     }
 
     pub fn definitions(&self) -> Vec<Value> {
-        let path = json!({"path":{"type":"string"}});
+        let extra_roots = self
+            .roots
+            .iter()
+            .skip(1)
+            .map(|root| {
+                format!(
+                    "{} ({})",
+                    root.path.display(),
+                    if root.reference {
+                        "reference, read-only"
+                    } else {
+                        "allowed"
+                    }
+                )
+            })
+            .collect::<Vec<_>>();
+        let path_description = if extra_roots.is_empty() {
+            "Workspace-relative path; use . for the workspace root.".to_owned()
+        } else {
+            format!(
+                "Workspace-relative path, or an absolute path inside a registered root: {}.",
+                extra_roots.join(", ")
+            )
+        };
+        let path = json!({"path":{"type":"string","description":path_description}});
         let mut tools = vec![
             definition(
                 "list_dir",
-                "List a workspace directory. Use . for the workspace root.",
+                "List a workspace directory or an explicitly registered root. Use . for the workspace root.",
                 path.clone(),
                 &["path"],
             ),
             definition(
                 "read_file",
-                "Read a UTF-8 workspace file up to 64 KiB.",
+                "Read a UTF-8 file from the workspace or an explicitly registered root, up to 64 KiB.",
                 path,
                 &["path"],
             ),
@@ -98,9 +180,9 @@ impl Workspace {
         if self.allow_edits {
             tools.push(definition(
                 "edit_file",
-                "Apply exact replacements atomically. Use short unique strings copied from read_file. Batch changes to one file in edits.",
+                "Apply exact replacements atomically in a writable registered root. Use short unique strings copied from read_file. Batch changes to one file in edits.",
                 json!({
-                    "path":{"type":"string"},
+                    "path":{"type":"string","description":path_description},
                     "edits":{"type":"array","items":{"type":"object","properties":{
                         "old":{"type":"string"},"new":{"type":"string"}
                     },"required":["old","new"],"additionalProperties":false}}
@@ -109,8 +191,8 @@ impl Workspace {
             ));
             tools.push(definition(
                 "write_file",
-                "Create a new UTF-8 file at an unused workspace path.",
-                json!({"path":{"type":"string"},"content":{"type":"string"}}),
+                "Create a new UTF-8 file at an unused path in a writable registered root.",
+                json!({"path":{"type":"string","description":path_description},"content":{"type":"string"}}),
                 &["path", "content"],
             ));
         }
@@ -131,6 +213,7 @@ impl Workspace {
         encoded: &str,
         id: &str,
         trace: &mut Trace,
+        approved_preimage_sha256: Option<&str>,
     ) -> Result<Value> {
         match name {
             "list_dir" => {
@@ -139,13 +222,13 @@ impl Workspace {
             }
             "read_file" => {
                 let args: PathArgs = serde_json::from_str(encoded)?;
-                let (directory, name) = self.parent(Path::new(&args.path))?;
-                let (content, _) = read_regular(&directory, name)?;
+                let (directory, name) = self.parent(Path::new(&args.path), false)?;
+                let (content, _) = read_regular(&directory, &name)?;
                 Ok(json!({"path":args.path,"content":content}))
             }
             "edit_file" if self.allow_edits => {
                 let args: EditArgs = serde_json::from_str(encoded)?;
-                self.edit(args, id, trace)
+                self.edit(args, id, trace, approved_preimage_sha256)
             }
             "write_file" if self.allow_edits => {
                 let args: WriteArgs = serde_json::from_str(encoded)?;
@@ -164,37 +247,24 @@ impl Workspace {
     }
 
     fn directory(&self, path: &Path) -> Result<File> {
-        // Open each directory relative to the prior descriptor, without following links.
-        let mut directory = self.root.try_clone()?;
-        for component in path.components() {
-            let Component::Normal(part) = component else {
-                if component == Component::CurDir {
-                    continue;
-                }
-                bail!("path must be relative to the workspace");
-            };
-            ensure!(part != ".git", "Git internals are outside the tool scope");
-            directory = File::from(
-                fs::openat(
-                    &directory,
-                    part,
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )
-                .with_context(|| format!("open directory {}", part.to_string_lossy()))?,
-            );
-        }
-        Ok(directory)
+        let (root, relative, _) = self.resolve(path, false)?;
+        open_relative_directory(&root.directory, &relative)
     }
 
-    fn parent<'a>(&self, path: &'a Path) -> Result<(File, &'a OsStr)> {
-        let name = path
+    fn parent(&self, path: &Path, for_write: bool) -> Result<(File, std::ffi::OsString)> {
+        let (root, relative, _) = self.resolve(path, for_write)?;
+        let name = relative
             .file_name()
             .context("a relative file path is required")?;
-        ensure!(name != ".git", "Git internals are outside the tool scope");
-        let directory =
-            self.directory(path.parent().context("a relative file path is required")?)?;
-        Ok((directory, name))
+        let parent = relative.parent().unwrap_or_else(|| Path::new(""));
+        let directory = open_relative_directory(&root.directory, parent)?;
+        Ok((directory, name.to_os_string()))
+    }
+
+    pub fn preimage_sha256(&self, path: &Path) -> Result<String> {
+        let (directory, name) = self.parent(path, false)?;
+        let (content, _) = read_regular(&directory, &name)?;
+        Ok(format!("{:x}", Sha256::digest(content.as_bytes())))
     }
 
     fn list(&self, path: &Path) -> Result<Value> {
@@ -223,9 +293,22 @@ impl Workspace {
         Ok(json!({"path":path,"entries":entries,"truncated":truncated}))
     }
 
-    fn edit(&self, args: EditArgs, id: &str, trace: &mut Trace) -> Result<Value> {
-        let (directory, name) = self.parent(Path::new(&args.path))?;
-        let (original, mode) = read_regular(&directory, name)?;
+    fn edit(
+        &self,
+        args: EditArgs,
+        id: &str,
+        trace: &mut Trace,
+        approved_preimage_sha256: Option<&str>,
+    ) -> Result<Value> {
+        let (directory, name) = self.parent(Path::new(&args.path), true)?;
+        let (original, mode) = read_regular(&directory, &name)?;
+        let actual_preimage_sha256 = format!("{:x}", Sha256::digest(original.as_bytes()));
+        if let Some(expected) = approved_preimage_sha256 {
+            ensure!(
+                actual_preimage_sha256 == expected,
+                "file changed since the approved edit attempt was requested; request permission for a fresh attempt"
+            );
+        }
         let edits = match (args.edits, args.old, args.new) {
             (Some(edits), None, None) if (1..=32).contains(&edits.len()) => edits,
             (None, Some(old), Some(new)) => vec![Replacement { old, new }],
@@ -240,12 +323,15 @@ impl Workspace {
             replacement.len() <= FILE_LIMIT,
             "edited file exceeds 64 KiB"
         );
-        trace.record("edit_preimage", json!({
-            "id":id, "path":args.path, "sha256":format!("{:x}", Sha256::digest(original.as_bytes())),
-        }))?;
+        trace.record(
+            "edit_preimage",
+            json!({
+                "id":id, "path":args.path, "sha256":actual_preimage_sha256,
+            }),
+        )?;
         self.stage(&directory, replacement.as_bytes(), mode, |temp| {
             ensure!(
-                read_regular(&directory, name)?.0 == original,
+                read_regular(&directory, &name)?.0 == original,
                 "file changed during edit"
             );
             fs::renameat(&directory, temp, &directory, name)?;
@@ -256,9 +342,9 @@ impl Workspace {
 
     fn write_new(&self, args: WriteArgs) -> Result<Value> {
         ensure!(args.content.len() <= FILE_LIMIT, "new file exceeds 64 KiB");
-        let (directory, name) = self.parent(Path::new(&args.path))?;
+        let (directory, name) = self.parent(Path::new(&args.path), true)?;
         self.stage(&directory, args.content.as_bytes(), 0o600, |temp| {
-            fs::linkat(&directory, temp, &directory, name, AtFlags::empty())
+            fs::linkat(&directory, temp, &directory, &name, AtFlags::empty())
                 .context("publish new file at an unused path")?;
             Ok(())
         })?;
@@ -292,6 +378,52 @@ impl Workspace {
         result
     }
 
+    fn resolve<'a>(
+        &'a self,
+        path: &Path,
+        for_write: bool,
+    ) -> Result<(&'a AccessRoot, PathBuf, PathBuf)> {
+        let (root, relative, target) = if path.is_absolute() {
+            let target = normalize_absolute(path)?;
+            let root = self
+                .roots
+                .iter()
+                .filter(|root| target.starts_with(&root.path))
+                .max_by_key(|root| root.path.components().count())
+                .context("path is outside the workspace and registered roots")?;
+            let relative = target
+                .strip_prefix(&root.path)
+                .context("path is outside the registered root")?
+                .to_path_buf();
+            (root, relative, target)
+        } else {
+            let relative = normalize_relative(path)?;
+            (&self.roots[0], relative.clone(), self.path.join(&relative))
+        };
+        if for_write {
+            ensure!(self.allow_edits, "write tools are disabled");
+            ensure!(
+                !self
+                    .roots
+                    .iter()
+                    .any(|registered| registered.reference && target.starts_with(&registered.path)),
+                "reference folders are read-only"
+            );
+            ensure!(
+                root.writable && !root.reference,
+                "path is not in a writable root"
+            );
+            if let Some(scope) = &self.write_scope {
+                ensure!(
+                    target == *scope,
+                    "writes in this run are limited to {}",
+                    scope.display()
+                );
+            }
+        }
+        Ok((root, relative, target))
+    }
+
     async fn run_check(&self) -> Result<Value> {
         let mut child = Command::new(&self.check[0])
             .args(&self.check[1..])
@@ -320,6 +452,136 @@ impl Workspace {
         group.0 = None;
         Ok(json!({"ok":status.success(),"exit_code":status.code(),"stdout":stdout,"stderr":stderr}))
     }
+}
+
+fn add_registered_root(
+    roots: &mut Vec<AccessRoot>,
+    workspace: &Path,
+    registered: &Path,
+    writable: bool,
+    reference: bool,
+) -> Result<()> {
+    let registered = if registered.is_absolute() {
+        registered.to_path_buf()
+    } else {
+        workspace.join(registered)
+    };
+    let path = registered
+        .canonicalize()
+        .with_context(|| format!("resolve registered root {}", registered.display()))?;
+    ensure!(path.is_dir(), "registered root must be a directory");
+    if let Some(root) = roots.iter_mut().find(|root| root.path == path) {
+        if reference {
+            root.reference = true;
+            root.writable = false;
+        }
+        return Ok(());
+    }
+    roots.push(AccessRoot {
+        directory: open_absolute_directory(&path)
+            .with_context(|| format!("open registered root {}", path.display()))?,
+        path,
+        writable,
+        reference,
+    });
+    Ok(())
+}
+
+fn normalize_scope(scope: &Path, workspace: &Path) -> Result<PathBuf> {
+    if scope.is_absolute() {
+        normalize_absolute(scope)
+    } else {
+        Ok(workspace.join(normalize_relative(scope)?))
+    }
+}
+
+fn normalize_relative(path: &Path) -> Result<PathBuf> {
+    ensure!(
+        !path.is_absolute(),
+        "path must be relative to a registered root"
+    );
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) if part != ".git" => normalized.push(part),
+            Component::CurDir => {}
+            Component::Normal(_) => bail!("Git internals are outside the tool scope"),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("path must stay inside a registered root")
+            }
+        }
+    }
+    Ok(normalized)
+}
+
+fn normalize_absolute(path: &Path) -> Result<PathBuf> {
+    ensure!(
+        path.is_absolute(),
+        "an absolute registered path is required"
+    );
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => normalized.push(Path::new("/")),
+            Component::Normal(part) if part != ".git" => normalized.push(part),
+            Component::CurDir => {}
+            Component::Normal(_) => bail!("Git internals are outside the tool scope"),
+            Component::ParentDir | Component::Prefix(_) => {
+                bail!("path must stay inside a registered root")
+            }
+        }
+    }
+    Ok(normalized)
+}
+
+fn open_absolute_directory(path: &Path) -> Result<File> {
+    let path = normalize_absolute(path)?;
+    let mut directory = File::from(fs::open(
+        "/",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    for component in path.components() {
+        let Component::Normal(part) = component else {
+            if component == Component::RootDir {
+                continue;
+            }
+            bail!("registered root must be an absolute directory");
+        };
+        directory = File::from(
+            fs::openat(
+                &directory,
+                part,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .with_context(|| format!("open registered directory {}", part.to_string_lossy()))?,
+        );
+    }
+    Ok(directory)
+}
+
+fn open_relative_directory(root: &File, path: &Path) -> Result<File> {
+    let path = normalize_relative(path)?;
+    let mut directory = root.try_clone()?;
+    for component in path.components() {
+        let Component::Normal(part) = component else {
+            if component == Component::CurDir {
+                continue;
+            }
+            bail!("path must stay inside a registered root");
+        };
+        directory = File::from(
+            fs::openat(
+                &directory,
+                part,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .with_context(|| format!("open directory {}", part.to_string_lossy()))?,
+        );
+    }
+    Ok(directory)
 }
 
 struct ProcessGroup(Option<Pid>);
@@ -405,13 +667,118 @@ mod tests {
     }
 
     #[test]
+    fn changed_file_is_unchanged_when_approved_edit_preimage_is_stale() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("value.rs");
+        std::fs::write(&file, "value = 10;\n").unwrap();
+        let workspace = Workspace::open(root.path(), true, vec![]).unwrap();
+        let approved_preimage = format!("{:x}", Sha256::digest(b"value = 1;\n"));
+        let mut trace = Trace::create(&root.path().join("trace.jsonl")).unwrap();
+
+        let result = workspace.edit(
+            EditArgs {
+                path: "value.rs".into(),
+                old: Some("value = 1".into()),
+                new: Some("value = 2".into()),
+                edits: None,
+            },
+            "attempt-2",
+            &mut trace,
+            Some(&approved_preimage),
+        );
+
+        let error = result.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("file changed since the approved edit attempt")
+        );
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "value = 10;\n");
+    }
+
+    #[test]
     fn tools_reject_traversal_and_symlinks() {
         let root = tempfile::tempdir().unwrap();
         let workspace = Workspace::open(root.path(), false, vec![]).unwrap();
         symlink("/etc", root.path().join("external")).unwrap();
-        assert!(workspace.parent(Path::new("../outside")).is_err());
-        assert!(workspace.parent(Path::new("external/passwd")).is_err());
+        assert!(workspace.parent(Path::new("../outside"), false).is_err());
+        assert!(
+            workspace
+                .parent(Path::new("external/passwd"), false)
+                .is_err()
+        );
         symlink("/etc/passwd", root.path().join("external_file")).unwrap();
-        assert!(read_regular(&workspace.root, OsStr::new("external_file")).is_err());
+        assert!(read_regular(&workspace.roots[0].directory, OsStr::new("external_file")).is_err());
+    }
+
+    #[test]
+    fn registered_roots_are_descriptor_bounded_readonly_and_resettable() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let allowed = temp.path().join("allowed");
+        let reference = allowed.join("reference");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&reference).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(allowed.join("scope.md"), "before").unwrap();
+        std::fs::write(reference.join("guide.md"), "reference").unwrap();
+        std::fs::write(outside.join("secret.md"), "private").unwrap();
+        symlink(&outside, allowed.join("escape")).unwrap();
+        let project = project.canonicalize().unwrap();
+        let allowed = allowed.canonicalize().unwrap();
+        let reference = reference.canonicalize().unwrap();
+        let outside = outside.canonicalize().unwrap();
+        let write_scope = allowed.join("new.md");
+
+        let workspace = Workspace::open_scoped(
+            &project,
+            true,
+            vec![],
+            std::slice::from_ref(&allowed),
+            std::slice::from_ref(&reference),
+            Some(&write_scope),
+        )
+        .unwrap();
+        let (directory, name) = workspace.parent(&allowed.join("scope.md"), false).unwrap();
+        assert_eq!(read_regular(&directory, &name).unwrap().0, "before");
+        assert!(workspace.parent(&outside.join("secret.md"), false).is_err());
+        assert!(
+            workspace
+                .parent(&allowed.join("../outside/secret.md"), false)
+                .is_err()
+        );
+        assert!(
+            workspace
+                .parent(&allowed.join("escape/secret.md"), false)
+                .is_err()
+        );
+
+        workspace
+            .write_new(WriteArgs {
+                path: write_scope.to_string_lossy().into_owned(),
+                content: "created".into(),
+            })
+            .unwrap();
+        assert!(
+            workspace
+                .write_new(WriteArgs {
+                    path: reference.join("new.md").to_string_lossy().into_owned(),
+                    content: "no".into(),
+                })
+                .is_err()
+        );
+        assert!(
+            workspace
+                .write_new(WriteArgs {
+                    path: allowed.join("other.md").to_string_lossy().into_owned(),
+                    content: "no".into(),
+                })
+                .is_err()
+        );
+
+        drop(workspace);
+        let reset = Workspace::open(&project, true, vec![]).unwrap();
+        assert!(reset.parent(&allowed.join("scope.md"), false).is_err());
     }
 }

@@ -22,6 +22,7 @@
 //!   errors from `list`/`load`; only clearly unrelated entries in `runs/`
 //!   are ignored.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -31,6 +32,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::state;
 
@@ -47,6 +49,58 @@ pub enum RunStatus {
     Completed,
     Failed,
     Stopped,
+    Paused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Outcome {
+    Completed,
+    CompletedUnplanned,
+    UnmergedConflicts,
+    Blocked,
+    IncompletePlan,
+    DelegationIncomplete,
+    NeedsDecision,
+    BudgetExceeded,
+    RateLimited,
+    AuthError,
+    Failed,
+    Stalled,
+    Interrupted,
+}
+
+impl Outcome {
+    pub fn exit_code(self) -> u8 {
+        match self {
+            Self::Completed | Self::CompletedUnplanned => 0,
+            Self::UnmergedConflicts
+            | Self::Blocked
+            | Self::IncompletePlan
+            | Self::DelegationIncomplete
+            | Self::NeedsDecision
+            | Self::BudgetExceeded => 3,
+            Self::RateLimited => 4,
+            Self::AuthError => 5,
+            Self::Failed | Self::Stalled => 1,
+            Self::Interrupted => 130,
+        }
+    }
+}
+
+impl std::fmt::Display for Outcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for Outcome {}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Control {
+    Stop,
+    Pause,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -54,6 +108,8 @@ pub struct Continuation {
     pub model: String,
     pub endpoint: String,
     pub effort: String,
+    #[serde(default)]
+    pub protocol: crate::model::Protocol,
     pub key_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection_id: Option<String>,
@@ -72,6 +128,18 @@ pub struct RunRecord {
     pub endpoint: String,
     pub effort: String,
     #[serde(default)]
+    pub protocol: crate::model::Protocol,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_run_id: Option<String>,
+    #[serde(default)]
     pub key_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection_id: Option<String>,
@@ -82,10 +150,78 @@ pub struct RunRecord {
     pub status: RunStatus,
     pub answer: Option<String>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<crate::decisions::Card>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_scope: Option<PathBuf>,
+    #[serde(
+        default,
+        rename = "exec_outcome",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub outcome: Option<Outcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_owner: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accept_peer_messages: bool,
+}
+
+impl RunRecord {
+    pub fn pending(
+        project: &Path,
+        prompt: &str,
+        model: &str,
+        endpoint: &str,
+        effort: &str,
+    ) -> Self {
+        Self {
+            id: String::new(),
+            project: project.to_path_buf(),
+            prompt: prompt.into(),
+            model: model.into(),
+            endpoint: endpoint.into(),
+            effort: effort.into(),
+            protocol: Default::default(),
+            number: None,
+            resumed_from: None,
+            session_id: None,
+            role: None,
+            team_run_id: None,
+            key_env: None,
+            connection_id: None,
+            continuation: None,
+            created_ms: 0,
+            updated_ms: 0,
+            status: RunStatus::Running,
+            answer: None,
+            error: None,
+            retry_at_ms: None,
+            exit_code: None,
+            decision: None,
+            write_scope: None,
+            outcome: None,
+            project_id: None,
+            budget_owner: None,
+            accept_peer_messages: false,
+        }
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct RunIndex {
+    last: u64,
+    legacy: BTreeMap<String, u64>,
 }
 
 pub struct RunStore {
     runs_dir: PathBuf,
+    indexes_dir: PathBuf,
     /// Per-process randomness mixed into generated ids so two clients (and
     /// even two threads) rarely collide on the same millisecond.
     nonce: u64,
@@ -100,15 +236,19 @@ impl RunStore {
         state::private_dir(data_dir)?;
         let runs_dir = data_dir.join("runs");
         state::private_dir(&runs_dir)?;
+        let indexes_dir = data_dir.join("run-indexes");
+        state::private_dir(&indexes_dir)?;
         Ok(Self {
             runs_dir,
+            indexes_dir,
             nonce: fresh_nonce(),
             counter: AtomicU64::new(0),
         })
     }
 
     /// Creates a new run directory and its initial `Running` metadata.
-    pub fn create(
+    #[cfg(test)]
+    fn create(
         &self,
         project: &Path,
         prompt: &str,
@@ -116,7 +256,41 @@ impl RunStore {
         endpoint: &str,
         effort: &str,
     ) -> Result<(RunRecord, File)> {
+        self.start(RunRecord::pending(project, prompt, model, endpoint, effort))
+    }
+
+    pub fn start(&self, mut record: RunRecord) -> Result<(RunRecord, File)> {
+        let index_path = self.index_path(&record.project);
+        let _index_lock = self.lock_index(&index_path)?;
+        let mut index = self.read_index(&index_path, &record.project)?;
+        if let Some(parent) = &record.resumed_from {
+            validate_id(parent)?;
+            let previous = read_meta(&self.runs_dir.join(parent))?;
+            ensure!(
+                previous.project == record.project,
+                "session belongs to a different project"
+            );
+            ensure!(
+                previous.status != RunStatus::Running,
+                "session is still active"
+            );
+            let session = previous.session_id.as_deref().unwrap_or(&previous.id);
+            ensure!(
+                !self.read_records()?.iter().any(|run| {
+                    run.project == record.project && run.resumed_from.as_ref() == Some(parent)
+                }),
+                "attempt has a continuation. Select the newest attempt in the session"
+            );
+            record.session_id = Some(session.to_owned());
+        }
+        index.last = index.last.checked_add(1).context("run number exhausted")?;
+        record.number = Some(index.last);
+        // Reserve the number before publishing the directory. A crash can leave a gap,
+        // but no later run can reuse a number that another process already observed.
+        state::write(&index_path, &index, false)?;
         let now = now_ms();
+        record.created_ms = now;
+        record.updated_ms = now;
         let pid = std::process::id() as u64;
         let staged = tempfile::Builder::new()
             .prefix(".run-")
@@ -130,23 +304,10 @@ impl RunStore {
         owner.try_lock()?;
         for _ in 0..64 {
             let nonce = self.nonce ^ self.counter.fetch_add(1, Ordering::Relaxed);
-            let id = format!("{RUN_DIR_PREFIX}{now}-{pid}-{nonce:016x}");
-            let record = RunRecord {
-                id,
-                project: project.to_path_buf(),
-                prompt: prompt.into(),
-                model: model.into(),
-                endpoint: endpoint.into(),
-                effort: effort.into(),
-                key_env: None,
-                connection_id: None,
-                continuation: None,
-                created_ms: now,
-                updated_ms: now,
-                status: RunStatus::Running,
-                answer: None,
-                error: None,
-            };
+            record.id = format!("{RUN_DIR_PREFIX}{now}-{pid}-{nonce:016x}");
+            if record.resumed_from.is_none() {
+                record.session_id = Some(record.id.clone());
+            }
             state::write(&staged.path().join(META_FILE), &record, false)?;
             let dir = self.runs_dir.join(&record.id);
             match fs::rename(staged.path(), &dir) {
@@ -176,7 +337,12 @@ impl RunStore {
             "run directory {} does not exist",
             dir.display()
         );
-        read_meta(&dir)
+        let mut record = read_meta(&dir)?;
+        if record.number.is_none() {
+            let index = self.index_for(&record.project)?;
+            record.number = index.legacy.get(id).copied();
+        }
+        Ok(record)
     }
 
     /// Lists all runs, newest first (by `created_ms`, then `id` descending
@@ -186,6 +352,23 @@ impl RunStore {
     /// Entries that look like run directories but whose metadata is missing
     /// or malformed are surfaced as errors.
     pub fn list(&self) -> Result<Vec<RunRecord>> {
+        let mut records = self.read_records()?;
+        let mut indexes = BTreeMap::new();
+        for record in &mut records {
+            if record.number.is_none() {
+                let index = match indexes.entry(record.project.clone()) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(self.index_for(&record.project)?)
+                    }
+                };
+                record.number = index.legacy.get(&record.id).copied();
+            }
+        }
+        Ok(records)
+    }
+
+    fn read_records(&self) -> Result<Vec<RunRecord>> {
         let mut records = Vec::new();
         let entries = fs::read_dir(&self.runs_dir)
             .with_context(|| format!("read runs dir {}", self.runs_dir.display()))?;
@@ -213,6 +396,115 @@ impl RunStore {
                 .then_with(|| b.id.cmp(&a.id))
         });
         Ok(records)
+    }
+
+    fn index_path(&self, project: &Path) -> PathBuf {
+        let hash = Sha256::digest(project.as_os_str().as_encoded_bytes());
+        self.indexes_dir.join(format!("{hash:x}.json"))
+    }
+
+    fn lock_index(&self, path: &Path) -> Result<File> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path.with_extension("lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    fn index_for(&self, project: &Path) -> Result<RunIndex> {
+        let path = self.index_path(project);
+        if path.is_file() {
+            return state::read(&path);
+        }
+        let _lock = self.lock_index(&path)?;
+        let index = self.read_index(&path, project)?;
+        state::write(&path, &index, false)?;
+        Ok(index)
+    }
+
+    fn read_index(&self, path: &Path, project: &Path) -> Result<RunIndex> {
+        if path.is_file() {
+            return state::read(path);
+        }
+        let records = self.read_records()?;
+        let mut index = RunIndex::default();
+        for record in records.iter().rev().filter(|run| run.project == project) {
+            if let Some(number) = record.number {
+                index.last = index.last.max(number);
+            } else {
+                index.last += 1;
+                index.legacy.insert(record.id.clone(), index.last);
+            }
+        }
+        Ok(index)
+    }
+
+    pub fn request_control(&self, id: &str, action: Control) -> Result<()> {
+        ensure!(
+            self.load(id)?.status == RunStatus::Running,
+            "session is not active"
+        );
+        let path = self.directory(id)?.join("control.json");
+        match state::write(&path, &action, true) {
+            Ok(()) => Ok(()),
+            Err(_) if path.is_file() => {
+                ensure!(
+                    state::read::<Control>(&path)? == action,
+                    "session already has a different control request"
+                );
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn decision_reply(&self, id: &str) -> Result<Option<crate::decisions::Reply>> {
+        let path = self.directory(id)?.join("decision-reply.json");
+        match state::read(&path) {
+            Ok(reply) => Ok(Some(reply)),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn resolve_decision(&self, id: &str, reply: crate::decisions::Reply) -> Result<()> {
+        let run = self.load(id)?;
+        ensure!(run.status == RunStatus::Paused, "session is not paused");
+        run.decision
+            .as_ref()
+            .context("session has no saved decision")?
+            .validate_reply(&reply)?;
+        let path = self.directory(id)?.join("decision-reply.json");
+        match state::write(&path, &reply, true) {
+            Ok(()) => Ok(()),
+            Err(_) if path.is_file() => {
+                ensure!(
+                    self.decision_reply(id)? == Some(reply),
+                    "session already has a different decision reply"
+                );
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub async fn await_control(&self, id: &str) -> Result<Control> {
+        let path = self.directory(id)?.join("control.json");
+        loop {
+            if path.is_file() {
+                return state::read(&path);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
     }
 
     /// Atomically persists `run`'s metadata into its run directory.
@@ -309,7 +601,9 @@ fn read_meta(run_dir: &Path) -> Result<RunRecord> {
                 Err(fs::TryLockError::WouldBlock) => {}
                 Err(fs::TryLockError::Error(error)) => return Err(error.into()),
             },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                record.status = RunStatus::Interrupted;
+            }
             Err(error) => return Err(error.into()),
         }
     }
@@ -319,6 +613,39 @@ fn read_meta(run_dir: &Path) -> Result<RunRecord> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_numbers_survive_history_changes_and_continuations_are_linear() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RunStore::open(&dir.path().join("state")).unwrap();
+        let project = Path::new("/test/legacy");
+        let first = RunRecord::pending(project, "first", "m", "http://localhost", "low");
+        let (mut first, owner) = store.start(first).unwrap();
+        first.number = None;
+        first.session_id = None;
+        first.status = RunStatus::Completed;
+        store.save(&first).unwrap();
+        drop(owner);
+        fs::remove_file(store.index_path(project)).unwrap();
+        assert_eq!(store.load(&first.id).unwrap().number, Some(1));
+
+        let mut second = RunRecord::pending(project, "second", "m", "http://localhost", "low");
+        second.resumed_from = Some(first.id.clone());
+        let (second, owner) = store.start(second.clone()).unwrap();
+        assert_eq!(second.number, Some(2));
+        assert_eq!(second.session_id.as_deref(), Some(first.id.as_str()));
+        let mut fork = RunRecord::pending(project, "fork", "m", "http://localhost", "low");
+        fork.resumed_from = Some(first.id.clone());
+        assert!(store.start(fork).is_err());
+        drop(owner);
+
+        fs::remove_dir_all(store.directory(&first.id).unwrap()).unwrap();
+        assert_eq!(store.load(&second.id).unwrap().number, Some(2));
+        let (third, _) = store
+            .create(project, "third", "m", "http://localhost", "low")
+            .unwrap();
+        assert_eq!(third.number, Some(3));
+    }
     use tempfile::TempDir;
 
     fn sample_store() -> (TempDir, RunStore) {

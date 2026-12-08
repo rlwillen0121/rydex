@@ -19,7 +19,10 @@ use sha2::{Digest, Sha256};
 
 const RECORD_FILE: &str = "record.json";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[path = "projects/import.rs"]
+pub mod import;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub id: String,
     pub name: String,
@@ -28,7 +31,7 @@ pub struct Project {
     pub settings: ProjectSettings,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectSettings {
     pub kind: Kind,
@@ -38,6 +41,56 @@ pub struct ProjectSettings {
     pub max_auto_continues: Option<usize>,
     pub max_depth: Option<u8>,
     pub max_concurrent: Option<usize>,
+    pub max_budget_usd: Option<f64>,
+    pub auto_continue: Option<bool>,
+    pub run_messaging: Option<bool>,
+    pub staffing_goal: StaffingGoal,
+    #[serde(default)]
+    pub staffing_mode: StaffingMode,
+    #[serde(default)]
+    pub review_policy: ReviewPolicy,
+}
+
+/// Whether the runtime may adjust role effort for each assignment.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum StaffingMode {
+    #[default]
+    Auto,
+    Fixed,
+}
+
+/// When completed worker output should receive an additional review.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewPolicy {
+    #[default]
+    Risk,
+    Always,
+    Never,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum StaffingGoal {
+    #[default]
+    Balanced,
+    Speed,
+    Cost,
+}
+
+impl StaffingGoal {
+    pub fn guidance(self) -> &'static str {
+        match self {
+            Self::Balanced => "",
+            Self::Speed => {
+                "\nStart independent reports early when they shorten the task. Keep critical-path work moving while reports run."
+            }
+            Self::Cost => {
+                "\nHandle small steps directly and avoid duplicate investigation. Assign reports when the work needs a distinct role or a separate verification."
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
