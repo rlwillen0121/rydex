@@ -25,6 +25,16 @@ pub(super) fn lines(entries: &[Entry<'_>], plain: bool) -> Vec<Line<'static>> {
     let mut previous_was_tool = false;
 
     while let Some((entry, speaker, safe_text)) = visible.next() {
+        if successful_tool_completion(entry.label, &safe_text).is_some_and(|name| {
+            matches!(name, "edit_file" | "write_file")
+                && visible
+                    .peek()
+                    .is_some_and(|(next_entry, _, _)| next_entry.label.eq_ignore_ascii_case("diff"))
+        }) {
+            previous_was_tool = true;
+            continue;
+        }
+
         let is_tool = entry.label == "tool" || entry.label.starts_with("tool:");
 
         if !output.is_empty() && !(previous_was_tool && is_tool) {
@@ -68,12 +78,23 @@ pub(super) fn lines(entries: &[Entry<'_>], plain: bool) -> Vec<Line<'static>> {
         if let Some((name, tone)) = speaker {
             if name == "You" && is_short_plain_prompt(&safe_text) {
                 output.push(Line::from(vec![
-                    Span::styled(format!("{name}  "), strong(tone, plain)),
+                    Span::styled(if plain { "You  " } else { "› " }, strong(tone, plain)),
                     Span::styled(safe_text, foreground(TEXT, plain)),
                 ]));
             } else {
-                output.push(Line::styled(name, strong(tone, plain)));
+                let marker = match (plain, name) {
+                    (true, _) => "",
+                    (false, "You") => "› ",
+                    _ => "◆ ",
+                };
+                let label_tone = if name == "You" { tone } else { TEXT };
+                output.push(Line::from(vec![
+                    Span::styled(marker, strong(tone, plain)),
+                    Span::styled(name, strong(label_tone, plain)),
+                ]));
                 let mut fence = None;
+                let mut active_diff = false;
+                let mut diff_rows = DiffRows::default();
                 let mut content_end = output.len();
                 for text in safe_text
                     .split('\n')
@@ -84,21 +105,32 @@ pub(super) fn lines(entries: &[Entry<'_>], plain: bool) -> Vec<Line<'static>> {
                             let end = if plain { text } else { "╰─" };
                             output.push(Line::styled(end.to_owned(), foreground(MUTED, plain)));
                             fence = None;
+                            active_diff = false;
+                            diff_rows = DiffRows::default();
                         } else {
                             let indent = if plain { "" } else { "│  " };
                             output.push(Line::from(vec![
                                 Span::styled(indent, foreground(MUTED, plain)),
-                                Span::styled(text.to_owned(), foreground(TEXT, plain)),
+                                Span::styled(
+                                    text.to_owned(),
+                                    if active_diff {
+                                        diff_rows.row_style(text, plain)
+                                    } else {
+                                        foreground(TEXT, plain)
+                                    },
+                                ),
                             ]));
                         }
                     } else if let Some(open) = opens_fence(text) {
+                        let info = text.trim_start()[open.length..].trim();
                         let title = if plain {
                             text.to_owned()
                         } else {
-                            let info = text.trim_start()[open.length..].trim();
                             format!("╭─ {}", if info.is_empty() { "Code" } else { info })
                         };
                         output.push(Line::styled(title, foreground(MUTED, plain)));
+                        active_diff = is_diff_fence(info);
+                        diff_rows = DiffRows::default();
                         fence = Some(open);
                     } else {
                         output.push(markdown_line(text, plain, TEXT));
@@ -110,6 +142,26 @@ pub(super) fn lines(entries: &[Entry<'_>], plain: bool) -> Vec<Line<'static>> {
                 output.truncate(content_end);
             }
         } else {
+            if entry.label.eq_ignore_ascii_case("diff")
+                || entry.label.eq_ignore_ascii_case("worktree diff")
+            {
+                let is_worktree = entry.label.eq_ignore_ascii_case("worktree diff");
+                append_diff_entry(
+                    &mut output,
+                    if is_worktree {
+                        "Worktree diff"
+                    } else {
+                        "Patch"
+                    },
+                    &safe_text,
+                    plain,
+                    !is_worktree && !plain,
+                    !is_worktree && !plain,
+                );
+                previous_was_tool = false;
+                continue;
+            }
+
             let label = concise_label(&sanitize_terminal(entry.label));
             let is_error = entry.label.eq_ignore_ascii_case("error");
             let label_tone = if matches!(
@@ -170,11 +222,290 @@ pub(super) fn lines(entries: &[Entry<'_>], plain: bool) -> Vec<Line<'static>> {
     output
 }
 
+pub(super) fn session_changes(entries: &[Entry<'_>], plain: bool) -> Vec<Line<'static>> {
+    let mut output = Vec::new();
+    for entry in entries
+        .iter()
+        .filter(|entry| entry.label.eq_ignore_ascii_case("diff"))
+    {
+        if !output.is_empty() {
+            output.push(Line::default());
+        }
+        append_diff_entry(
+            &mut output,
+            "Patch",
+            &sanitize_terminal(entry.text),
+            plain,
+            false,
+            false,
+        );
+    }
+
+    if output.is_empty() {
+        output.push(Line::styled(
+            "No file edits recorded in this session.",
+            foreground(MUTED, plain),
+        ));
+    }
+    output
+}
+
+fn append_diff_entry(
+    output: &mut Vec<Line<'static>>,
+    heading: &str,
+    text: &str,
+    plain: bool,
+    compact_long_patch: bool,
+    summarize_files: bool,
+) {
+    let rows = text.split('\n').collect::<Vec<_>>();
+    let summaries = summarize_files
+        .then(|| unified_file_summaries(&rows))
+        .flatten()
+        .filter(|summaries| !summaries.is_empty());
+    let selected = if compact_long_patch && summaries.is_some() && rows.len() > 12 {
+        diff_preview_indices(&rows)
+    } else {
+        (0..rows.len()).collect()
+    };
+    let truncated = selected.len() < rows.len();
+
+    let mut hidden_file_headers = vec![false; rows.len()];
+    if let Some(summaries) = &summaries {
+        let visible_summaries = if truncated {
+            &summaries[..summaries.len().min(1)]
+        } else {
+            summaries
+        };
+        for summary in visible_summaries {
+            push_file_summary(output, summary, !truncated, plain);
+            hidden_file_headers[summary.old_header] = true;
+            hidden_file_headers[summary.new_header] = true;
+        }
+    } else {
+        output.push(Line::styled(heading.to_owned(), strong(MUTED, plain)));
+    }
+
+    let mut diff_rows = DiffRows::default();
+    let mut selected_rows = selected.iter().copied().peekable();
+    let mut previous_selected = None;
+    for (index, row) in rows.iter().enumerate() {
+        if selected_rows.peek() == Some(&index) {
+            if previous_selected.is_some_and(|previous| index > previous + 1) {
+                push_diff_ellipsis(output, plain, "…");
+            }
+            let file_metadata = summaries.is_some() && !diff_rows.in_hunk && is_diff_metadata(row);
+            let style = diff_rows.row_style(row, plain);
+            if !hidden_file_headers[index] && !file_metadata {
+                output.push(Line::from(vec![
+                    Span::styled(if plain { "" } else { "│  " }, foreground(MUTED, plain)),
+                    Span::styled(row.to_string(), style),
+                ]));
+            }
+            previous_selected = Some(index);
+            selected_rows.next();
+        } else {
+            // Keep the patch state accurate while skipping the omitted rows.
+            diff_rows.row_style(row, plain);
+        }
+    }
+
+    if truncated {
+        push_diff_ellipsis(output, plain, "…  /diff to review");
+    }
+}
+
+struct UnifiedFileSummary {
+    path: String,
+    created: bool,
+    deleted: bool,
+    additions: usize,
+    removals: usize,
+    old_header: usize,
+    new_header: usize,
+}
+
+fn unified_file_summaries(rows: &[&str]) -> Option<Vec<UnifiedFileSummary>> {
+    let mut summaries: Vec<UnifiedFileSummary> = Vec::new();
+    let mut current: Option<usize> = None;
+    let mut diff_rows = DiffRows::default();
+    let mut index = 0;
+
+    while index < rows.len() {
+        if is_truncation_sentinel(rows[index]) {
+            return None;
+        }
+        if !diff_rows.in_hunk && is_old_file_header(rows[index]) {
+            let new_header = index + 1;
+            let new_line = rows.get(new_header)?;
+            if !is_new_file_header(new_line) {
+                return None;
+            }
+            let old_path = unified_path(rows[index], "---", "a/")?;
+            let new_path = unified_path(new_line, "+++", "b/")?;
+            let created = old_path == "/dev/null";
+            let deleted = new_path == "/dev/null";
+            let path = if deleted { old_path } else { new_path };
+            summaries.push(UnifiedFileSummary {
+                path,
+                created,
+                deleted,
+                additions: 0,
+                removals: 0,
+                old_header: index,
+                new_header,
+            });
+            current = Some(summaries.len() - 1);
+            index += 2;
+            continue;
+        }
+
+        if rows[index].starts_with("@@") {
+            if !rows[index].starts_with("@@ ")
+                || current.is_none()
+                || hunk_counts(rows[index]).is_none()
+            {
+                return None;
+            }
+        } else if diff_rows.in_hunk
+            && let Some(file) = current.map(|current| &mut summaries[current])
+        {
+            if rows[index].starts_with('+') {
+                file.additions += 1;
+            } else if rows[index].starts_with('-') {
+                file.removals += 1;
+            }
+        }
+
+        diff_rows.row_style(rows[index], true);
+        index += 1;
+    }
+
+    (!diff_rows.in_hunk && !summaries.is_empty()).then_some(summaries)
+}
+
+fn is_truncation_sentinel(line: &str) -> bool {
+    matches!(
+        line,
+        "... [preview truncated; remaining diff lines omitted]" | "… source truncated"
+    )
+}
+
+fn is_old_file_header(line: &str) -> bool {
+    line.starts_with("--- ") || line.starts_with("---\t")
+}
+
+fn is_new_file_header(line: &str) -> bool {
+    line.starts_with("+++ ") || line.starts_with("+++\t")
+}
+
+fn unified_path(line: &str, marker: &str, side_prefix: &str) -> Option<String> {
+    let path = line
+        .strip_prefix(marker)?
+        .trim_start()
+        .split('\t')
+        .next()?
+        .trim();
+    let path = path
+        .strip_prefix('"')
+        .and_then(|path| path.strip_suffix('"'))
+        .unwrap_or(path);
+    Some(path.strip_prefix(side_prefix).unwrap_or(path).to_owned())
+}
+
+fn push_file_summary(
+    output: &mut Vec<Line<'static>>,
+    file: &UnifiedFileSummary,
+    include_counts: bool,
+    plain: bool,
+) {
+    let label = if file.created {
+        "Created  "
+    } else if file.deleted {
+        "Deleted  "
+    } else {
+        "Edited  "
+    };
+    let mut spans = vec![
+        Span::styled(label, strong(MUTED, plain)),
+        Span::styled(file.path.clone(), foreground(TEXT, plain)),
+    ];
+    if include_counts {
+        spans.push(Span::styled("   ", foreground(MUTED, plain)));
+        if !file.deleted {
+            spans.push(Span::styled(
+                format!("+{}", file.additions),
+                strong(DIFF_GREEN, plain),
+            ));
+        }
+        if file.deleted {
+            spans.push(Span::styled(
+                format!("-{}", file.removals),
+                strong(DIFF_BLUE, plain),
+            ));
+        } else if !file.created {
+            spans.push(Span::styled(" ", foreground(MUTED, plain)));
+            spans.push(Span::styled(
+                format!("-{}", file.removals),
+                strong(DIFF_BLUE, plain),
+            ));
+        }
+    }
+    output.push(Line::from(spans));
+}
+
+fn push_diff_ellipsis(output: &mut Vec<Line<'static>>, plain: bool, text: &str) {
+    output.push(Line::from(vec![
+        Span::styled(if plain { "" } else { "│  " }, foreground(MUTED, plain)),
+        Span::styled(text.to_owned(), foreground(MUTED, plain)),
+    ]));
+}
+
+fn diff_preview_indices(rows: &[&str]) -> Vec<usize> {
+    const MAX_PREVIEW_ROWS: usize = 8;
+    let Some(hunk) = rows.iter().position(|row| row.starts_with("@@")) else {
+        return (0..rows.len().min(MAX_PREVIEW_ROWS)).collect();
+    };
+
+    let mut selected = (0..hunk.min(4)).collect::<Vec<_>>();
+    selected.push(hunk);
+
+    let mut removal = None;
+    let mut addition = None;
+    for (index, row) in rows.iter().enumerate().skip(hunk + 1) {
+        if row.starts_with("diff --") {
+            break;
+        }
+        if removal.is_none() && row.starts_with('-') {
+            removal = Some(index);
+        } else if addition.is_none() && row.starts_with('+') {
+            addition = Some(index);
+        }
+    }
+    selected.extend(removal);
+    selected.extend(addition);
+
+    // Fill the remaining space with nearby hunk rows without displacing the
+    // metadata and first changed rows that make the preview useful.
+    for (index, row) in rows.iter().enumerate().skip(hunk + 1) {
+        if selected.len() >= MAX_PREVIEW_ROWS {
+            break;
+        }
+        if row.starts_with("diff --") {
+            break;
+        }
+        selected.push(index);
+    }
+    selected.sort_unstable();
+    selected.dedup();
+    selected
+}
+
 fn speaker(label: &str) -> Option<(&'static str, Color)> {
     if matches!(label, "you" | "user" | "human") {
         Some(("You", accent()))
     } else if matches!(label, "assistant" | "agent") {
-        Some((crate::brand::NAME, TEXT))
+        Some((crate::brand::NAME, accent()))
     } else {
         None
     }
@@ -319,7 +650,7 @@ fn markdown_line(text: &str, plain: bool, content_tone: Color) -> Line<'static> 
         }
         spans.extend(inline_spans(
             &text[marker_end..],
-            strong(content_tone, plain),
+            strong(accent(), plain),
             plain,
         ));
     } else if let Some((indent_end, marker_end)) = list_prefix(text) {
@@ -456,7 +787,7 @@ fn inline_spans(text: &str, base: Style, plain: bool) -> Vec<Span<'static>> {
             );
             let end = markers[close].start;
             let code_style =
-                foreground(TEXT, plain).add_modifier(base.add_modifier | Modifier::BOLD);
+                foreground(accent(), plain).add_modifier(base.add_modifier | Modifier::BOLD);
             push_styled(&mut spans, &text[marker.end..end], code_style);
             raw_start = markers[close].end;
             marker_index = close + 1;
@@ -595,6 +926,139 @@ fn pair_emphasis(text: &str, markers: &mut [InlineMarker]) {
     }
 }
 
+const DIFF_BLUE: Color = Color::Rgb(112, 180, 255);
+const DIFF_GREEN: Color = Color::Rgb(126, 218, 145);
+
+#[derive(Default)]
+struct DiffRows {
+    in_hunk: bool,
+    old_remaining: Option<usize>,
+    new_remaining: Option<usize>,
+}
+
+fn is_diff_fence(info: &str) -> bool {
+    info.split_whitespace().next().is_some_and(|language| {
+        language.eq_ignore_ascii_case("diff") || language.eq_ignore_ascii_case("patch")
+    })
+}
+
+impl DiffRows {
+    fn row_style(&mut self, line: &str, plain: bool) -> Style {
+        if line.starts_with("diff --") || line.starts_with("Untracked files:") {
+            self.in_hunk = false;
+            self.old_remaining = None;
+            self.new_remaining = None;
+            if line.starts_with("Untracked files:") {
+                return foreground(MUTED, plain);
+            }
+        } else if line.starts_with("@@") {
+            (self.old_remaining, self.new_remaining) = hunk_counts(line)
+                .map(|(old, new)| (Some(old), Some(new)))
+                .unwrap_or((None, None));
+            self.in_hunk = self.old_remaining != Some(0) || self.new_remaining != Some(0);
+            return foreground(DIFF_BLUE, plain);
+        }
+
+        let file_header = !self.in_hunk && is_diff_file_header(line);
+        let color = if is_diff_metadata(line) || file_header {
+            DIFF_BLUE
+        } else if self.in_hunk && line.starts_with('+') {
+            DIFF_GREEN
+        } else if self.in_hunk && line.starts_with('-') {
+            DIFF_BLUE
+        } else {
+            MUTED
+        };
+        if self.in_hunk {
+            self.consume_hunk_row(line);
+        }
+        foreground(color, plain)
+    }
+
+    fn consume_hunk_row(&mut self, line: &str) {
+        match line.as_bytes().first() {
+            Some(b' ') => {
+                decrement(&mut self.old_remaining);
+                decrement(&mut self.new_remaining);
+            }
+            Some(b'-') => decrement(&mut self.old_remaining),
+            Some(b'+') => decrement(&mut self.new_remaining),
+            _ => return,
+        }
+        if self.old_remaining == Some(0) && self.new_remaining == Some(0) {
+            self.in_hunk = false;
+            self.old_remaining = None;
+            self.new_remaining = None;
+        }
+    }
+}
+
+fn decrement(remaining: &mut Option<usize>) {
+    if let Some(count) = remaining {
+        *count = count.saturating_sub(1);
+    }
+}
+
+fn hunk_counts(header: &str) -> Option<(usize, usize)> {
+    let mut old = None;
+    let mut new = None;
+    for range in header.strip_prefix("@@")?.split_whitespace() {
+        if old.is_none()
+            && let Some(range) = range.strip_prefix('-')
+        {
+            old = Some(parse_hunk_count(range)?);
+        } else if new.is_none()
+            && let Some(range) = range.strip_prefix('+')
+        {
+            new = Some(parse_hunk_count(range)?);
+        }
+        if old.is_some() && new.is_some() {
+            break;
+        }
+    }
+    Some((old?, new?))
+}
+
+fn parse_hunk_count(range: &str) -> Option<usize> {
+    range
+        .split_once(',')
+        .map_or(Some(1), |(_, count)| count.parse().ok())
+}
+
+fn is_diff_file_header(line: &str) -> bool {
+    ["---", "+++"].iter().any(|marker| {
+        line == *marker
+            || line
+                .strip_prefix(marker)
+                .is_some_and(|rest| rest.starts_with(' ') || rest.starts_with('\t'))
+    })
+}
+
+fn is_diff_metadata(line: &str) -> bool {
+    [
+        "diff --git ",
+        "diff --cc ",
+        "diff --combined ",
+        "index ",
+        "new file mode ",
+        "deleted file mode ",
+        "old mode ",
+        "new mode ",
+        "similarity index ",
+        "dissimilarity index ",
+        "rename from ",
+        "rename to ",
+        "copy from ",
+        "copy to ",
+        "Binary files ",
+        "GIT binary patch",
+        "literal ",
+        "delta ",
+    ]
+    .iter()
+    .any(|prefix| line.starts_with(prefix))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -623,7 +1087,7 @@ mod tests {
                 .contains(Modifier::BOLD)
         );
         assert!(lines[2].spans.iter().any(|span| span.content == "code"
-            && span.style.fg == Some(TEXT)
+            && span.style.fg == Some(accent())
             && span.style.add_modifier.contains(Modifier::BOLD)));
         assert!(
             lines[2]
@@ -678,14 +1142,14 @@ mod tests {
         assert_eq!(
             rendered,
             [
-                "You  Read the sample.",
+                "› Read the sample.",
                 "",
                 "Explored  2 file reads",
                 "!  File read failed",
                 "!  File read failed",
                 "Explored  1 file read",
                 "",
-                crate::brand::NAME,
+                "◆ Rydex",
                 "First paragraph.",
                 "",
                 "Second paragraph.",
@@ -778,8 +1242,8 @@ mod tests {
             text: "test",
         }];
         let rendered = lines(&short, false);
-        assert_eq!(content(&rendered[0]), "You  test");
-        assert_eq!(rendered[0].spans[0].content, "You  ");
+        assert_eq!(content(&rendered[0]), "› test");
+        assert_eq!(rendered[0].spans[0].content, "› ");
         assert_eq!(rendered[0].spans[0].style.fg, Some(accent()));
         assert_eq!(rendered[0].spans[1].style.fg, Some(TEXT));
         let plain = lines(&short, true);
@@ -792,7 +1256,7 @@ mod tests {
             text: "This prompt is intentionally longer than the compact one line limit so it stays readable.",
         }];
         let rendered = lines(&long, false);
-        assert_eq!(content(&rendered[0]), "You");
+        assert_eq!(content(&rendered[0]), "› You");
         assert_eq!(content(&rendered[1]), long[0].text);
 
         let markdown = [Entry {
@@ -800,14 +1264,14 @@ mod tests {
             text: "Run `cargo test` please.",
         }];
         let rendered = lines(&markdown, false);
-        assert_eq!(content(&rendered[0]), "You");
+        assert_eq!(content(&rendered[0]), "› You");
         assert_eq!(content(&rendered[1]), "Run cargo test please.");
         let code = rendered[1]
             .spans
             .iter()
             .find(|span| span.content == "cargo test")
             .unwrap();
-        assert_eq!(code.style.fg, Some(TEXT));
+        assert_eq!(code.style.fg, Some(accent()));
         assert!(code.style.add_modifier.contains(Modifier::BOLD));
 
         let multiline = [Entry {
@@ -815,7 +1279,7 @@ mod tests {
             text: "first line\nsecond line",
         }];
         let rendered = lines(&multiline, false);
-        assert_eq!(content(&rendered[0]), "You");
+        assert_eq!(content(&rendered[0]), "› You");
         assert_eq!(content(&rendered[1]), "first line");
         assert_eq!(content(&rendered[2]), "second line");
     }
@@ -834,7 +1298,8 @@ mod tests {
         ];
         let rendered = lines(&entries, false);
         assert_eq!(content(&rendered[1]), "Check status.");
-        assert_eq!(rendered[0].style.fg, Some(accent()));
+        assert_eq!(content(&rendered[0]), "› You");
+        assert_eq!(rendered[0].spans[0].style.fg, Some(accent()));
         let prompt_emphasis = rendered[1]
             .spans
             .iter()
@@ -843,7 +1308,9 @@ mod tests {
         assert_eq!(prompt_emphasis.style.fg, Some(TEXT));
         assert!(prompt_emphasis.style.add_modifier.contains(Modifier::BOLD));
         assert_eq!(content(&rendered[4]), "Status is ready.");
-        assert_eq!(rendered[3].style.fg, Some(TEXT));
+        assert_eq!(content(&rendered[3]), format!("◆ {}", crate::brand::NAME));
+        assert_eq!(rendered[3].spans[0].style.fg, Some(accent()));
+        assert_eq!(rendered[3].spans[1].style.fg, Some(TEXT));
         let response_emphasis = rendered[4]
             .spans
             .iter()
@@ -895,6 +1362,241 @@ mod tests {
         assert_eq!(rendered[2].spans[1].style.fg, Some(TEXT));
         assert_eq!(content(&rendered[3]), "╰─");
         assert_eq!(rendered[3].style.fg, Some(MUTED));
+    }
+
+    #[test]
+    fn diff_fences_color_patch_rows_and_keep_signs_visible() {
+        let entries = [Entry {
+            label: "assistant",
+            text: "```diff\ndiff --git a/src/lib.rs b/src/lib.rs\nindex 123..456 100644\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old value\n+new value\n+++ counter\n same value\n```",
+        }];
+        let rendered = lines(&entries, false);
+        assert_eq!(content(&rendered[1]), "╭─ diff");
+        assert_eq!(
+            content(&rendered[2]),
+            "│  diff --git a/src/lib.rs b/src/lib.rs"
+        );
+        assert_eq!(content(&rendered[5]), "│  +++ b/src/lib.rs");
+        assert_eq!(content(&rendered[6]), "│  @@ -1,2 +1,2 @@");
+        assert_eq!(content(&rendered[7]), "│  -old value");
+        assert_eq!(content(&rendered[8]), "│  +new value");
+        assert_eq!(content(&rendered[9]), "│  +++ counter");
+        assert_eq!(content(&rendered[10]), "│   same value");
+        assert_eq!(rendered[2].spans[1].style.fg, Some(DIFF_BLUE));
+        assert_eq!(rendered[5].spans[1].style.fg, Some(DIFF_BLUE));
+        assert_eq!(rendered[6].spans[1].style.fg, Some(DIFF_BLUE));
+        assert_eq!(rendered[7].spans[1].style.fg, Some(DIFF_BLUE));
+        assert_eq!(rendered[8].spans[1].style.fg, Some(DIFF_GREEN));
+        assert_eq!(rendered[9].spans[1].style.fg, Some(DIFF_GREEN));
+        assert_eq!(rendered[10].spans[1].style.fg, Some(MUTED));
+
+        let plain = lines(&entries, true);
+        assert_eq!(content(&plain[7]), "-old value");
+        assert_eq!(content(&plain[8]), "+new value");
+        assert!(
+            plain
+                .iter()
+                .flat_map(|line| &line.spans)
+                .all(|span| span.style.fg.is_none())
+        );
+
+        let patch_fence = [Entry {
+            label: "assistant",
+            text: "```PATCH\n@@ -1 +1 @@\n-old\n+new\n```",
+        }];
+        let rendered = lines(&patch_fence, false);
+        assert_eq!(rendered[3].spans[1].style.fg, Some(DIFF_BLUE));
+        assert_eq!(rendered[4].spans[1].style.fg, Some(DIFF_GREEN));
+    }
+
+    #[test]
+    fn tool_diff_entries_render_unified_rows_and_other_code_stays_neutral() {
+        let patch = [Entry {
+            label: "diff",
+            text: "--- a/config.toml\n+++ b/config.toml\n@@ -1 +1 @@\n-enabled = false\n+enabled = true",
+        }];
+        let rendered = lines(&patch, false);
+        assert_eq!(content(&rendered[0]), "Edited  config.toml   +1 -1");
+        assert_eq!(content(&rendered[1]), "│  @@ -1 +1 @@");
+        assert_eq!(content(&rendered[2]), "│  -enabled = false");
+        assert_eq!(content(&rendered[3]), "│  +enabled = true");
+        assert_eq!(rendered[0].spans[3].style.fg, Some(DIFF_GREEN));
+        assert_eq!(rendered[0].spans[5].style.fg, Some(DIFF_BLUE));
+        assert_eq!(rendered[2].spans[1].style.fg, Some(DIFF_BLUE));
+        assert_eq!(rendered[3].spans[1].style.fg, Some(DIFF_GREEN));
+        let plain = lines(&patch, true);
+        assert_eq!(content(&plain[0]), "Patch");
+        assert_eq!(content(&plain[1]), "--- a/config.toml");
+        assert_eq!(content(&plain[2]), "+++ b/config.toml");
+        assert_eq!(content(&plain[4]), "-enabled = false");
+        assert_eq!(content(&plain[5]), "+enabled = true");
+        assert!(
+            plain
+                .iter()
+                .flat_map(|line| &line.spans)
+                .all(|span| span.style.fg.is_none())
+        );
+
+        let multiple_files = [Entry {
+            label: "diff",
+            text: "--- a/first.rs\n+++ b/first.rs\n@@ -1 +1 @@\n-old\n+new\n--- a/second.rs\n+++ b/second.rs\n@@ -1 +1 @@\n-old again\n+new again",
+        }];
+        let rendered = lines(&multiple_files, false);
+        assert_eq!(content(&rendered[0]), "Edited  first.rs   +1 -1");
+        assert_eq!(content(&rendered[1]), "Edited  second.rs   +1 -1");
+        assert_eq!(rendered[5].spans[1].style.fg, Some(DIFF_BLUE));
+        assert_eq!(rendered[7].spans[1].style.fg, Some(DIFF_GREEN));
+
+        let created = [Entry {
+            label: "diff",
+            text: "--- /dev/null\n+++ b/new.rs\n@@ -0,0 +1,2 @@\n+fn main() {}\n+",
+        }];
+        let rendered = lines(&created, false);
+        assert_eq!(content(&rendered[0]), "Created  new.rs   +2");
+        assert_eq!(content(&rendered[1]), "│  @@ -0,0 +1,2 @@");
+
+        let worktree = [Entry {
+            label: "worktree diff",
+            text: "1 modified file\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1 +1 @@\n-old\n+new\nUntracked files:\nnotes/new.txt",
+        }];
+        let rendered = lines(&worktree, false);
+        assert_eq!(content(&rendered[0]), "Worktree diff");
+        assert_eq!(content(&rendered[1]), "│  1 modified file");
+        assert_eq!(content(&rendered[6]), "│  +new");
+        assert_eq!(content(&rendered[7]), "│  Untracked files:");
+        assert_eq!(content(&rendered[8]), "│  notes/new.txt");
+        assert_eq!(rendered[8].spans[1].style.fg, Some(MUTED));
+
+        let source = [Entry {
+            label: "assistant",
+            text: "```rust\n+increment\n-remove\n```",
+        }];
+        let rendered = lines(&source, false);
+        assert_eq!(content(&rendered[2]), "│  +increment");
+        assert_eq!(content(&rendered[3]), "│  -remove");
+        assert_eq!(rendered[2].spans[1].style.fg, Some(TEXT));
+        assert_eq!(rendered[3].spans[1].style.fg, Some(TEXT));
+    }
+
+    #[test]
+    fn long_local_diff_previews_show_both_sides_and_session_changes_stay_complete() {
+        let patch_text = "diff --git a/src/main.rs b/src/main.rs\nindex 123..456 100644\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,10 +1,10 @@\n context one\n context two\n context three\n context four\n context five\n context six\n context seven\n context eight\n-before\n+after\n tail stays in the complete patch";
+        let entries = [Entry {
+            label: "diff",
+            text: patch_text,
+        }];
+
+        let preview = lines(&entries, false);
+        let preview_text = preview.iter().map(content).collect::<Vec<_>>();
+        assert_eq!(preview_text[0], "Edited  src/main.rs");
+        assert!(preview_text.iter().any(|line| line == "│  -before"));
+        assert!(preview_text.iter().any(|line| line == "│  +after"));
+        assert!(
+            preview_text
+                .iter()
+                .any(|line| line == "│  …  /diff to review")
+        );
+        assert!(!preview_text.iter().any(|line| line.contains("tail stays")));
+
+        let complete = session_changes(&entries, false);
+        let complete_text = complete.iter().map(content).collect::<Vec<_>>();
+        assert!(
+            complete_text
+                .iter()
+                .any(|line| line == "│  --- a/src/main.rs")
+        );
+        assert!(
+            complete_text
+                .iter()
+                .any(|line| line == "│  +++ b/src/main.rs")
+        );
+        assert!(complete_text.iter().any(|line| line == "│  -before"));
+        assert!(complete_text.iter().any(|line| line == "│  +after"));
+        assert!(
+            complete_text
+                .iter()
+                .any(|line| line == "│   tail stays in the complete patch")
+        );
+        assert!(
+            !complete_text
+                .iter()
+                .any(|line| line.contains("/diff to review"))
+        );
+
+        let worktree = [Entry {
+            label: "worktree diff",
+            text: "status summary\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\ncontext one\ncontext two\ncontext three\ncontext four\ncontext five\ncontext six\ncontext seven\ncontext eight\nUntracked files:\nnotes/new.txt",
+        }];
+        let worktree = lines(&worktree, false);
+        let worktree_text = worktree.iter().map(content).collect::<Vec<_>>();
+        assert!(worktree_text.iter().any(|line| line == "│  context eight"));
+        assert!(worktree_text.iter().any(|line| line == "│  notes/new.txt"));
+        assert!(
+            !worktree_text
+                .iter()
+                .any(|line| line.contains("/diff to review"))
+        );
+
+        let no_changes = session_changes(&[], true);
+        assert_eq!(
+            content(&no_changes[0]),
+            "No file edits recorded in this session."
+        );
+        assert!(
+            no_changes[0]
+                .spans
+                .iter()
+                .all(|span| span.style.fg.is_none())
+        );
+
+        let incomplete_patch = [Entry {
+            label: "diff",
+            text: "--- a/partial.rs\n+++ b/partial.rs\n@@ -1 +1,2 @@\n-old\n+new\n… source truncated",
+        }];
+        let incomplete = lines(&incomplete_patch, false);
+        let incomplete_text = incomplete.iter().map(content).collect::<Vec<_>>();
+        assert_eq!(incomplete_text[0], "Patch");
+        assert_eq!(incomplete_text[1], "│  --- a/partial.rs");
+        assert!(
+            incomplete_text
+                .iter()
+                .any(|line| line == "│  … source truncated")
+        );
+        assert!(!incomplete_text.iter().any(|line| line.contains("+1 -1")));
+
+        let completed_edit = [
+            Entry {
+                label: "tool",
+                text: "edit_file completed",
+            },
+            Entry {
+                label: "diff",
+                text: patch_text,
+            },
+        ];
+        let rendered = lines(&completed_edit, false);
+        assert!(
+            !rendered
+                .iter()
+                .any(|line| content(line) == "File edit  completed")
+        );
+
+        let edit_without_diff = [
+            Entry {
+                label: "tool",
+                text: "edit_file completed",
+            },
+            Entry {
+                label: "assistant",
+                text: "Done.",
+            },
+        ];
+        let rendered = lines(&edit_without_diff, false);
+        assert!(
+            rendered
+                .iter()
+                .any(|line| content(line) == "File edit  completed")
+        );
     }
 
     #[test]

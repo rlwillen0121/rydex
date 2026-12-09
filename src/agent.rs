@@ -161,6 +161,7 @@ pub enum Event {
         session_id: String,
     },
     Text(String),
+    FilePatch(String),
     Plan(Vec<PlanStep>),
     Tool {
         name: String,
@@ -623,6 +624,7 @@ impl Agent {
                     ok: true,
                 });
                 let mut approved_preimage_sha256 = None;
+                let mut file_patch = None;
                 let result = if let Some(result) =
                     replay_direct_check(name, direct_check, direct_check_output.as_ref())
                 {
@@ -663,7 +665,7 @@ impl Agent {
                     mcp.call(name, &call.function.arguments).await
                 } else {
                     self.workspace
-                        .execute(
+                        .execute_with_preview(
                             name,
                             &call.function.arguments,
                             &call.id,
@@ -671,6 +673,10 @@ impl Agent {
                             approved_preimage_sha256.as_deref(),
                         )
                         .await
+                        .map(|(output, patch)| {
+                            file_patch = patch;
+                            output
+                        })
                 };
                 let (output, blocked) = match result {
                     Ok(value) => (value, None),
@@ -700,6 +706,10 @@ impl Agent {
                     running: false,
                     ok: output.get("error").is_none() && output["ok"] != false,
                 });
+                if let Some(patch) = file_patch {
+                    trace.record("file_patch", json!(&patch))?;
+                    observer(Event::FilePatch(patch));
+                }
                 if let Some(error) = blocked {
                     return Err(error);
                 }

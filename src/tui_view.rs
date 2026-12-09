@@ -1,5 +1,6 @@
 //! Render the terminal workspace from an immutable view of the session.
 
+mod activity;
 mod composer;
 mod guide;
 mod transcript;
@@ -32,6 +33,7 @@ pub struct TeamView<'a> {
 pub enum InfoContent<'a> {
     Help,
     Plan,
+    Changes,
     Activity(&'a str),
 }
 
@@ -75,6 +77,7 @@ pub struct View<'a> {
     /// Absolute wrapped-line offset to keep at the top, or `None` to follow the end.
     pub scroll: Option<u16>,
     pub plain: bool,
+    pub startup_frame: Option<u8>,
 }
 
 /// Strip terminal control characters from text while preserving line breaks.
@@ -94,6 +97,11 @@ pub fn sanitize_terminal(text: &str) -> String {
 const TEXT: Color = Color::Reset;
 pub(crate) const MUTED: Color = Color::Indexed(246);
 pub(crate) const BORDER: Color = Color::Indexed(240);
+// Frames 0..=15 cross the square half-block logo; the last five cross the wordmark.
+const LOGO_SWEEP_LAST_FRAME: u8 = 15;
+const WORDMARK_FIRST_FRAME: u8 = LOGO_SWEEP_LAST_FRAME + 1;
+const STARTUP_LAST_FRAME: u8 = crate::brand::STARTUP_FRAMES - 1;
+const GLINT_RADIUS: f32 = 2.5;
 pub(crate) fn accent() -> Color {
     use crate::theme::Theme;
     match Theme::current() {
@@ -105,7 +113,6 @@ pub(crate) fn accent() -> Color {
     }
 }
 pub(crate) const WARNING: Color = Color::Rgb(255, 118, 108);
-const SPINNER: [char; 8] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'];
 const PANEL_MIN_HEIGHT: u16 = 10;
 
 pub(crate) const WORKSPACE_SHORTCUTS: [(&str, &str, &str); 4] = [
@@ -296,6 +303,7 @@ fn draw_overlay(
                     env!("CARGO_PKG_VERSION")
                 ),
                 InfoContent::Plan => "Plan".to_owned(),
+                InfoContent::Changes => "Session changes".to_owned(),
                 InfoContent::Activity(_) => "Recent activity".to_owned(),
             };
             let panel = panel_block(&title, view.plain, available);
@@ -306,6 +314,9 @@ fn draw_overlay(
                     Paragraph::new(guide::plan(view.plan, view.status, inner.width, view.plain))
                 }
                 InfoContent::Activity(text) => Paragraph::new(sanitize_terminal(text)),
+                InfoContent::Changes => {
+                    Paragraph::new(transcript::session_changes(view.transcript, view.plain))
+                }
             }
             .wrap(Wrap { trim: false });
             let count = text.line_count(inner.width.max(1));
@@ -403,50 +414,7 @@ pub(crate) fn fit_label(text: &str, width: usize, plain: bool) -> String {
 }
 
 fn status_line(view: &View<'_>, width: u16) -> Line<'static> {
-    let plain = view.plain;
-    let mut status = oneline(view.status);
-    let warning = ["fail", "error", "stopp", "paused", "needs approval"]
-        .iter()
-        .any(|prefix| status.starts_with(prefix));
-    let tone = if warning {
-        WARNING
-    } else if matches!(status.as_str(), "ready" | "completed") {
-        accent()
-    } else {
-        TEXT
-    };
-    if let Some(first) = status.get_mut(..1) {
-        first.make_ascii_uppercase();
-    }
-    let spinner = view.spinner.filter(|_| !plain);
-    let elapsed = view.elapsed_seconds.filter(|_| width >= 40);
-    let marker = if plain && warning { "! " } else { "" };
-    let fixed_width = usize::from(spinner.is_some()) * 3
-        + marker.len()
-        + elapsed.map_or(0, |seconds| 6 + seconds.to_string().len());
-    status = fit_label(
-        &status,
-        usize::from(width).saturating_sub(fixed_width),
-        plain,
-    );
-    let mut line = Vec::new();
-    if let Some(index) = spinner {
-        line.push(Span::styled(
-            format!("{}  ", SPINNER[index % SPINNER.len()]),
-            strong(accent(), plain),
-        ));
-    }
-    if !marker.is_empty() {
-        line.push(Span::styled(marker, strong(tone, plain)));
-    }
-    line.push(Span::styled(status, strong(tone, plain)));
-    if let Some(seconds) = elapsed {
-        line.push(Span::styled(
-            format!("  ·  {seconds}s"),
-            foreground(MUTED, plain),
-        ));
-    }
-    Line::from(line)
+    activity::status_line(view, width)
 }
 
 fn header_brand_width(plain: bool) -> usize {
@@ -462,16 +430,10 @@ fn draw_header(frame: &mut Frame<'_>, view: &View<'_>, area: Rect, show_status: 
         .unwrap_or("workspace");
     let mut heading = Vec::with_capacity(6);
     if !plain {
-        heading.push(Span::styled(
-            format!(" {} ", crate::brand::MARK),
-            Style::new()
-                .fg(Color::Rgb(23, 28, 33))
-                .bg(accent())
-                .add_modifier(Modifier::BOLD),
-        ));
+        append_badge(&mut heading, view.startup_frame);
         heading.push(Span::raw("  "));
     }
-    heading.push(Span::styled(crate::brand::NAME, strong(TEXT, plain)));
+    append_wordmark(&mut heading, view.startup_frame, plain);
     // State belongs near the brand so terminal window controls cannot cover it.
     if show_status && area.width >= 24 {
         let gap = if area.width < 60 { "  " } else { "   " };
@@ -729,8 +691,7 @@ fn draw_workspace(frame: &mut Frame<'_>, view: &View<'_>, area: Rect, welcome: b
     if welcome && !plain && info_area.height >= crate::brand::LOGO.len() as u16 {
         let parts =
             Layout::horizontal([Constraint::Length(14), Constraint::Min(1)]).split(info_area);
-        let mark = crate::brand::LOGO.map(|row| Line::styled(row, foreground(accent(), false)));
-        frame.render_widget(Paragraph::new(mark.to_vec()), parts[0]);
+        frame.render_widget(Paragraph::new(logo_lines(view.startup_frame)), parts[0]);
         info_area = parts[1];
     }
     let mut info = Vec::with_capacity(4);
@@ -738,10 +699,13 @@ fn draw_workspace(frame: &mut Frame<'_>, view: &View<'_>, area: Rect, welcome: b
         if info_area.height >= 5 {
             info.push(Line::default());
         }
-        info.push(Line::from(vec![
-            Span::styled(crate::brand::NAME, strong(TEXT, plain)),
-            Span::styled(format!("   {title}"), foreground(MUTED, plain)),
-        ]));
+        let mut heading = Vec::with_capacity(2);
+        append_wordmark(&mut heading, view.startup_frame, plain);
+        heading.push(Span::styled(
+            format!("   {title}"),
+            foreground(MUTED, plain),
+        ));
+        info.push(Line::from(heading));
     } else {
         info.push(Line::styled(title, strong(TEXT, plain)));
     }
@@ -1047,6 +1011,103 @@ fn strong(color: Color, plain: bool) -> Style {
     foreground(color, plain).add_modifier(Modifier::BOLD)
 }
 
+fn glint_amount(position: f32, center: f32, radius: f32) -> f32 {
+    ((radius - (position - center).abs()) / radius).clamp(0.0, 1.0)
+}
+
+fn highlighted_accent(amount: f32) -> Color {
+    let base = accent();
+    let Color::Rgb(red, green, blue) = base else {
+        return base;
+    };
+    let mix = amount.clamp(0.0, 1.0) * 0.88;
+    let lift =
+        |channel: u8| (f32::from(channel) + (255.0 - f32::from(channel)) * mix).round() as u8;
+    Color::Rgb(lift(red), lift(green), lift(blue))
+}
+
+fn logo_lines(startup_frame: Option<u8>) -> Vec<Line<'static>> {
+    let accent = accent();
+    let Some(frame @ 0..=LOGO_SWEEP_LAST_FRAME) = startup_frame else {
+        return crate::brand::LOGO
+            .iter()
+            .map(|row| Line::styled(*row, foreground(accent, false)))
+            .collect();
+    };
+
+    // Each terminal cell is two vertical pixels; x + pixel_y sweeps a diagonal across 12x12.
+    let center = 22.0 * f32::from(frame) / f32::from(LOGO_SWEEP_LAST_FRAME);
+    crate::brand::LOGO
+        .iter()
+        .enumerate()
+        .map(|(row_index, row)| {
+            let spans = row
+                .chars()
+                .enumerate()
+                .map(|(column, symbol)| {
+                    let upper =
+                        (symbol == '▀' || symbol == '█').then_some((column + row_index * 2) as f32);
+                    let lower = (symbol == '▄' || symbol == '█')
+                        .then_some((column + row_index * 2 + 1) as f32);
+                    let amount = [upper, lower]
+                        .into_iter()
+                        .flatten()
+                        .map(|position| glint_amount(position, center, GLINT_RADIUS))
+                        .fold(0.0_f32, f32::max);
+                    Span::styled(
+                        symbol.to_string(),
+                        foreground(highlighted_accent(amount), false),
+                    )
+                })
+                .collect::<Vec<_>>();
+            Line::from(spans)
+        })
+        .collect()
+}
+
+fn append_wordmark(spans: &mut Vec<Span<'static>>, startup_frame: Option<u8>, plain: bool) {
+    if !plain && let Some(frame @ WORDMARK_FIRST_FRAME..=STARTUP_LAST_FRAME) = startup_frame {
+        let center = f32::from(frame - WORDMARK_FIRST_FRAME);
+        spans.extend(
+            crate::brand::NAME
+                .chars()
+                .enumerate()
+                .map(|(column, letter)| {
+                    let amount = glint_amount(column as f32, center, 1.4);
+                    Span::styled(
+                        letter.to_string(),
+                        strong(highlighted_accent(amount), false),
+                    )
+                }),
+        );
+    } else {
+        spans.push(Span::styled(crate::brand::NAME, strong(TEXT, plain)));
+    }
+}
+
+fn append_badge(spans: &mut Vec<Span<'static>>, startup_frame: Option<u8>) {
+    if let Some(frame @ 0..=LOGO_SWEEP_LAST_FRAME) = startup_frame {
+        let center = 2.0 * f32::from(frame) / f32::from(LOGO_SWEEP_LAST_FRAME);
+        spans.extend(" R ".chars().enumerate().map(|(column, symbol)| {
+            Span::styled(
+                symbol.to_string(),
+                Style::new()
+                    .fg(Color::Rgb(23, 28, 33))
+                    .bg(highlighted_accent(glint_amount(column as f32, center, 1.1)))
+                    .add_modifier(Modifier::BOLD),
+            )
+        }));
+    } else {
+        spans.push(Span::styled(
+            format!(" {} ", crate::brand::MARK),
+            Style::new()
+                .fg(Color::Rgb(23, 28, 33))
+                .bg(accent())
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1092,6 +1153,7 @@ mod tests {
             plan: &[],
             scroll: None,
             plain,
+            startup_frame: None,
         }
     }
 
@@ -1108,6 +1170,11 @@ mod tests {
     }
 
     fn render(width: u16, height: u16, view: &View<'_>) -> String {
+        let terminal = render_terminal(width, height, view);
+        buffer_text(terminal.backend())
+    }
+
+    fn render_terminal(width: u16, height: u16, view: &View<'_>) -> Terminal<TestBackend> {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("test backend");
         terminal
@@ -1115,7 +1182,29 @@ mod tests {
                 draw(frame, view);
             })
             .expect("draw");
-        buffer_text(terminal.backend())
+        terminal
+    }
+
+    fn locate(backend: &TestBackend, needle: &str) -> Option<(u16, u16)> {
+        let buffer = backend.buffer();
+        let needle = needle
+            .chars()
+            .map(|symbol| symbol.to_string())
+            .collect::<Vec<_>>();
+        if needle.is_empty() || needle.len() > usize::from(buffer.area.width) {
+            return None;
+        }
+        for y in 0..buffer.area.height {
+            for x in 0..=buffer.area.width - needle.len() as u16 {
+                let matches = needle.iter().enumerate().all(|(offset, symbol)| {
+                    buffer[(x + offset as u16, y)].symbol() == symbol.as_str()
+                });
+                if matches {
+                    return Some((x, y));
+                }
+            }
+        }
+        None
     }
 
     #[test]
@@ -1262,6 +1351,81 @@ mod tests {
             .map(|span| span.content.as_ref())
             .collect::<String>();
         assert!(text.starts_with("! "));
+    }
+
+    #[test]
+    fn welcome_shimmer_sweeps_the_badge_then_wordmark_and_settles() {
+        let mut view = sample(false);
+        view.transcript = &[];
+        view.attempt = None;
+        view.status = "ready";
+        view.prompt = "";
+        view.cursor = 0;
+        view.startup_frame = Some(7);
+        let intermediate = render_terminal(100, 24, &view);
+        let buffer = intermediate.backend().buffer();
+        let (logo_x, logo_y) =
+            locate(intermediate.backend(), crate::brand::LOGO[0]).expect("welcome R mark");
+        assert_ne!(buffer[(logo_x + 9, logo_y)].fg, accent());
+        let (name_x, name_y) =
+            locate(intermediate.backend(), crate::brand::NAME).expect("welcome wordmark");
+        assert_eq!(buffer[(name_x, name_y)].fg, TEXT);
+
+        view.startup_frame = Some(20);
+        let ending = render_terminal(100, 24, &view);
+        let buffer = ending.backend().buffer();
+        let (logo_x, logo_y) =
+            locate(ending.backend(), crate::brand::LOGO[0]).expect("settled welcome R mark");
+        assert_eq!(buffer[(logo_x + 9, logo_y)].fg, accent());
+        let (name_x, name_y) =
+            locate(ending.backend(), crate::brand::NAME).expect("shimmering wordmark");
+        assert_eq!(buffer[(name_x, name_y)].fg, accent());
+        assert_eq!(buffer[(name_x + 4, name_y)].fg, highlighted_accent(1.0));
+
+        view.startup_frame = None;
+        let settled = render_terminal(100, 24, &view);
+        let buffer = settled.backend().buffer();
+        let (name_x, name_y) =
+            locate(settled.backend(), crate::brand::NAME).expect("settled wordmark");
+        assert_eq!(buffer[(name_x + 4, name_y)].fg, TEXT);
+        assert_eq!(
+            render(100, 24, &view),
+            buffer_text(settled.backend()),
+            "settled output is the static brand rendering"
+        );
+    }
+
+    #[test]
+    fn compact_badge_shimmers_and_plain_mode_stays_unchanged() {
+        let mut view = sample(false);
+        view.startup_frame = Some(7);
+        let intermediate = render_terminal(60, 12, &view);
+        let (name_x, name_y) =
+            locate(intermediate.backend(), crate::brand::NAME).expect("header wordmark");
+        let badge_r_x = name_x - 4;
+        assert_ne!(
+            intermediate.backend().buffer()[(badge_r_x, name_y)].bg,
+            accent()
+        );
+
+        view.startup_frame = None;
+        let settled = render_terminal(60, 12, &view);
+        assert_eq!(settled.backend().buffer()[(badge_r_x, name_y)].bg, accent());
+
+        view.plain = true;
+        let plain_static = render(60, 12, &view);
+        view.startup_frame = Some(20);
+        assert_eq!(plain_static, render(60, 12, &view));
+    }
+
+    #[test]
+    fn shimmer_highlight_uses_the_selected_accent_hue() {
+        let previous = crate::theme::Theme::current();
+        crate::theme::Theme::Glacier.select();
+        let highlight = highlighted_accent(1.0);
+        assert_eq!(highlighted_accent(0.0), accent());
+        assert!(matches!(highlight, Color::Rgb(red, green, blue) if red < green && green < blue));
+        previous.select();
     }
 
     #[test]
@@ -1444,11 +1608,11 @@ mod tests {
         view.busy = true;
         view.status = "working";
         view.spinner = Some(0);
-        assert!(render(80, 20, &view).contains("⠋  Working"));
-        view.spinner = Some(1);
-        assert!(render(80, 20, &view).contains("⠙  Working"));
+        assert!(render(80, 20, &view).contains("◜  Working"));
+        view.spinner = Some(2);
+        assert!(render(80, 20, &view).contains("◝  Working"));
         view.plain = true;
-        assert!(!render(80, 20, &view).contains('⠙'));
+        assert!(!render(80, 20, &view).contains('◝'));
     }
 
     #[test]
@@ -1492,7 +1656,7 @@ mod tests {
                     .iter()
                     .rev()
                     .take(3)
-                    .any(|line| line.contains("⠹  Working  ·  4s"))
+                    .any(|line| line.contains("◝  Working  ·  4s"))
             );
             assert!(
                 lines[composer + 1..]

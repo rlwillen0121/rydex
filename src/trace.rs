@@ -39,6 +39,29 @@ impl Trace {
 }
 
 pub fn read(path: &Path) -> Result<Vec<Value>> {
+    read_rows(path, |line| serde_json::from_slice(line).map(Some))
+}
+
+pub fn file_patches(path: &Path) -> Result<Vec<String>> {
+    read_rows(path, |line| {
+        // Most trace rows contain model messages. Only decode candidate rows
+        // when reopening a transcript to show its saved edits.
+        if !std::str::from_utf8(line).is_ok_and(|text| text.contains("\"file_patch\"")) {
+            return Ok(None);
+        }
+        let row: Value = serde_json::from_slice(line)?;
+        Ok(if row["event"] == "file_patch" {
+            row["data"].as_str().map(str::to_owned)
+        } else {
+            None
+        })
+    })
+}
+
+fn read_rows<T>(
+    path: &Path,
+    decode: impl Fn(&[u8]) -> serde_json::Result<Option<T>>,
+) -> Result<Vec<T>> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -50,8 +73,9 @@ pub fn read(path: &Path) -> Result<Vec<Value>> {
         if line.is_empty() {
             continue;
         }
-        match serde_json::from_slice(&line) {
-            Ok(row) => rows.push(row),
+        match decode(&line) {
+            Ok(Some(row)) => rows.push(row),
+            Ok(None) => {}
             Err(error) if error.is_eof() => break,
             Err(error) => return Err(error.into()),
         }

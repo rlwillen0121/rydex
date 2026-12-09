@@ -2,7 +2,7 @@
 
 Rydex is Ryanware’s terminal workspace for coding agents. Start a conversation in a checkout, follow the tools your agent uses, and review its work with your team. The interactive terminal and headless CLI use the same Rust binary. Rydex talks directly to model providers over HTTP.
 
-![Rydex welcome screen showing the workspace, model, team, and prompt](assets/welcome.png)
+![A diagonal highlight crosses the Rydex logo on startup and settles into neon pink](assets/startup.gif)
 
 ## Try Rydex
 
@@ -20,7 +20,7 @@ cd /path/to/your/project
 rydex
 ```
 
-Rydex fills the terminal pane and resizes with it. The R mark sits at the top left and the prompt spans the bottom. If your shell sets `NO_COLOR`, launch with `env -u NO_COLOR rydex` to see the color theme. Press F1 to check the version of the running TUI.
+Rydex fills the terminal pane and resizes with it. On a fresh launch, a highlight sweeps across the R and the wordmark. You can type immediately. Set `RYDEX_REDUCED_MOTION=1` for a static logo and activity indicator. If your shell sets `NO_COLOR`, launch with `env -u NO_COLOR rydex` to see the color theme. Press F1 to check the version of the running TUI.
 
 Rydex uses local Qwen4 at `http://127.0.0.1:8296/v1` by default. If you use a different model server, follow the provider setup below. Register a folder with `rydex init .` for project settings and a saved team.
 
@@ -30,6 +30,7 @@ Rydex uses local Qwen4 at `http://127.0.0.1:8296/v1` by default. If you use a di
 | `Ctrl+T` | Inspect the agent team |
 | `Ctrl+O` | Find and reopen a session |
 | `Ctrl+L` | Inspect tool activity |
+| `/diff` | Review file edits made in the session |
 | `F1` | Show keyboard help |
 | `Esc` | Close a panel or stop active work |
 | `/quit` | Exit Rydex |
@@ -39,6 +40,10 @@ In the fullscreen terminal, type `/` to open commands above the message field. T
 ![Saved sessions listed by prompt title, with the status and attempt number on the right](assets/sessions.png)
 
 PgUp holds your place in a streaming conversation. PgDn moves toward the newest messages, and Ctrl+End jumps straight to the live reply.
+
+After Rydex edits a file, the transcript shows removed lines in blue with `-` and added lines in green with `+`. Open `/diff` to review the recorded patches, including after reopening the session.
+
+![A Rydex conversation with a file edit, its blue removal and green addition, and the assistant’s reply](assets/conversation.png)
 
 In the fullscreen terminal, type `test` by itself in a folder with `Cargo.toml` to request `cargo test`. That prompt uses the session’s permissions. An explicit `--check` command takes precedence. The conversation groups file reads and directory listings. Ctrl+L opens the individual actions, and `/plan` shows every step of the current plan.
 

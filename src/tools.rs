@@ -18,6 +18,8 @@ use tokio::process::Command;
 
 use crate::trace::Trace;
 
+mod patch_preview;
+
 const FILE_LIMIT: usize = 64 * 1024;
 const OUTPUT_LIMIT: usize = 8 * 1024;
 const DIR_LIMIT: usize = 200;
@@ -215,16 +217,32 @@ impl Workspace {
         trace: &mut Trace,
         approved_preimage_sha256: Option<&str>,
     ) -> Result<Value> {
+        self.execute_with_preview(name, encoded, id, trace, approved_preimage_sha256)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    /// Execute a tool and return a human-facing patch preview for successful
+    /// file edits. The ordinary tool result remains unchanged for providers.
+    pub async fn execute_with_preview(
+        &self,
+        name: &str,
+        encoded: &str,
+        id: &str,
+        trace: &mut Trace,
+        approved_preimage_sha256: Option<&str>,
+    ) -> Result<(Value, Option<String>)> {
         match name {
             "list_dir" => {
                 let args: PathArgs = serde_json::from_str(encoded)?;
                 self.list(Path::new(&args.path))
+                    .map(|result| (result, None))
             }
             "read_file" => {
                 let args: PathArgs = serde_json::from_str(encoded)?;
                 let (directory, name) = self.parent(Path::new(&args.path), false)?;
                 let (content, _) = read_regular(&directory, &name)?;
-                Ok(json!({"path":args.path,"content":content}))
+                Ok((json!({"path":args.path,"content":content}), None))
             }
             "edit_file" if self.allow_edits => {
                 let args: EditArgs = serde_json::from_str(encoded)?;
@@ -240,7 +258,7 @@ impl Workspace {
                     args.as_object().is_some_and(|map| map.is_empty()),
                     "run_check takes no arguments"
                 );
-                self.run_check().await
+                self.run_check().await.map(|result| (result, None))
             }
             _ => bail!("tool is unavailable: {name}"),
         }
@@ -299,7 +317,7 @@ impl Workspace {
         id: &str,
         trace: &mut Trace,
         approved_preimage_sha256: Option<&str>,
-    ) -> Result<Value> {
+    ) -> Result<(Value, Option<String>)> {
         let (directory, name) = self.parent(Path::new(&args.path), true)?;
         let (original, mode) = read_regular(&directory, &name)?;
         let actual_preimage_sha256 = format!("{:x}", Sha256::digest(original.as_bytes()));
@@ -337,10 +355,12 @@ impl Workspace {
             fs::renameat(&directory, temp, &directory, name)?;
             Ok(())
         })?;
-        Ok(json!({"path":args.path,"edited":true}))
+        let preview = (replacement != original)
+            .then(|| patch_preview::unified_diff(&args.path, Some(&original), &replacement));
+        Ok((json!({"path":args.path,"edited":true}), preview))
     }
 
-    fn write_new(&self, args: WriteArgs) -> Result<Value> {
+    fn write_new(&self, args: WriteArgs) -> Result<(Value, Option<String>)> {
         ensure!(args.content.len() <= FILE_LIMIT, "new file exceeds 64 KiB");
         let (directory, name) = self.parent(Path::new(&args.path), true)?;
         self.stage(&directory, args.content.as_bytes(), 0o600, |temp| {
@@ -348,7 +368,8 @@ impl Workspace {
                 .context("publish new file at an unused path")?;
             Ok(())
         })?;
-        Ok(json!({"path":args.path,"created":true}))
+        let preview = patch_preview::unified_diff(&args.path, None, &args.content);
+        Ok((json!({"path":args.path,"created":true}), Some(preview)))
     }
 
     fn stage(
@@ -707,6 +728,108 @@ mod tests {
     fn exact_match_is_unambiguous_even_with_overlap() {
         assert!(replace_unique("aaa", "aa", "b").is_err());
         assert_eq!(replace_unique("abc", "bc", "b").unwrap(), "ab");
+    }
+
+    #[tokio::test]
+    async fn successful_write_returns_preview_separately_from_tool_result() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = Workspace::open(root.path(), true, vec![]).unwrap();
+        let mut trace = Trace::create(&root.path().join("trace.jsonl")).unwrap();
+        let encoded = json!({"path":"new.txt","content":"hello\n"}).to_string();
+
+        let (result, preview) = workspace
+            .execute_with_preview("write_file", &encoded, "write-1", &mut trace, None)
+            .await
+            .unwrap();
+
+        assert_eq!(result, json!({"path":"new.txt","created":true}));
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("new.txt")).unwrap(),
+            "hello\n"
+        );
+        let preview = preview.unwrap();
+        assert!(preview.starts_with("--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,1 @@\n"));
+        assert!(preview.contains("+hello\n"));
+    }
+
+    #[tokio::test]
+    async fn edit_preview_handles_multiple_changes_but_execute_keeps_json_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("value.rs");
+        let original = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\neleven\ntwelve\nthirteen\nfourteen\n";
+        std::fs::write(&file, original).unwrap();
+        let workspace = Workspace::open(root.path(), true, vec![]).unwrap();
+        let mut trace = Trace::create(&root.path().join("trace.jsonl")).unwrap();
+        let encoded = json!({
+            "path":"value.rs",
+            "edits":[
+                {"old":"two\n","new":"two changed\n"},
+                {"old":"twelve\n","new":"twelve changed\n"}
+            ]
+        })
+        .to_string();
+
+        let (result, preview) = workspace
+            .execute_with_preview("edit_file", &encoded, "edit-1", &mut trace, None)
+            .await
+            .unwrap();
+
+        assert_eq!(result, json!({"path":"value.rs","edited":true}));
+        let preview = preview.unwrap();
+        assert!(preview.contains("@@ -1,5 +1,5 @@"));
+        assert!(preview.contains("@@ -9,6 +9,6 @@"));
+        assert!(preview.contains("-two\n+two changed\n"));
+        assert!(preview.contains("-twelve\n+twelve changed\n"));
+
+        std::fs::write(&file, original).unwrap();
+        let mut trace = Trace::create(&root.path().join("trace2.jsonl")).unwrap();
+        let result = workspace
+            .execute("edit_file", &encoded, "edit-2", &mut trace, None)
+            .await
+            .unwrap();
+        assert_eq!(result, json!({"path":"value.rs","edited":true}));
+    }
+
+    #[tokio::test]
+    async fn no_op_and_failed_or_denied_edits_do_not_return_previews() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("value.txt");
+        std::fs::write(&file, "same\n").unwrap();
+        let workspace = Workspace::open(root.path(), true, vec![]).unwrap();
+        let mut trace = Trace::create(&root.path().join("trace.jsonl")).unwrap();
+        let noop = json!({"path":"value.txt","old":"same","new":"same"}).to_string();
+        let (result, preview) = workspace
+            .execute_with_preview("edit_file", &noop, "edit-noop", &mut trace, None)
+            .await
+            .unwrap();
+        assert_eq!(result, json!({"path":"value.txt","edited":true}));
+        assert!(preview.is_none());
+
+        let mismatch = json!({"path":"value.txt","old":"missing","new":"changed"}).to_string();
+        assert!(
+            workspace
+                .execute_with_preview("edit_file", &mismatch, "edit-error", &mut trace, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "same\n");
+
+        let occupied = json!({"path":"value.txt","content":"replacement\n"}).to_string();
+        assert!(
+            workspace
+                .execute_with_preview("write_file", &occupied, "write-error", &mut trace, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "same\n");
+
+        let readonly = Workspace::open(root.path(), false, vec![]).unwrap();
+        assert!(
+            readonly
+                .execute_with_preview("edit_file", &noop, "edit-denied", &mut trace, None)
+                .await
+                .is_err()
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, IsTerminal, Write};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
@@ -121,6 +121,12 @@ const COMMANDS: &[CommandSpec] = &[
         command: "/plan",
         usage: "/plan",
         description: "Show the current plan",
+        aliases: &[],
+    },
+    CommandSpec {
+        command: "/diff",
+        usage: "/diff",
+        description: "Review file edits made in this session",
         aliases: &[],
     },
     CommandSpec {
@@ -359,6 +365,7 @@ enum InfoPane {
     Keys,
     Plan,
     Activity,
+    Changes,
 }
 
 enum Panel {
@@ -929,7 +936,7 @@ impl Display {
             attempts.push(run);
         }
         self.rows.retain(|(label, text)| match label.as_str() {
-            "you" | "assistant" => false,
+            "you" | "assistant" | "diff" => false,
             "error" => !attempts.iter().any(|run| {
                 run.error
                     .as_deref()
@@ -942,6 +949,13 @@ impl Display {
         for run in attempts.into_iter().rev() {
             self.remember_prompt(&run.prompt);
             rows.push(("you".to_owned(), run.prompt));
+            if let Ok(patches) = app
+                .runs
+                .trace_path(&run.id)
+                .and_then(|path| crate::trace::file_patches(&path))
+            {
+                rows.extend(patches.into_iter().map(|patch| ("diff".to_owned(), patch)));
+            }
             if let Some(answer) = run.answer {
                 rows.push(("assistant".to_owned(), answer));
             }
@@ -1234,7 +1248,15 @@ impl Display {
             Event::Tool { name, running, ok } => {
                 self.current_answer = None;
                 self.status = if running {
-                    format!("using {name}")
+                    match name.as_str() {
+                        "read_file" => "reading file".into(),
+                        "list_dir" => "listing files".into(),
+                        "edit_file" => "editing file".into(),
+                        "write_file" => "creating file".into(),
+                        "run_check" => "checking project".into(),
+                        "update_plan" => "updating plan".into(),
+                        _ => format!("using {name}"),
+                    }
                 } else {
                     "working".into()
                 };
@@ -1245,6 +1267,7 @@ impl Display {
                     );
                 }
             }
+            Event::FilePatch(patch) => self.push("diff", patch),
             Event::Plan(steps) => self.plan = steps,
             Event::Started { .. } => {}
             Event::Approval { .. } => {}
@@ -1343,6 +1366,11 @@ pub(crate) fn plan_step_label(step: &PlanStep, attempt_status: &str) -> &'static
 
 struct AlternateScreen;
 
+fn startup_frame(elapsed: Duration) -> Option<u8> {
+    let frame = elapsed.as_millis() / 56;
+    (frame < u128::from(crate::brand::STARTUP_FRAMES)).then_some(frame as u8)
+}
+
 impl AlternateScreen {
     fn enter() -> Result<Self> {
         enable_raw_mode()?;
@@ -1422,7 +1450,13 @@ pub async fn open_with_prompt(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut watch = tokio::time::interval(Duration::from_millis(750));
     watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut animate = tokio::time::interval(Duration::from_millis(100));
+    let reduced_motion = std::env::var("RYDEX_REDUCED_MOTION")
+        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+    let mut animate = tokio::time::interval(if reduced_motion {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_millis(100)
+    });
     animate.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut team_watch = tokio::time::interval(Duration::from_secs(1));
     team_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1434,13 +1468,17 @@ pub async fn open_with_prompt(
     let mut quit = false;
     let mut dirty = true;
     let app = Arc::new(app);
+    let mut startup_started =
+        (!plain && !reduced_motion && previous.is_none() && display.composer.is_empty())
+            .then(Instant::now);
+    let mut last_startup_frame = None;
     while !quit || busy {
-        let animating = !plain
+        let show_activity = !plain
             && (busy || display.observing_run)
             && display.pending_approval.is_none()
             && display.pending_decision.is_none();
         tokio::select! {
-            _ = animate.tick(), if animating => {
+            _ = animate.tick(), if show_activity => {
                 spinner = spinner.wrapping_add(1);
                 dirty = true;
             }
@@ -1450,7 +1488,15 @@ pub async fn open_with_prompt(
                     dirty = true;
                 }
             }
-            _ = tick.tick(), if dirty => {
+            _ = tick.tick(), if dirty || startup_started.is_some() => {
+                let startup_frame = startup_started.and_then(|start| startup_frame(start.elapsed()));
+                if startup_frame.is_none() {
+                    startup_started = None;
+                }
+                if !dirty && startup_frame == last_startup_frame {
+                    continue;
+                }
+                last_startup_frame = startup_frame;
                 let transcript = display.rows.iter().map(|(label, text)| Entry { label, text }).collect::<Vec<_>>();
                 let session_label = display.active_session_id.as_deref()
                     .map(|id| compact_field(id, 16))
@@ -1503,6 +1549,7 @@ pub async fn open_with_prompt(
                         let content = match page {
                             InfoPane::Keys => InfoContent::Help,
                             InfoPane::Plan => InfoContent::Plan,
+                            InfoPane::Changes => InfoContent::Changes,
                             InfoPane::Activity => {
                                 activity = display.activity();
                                 InfoContent::Activity(&activity)
@@ -1521,7 +1568,7 @@ pub async fn open_with_prompt(
                         session: &session_label, attempt: display.active_run_number,
                         model: &options.model, effort: &options.effort,
                         status: &display.status, busy, observing: display.observing_run,
-                        spinner: animating.then_some(spinner), elapsed_seconds,
+                        spinner: (show_activity && !reduced_motion).then_some(spinner), startup_frame, elapsed_seconds,
                         prompt: &display.composer, cursor: display.cursor,
                         transcript: &transcript, notice: notice.as_ref(), plan: &display.plan, commands: &commands,
                         configured_roles: options.team.as_ref().map_or(&[], |team| team.roster.as_slice()),
@@ -1586,11 +1633,13 @@ pub async fn open_with_prompt(
                         dirty = true;
                     }
                     Input::Paste(text) if display.panel.is_none() => {
+                        startup_started = None;
                         display.command_selection = 0;
                         display.insert(&clean_paste(&text));
                         dirty = true;
                     }
                     Input::Key(key) if key.kind == KeyEventKind::Press => {
+                        startup_started = None;
                         dirty = true;
                         if !matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::Enter) {
                             display.command_selection = 0;
@@ -1927,6 +1976,7 @@ fn busy_command(input: &str) -> bool {
         input.split_whitespace().next(),
         Some(
             "/theme"
+                | "/diff"
                 | "/approvals"
                 | "/decisions"
                 | "/requests"
@@ -2224,6 +2274,30 @@ fn command(
                 },
             );
         }
+        "/diff" => {
+            if display.mode == DisplayMode::Inline {
+                let mut patches = Vec::new();
+                if let Some(id) = &display.active_run_id {
+                    let run = app.runs.load(id)?;
+                    let mut snapshot = Display::new(None);
+                    snapshot.restore_transcript(app, &run, options);
+                    patches.extend(
+                        snapshot
+                            .rows
+                            .into_iter()
+                            .filter_map(|(label, text)| (label == "diff").then_some(text)),
+                    );
+                }
+                let body = if patches.is_empty() {
+                    "No file edits recorded in this session.".into()
+                } else {
+                    patches.join("\n\n")
+                };
+                display.push("Session changes", body);
+            } else {
+                display.show_info(InfoPane::Changes);
+            }
+        }
         "/worktrees" => {
             let text = if let Some(selector) = argument.strip_prefix("diff ") {
                 ensure!(
@@ -2257,7 +2331,14 @@ fn command(
             } else {
                 anyhow::bail!("usage: /worktrees [diff <managed-name>]");
             };
-            display.push("worktrees", text);
+            display.push(
+                if argument.is_empty() {
+                    "worktrees"
+                } else {
+                    "worktree diff"
+                },
+                text,
+            );
         }
         "/approvals" => {
             let saved = unresolved_decisions(app, &options.workspace, argument)?
@@ -3040,6 +3121,7 @@ async fn open_inline(
                             running: true,
                             ..
                         } => println!("\ntool {}", sanitize_terminal(&name)),
+                        Event::FilePatch(patch) => println!("\n{}", sanitize_terminal(&patch)),
                         Event::Plan(steps) => {
                             for step in &steps {
                                 println!(
@@ -3112,6 +3194,49 @@ async fn open_inline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_shimmer_finishes_once_even_when_frames_were_skipped() {
+        assert_eq!(startup_frame(Duration::ZERO), Some(0));
+        assert_eq!(startup_frame(Duration::from_millis(560)), Some(10));
+        assert_eq!(startup_frame(Duration::from_millis(1175)), Some(20));
+        assert_eq!(startup_frame(Duration::from_millis(1176)), None);
+        assert_eq!(startup_frame(Duration::from_secs(3600)), None);
+    }
+
+    #[test]
+    fn review_restores_only_confirmed_file_patches_once() {
+        let (_data, workspace, app, run, _owner) = run_fixture(RunStatus::Completed, None);
+        let patch = "--- a/pace\n+++ b/pace\n@@ -1 +1 @@\n-old\n+new";
+        let mut trace =
+            crate::trace::Trace::create(&app.runs.trace_path(&run.id).unwrap()).unwrap();
+        trace
+            .record("tool_intent", serde_json::json!({"path":"file_patch"}))
+            .unwrap();
+        trace
+            .record("file_patch", serde_json::json!(patch))
+            .unwrap();
+        drop(trace);
+        let mut options = app.options(workspace.path().into());
+        let mut display = Display::new(Some(&run));
+        display.apply(Event::FilePatch(patch.into()));
+        display.restore_transcript(&app, &run, &options);
+        let changes: Vec<_> = display
+            .rows
+            .iter()
+            .filter(|(label, _)| label == "diff")
+            .collect();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].1, patch);
+        command(&app, &mut options, "/diff", &mut Vec::new(), &mut display).unwrap();
+        assert!(matches!(
+            display.panel,
+            Some(Panel::Info {
+                page: InfoPane::Changes,
+                ..
+            })
+        ));
+    }
 
     #[test]
     fn theme_can_change_on_the_welcome_screen_without_starting_a_conversation() {
