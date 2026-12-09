@@ -40,6 +40,15 @@ enum TeamChoice {
 struct Cli {
     #[arg(long, global = true, env = "RYDEX_DATA_DIR")]
     data_dir: Option<PathBuf>,
+    /// Set the terminal accent theme (also available through RYDEX_THEME).
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        env = "RYDEX_THEME",
+        default_value = "copper"
+    )]
+    theme: crate::theme::Theme,
     #[arg(long, global = true)]
     project: Option<String>,
     #[arg(long, global = true, value_enum, default_value = "text")]
@@ -739,6 +748,7 @@ pub async fn main() -> Result<()> {
         *command = "exec".into();
     }
     let cli = Cli::parse_from(argv);
+    cli.theme.select();
     if let Some(Command::Completions { shell }) = cli.command {
         generate(shell, &mut Cli::command(), "rydex", &mut io::stdout());
         return Ok(());

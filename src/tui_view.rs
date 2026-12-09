@@ -94,7 +94,15 @@ pub fn sanitize_terminal(text: &str) -> String {
 const TEXT: Color = Color::Reset;
 pub(crate) const MUTED: Color = Color::Indexed(246);
 pub(crate) const BORDER: Color = Color::Indexed(240);
-pub(crate) const ACCENT: Color = Color::Rgb(239, 152, 111);
+pub(crate) fn accent() -> Color {
+    use crate::theme::Theme;
+    match Theme::current() {
+        Theme::Copper => Color::Rgb(239, 152, 111),
+        Theme::Glacier => Color::Rgb(130, 201, 255),
+        Theme::Chartreuse => Color::Rgb(194, 230, 107),
+        Theme::Lagoon => Color::Rgb(69, 215, 185),
+    }
+}
 pub(crate) const WARNING: Color = Color::Rgb(255, 118, 108);
 const SPINNER: [char; 8] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'];
 const PANEL_MIN_HEIGHT: u16 = 10;
@@ -313,7 +321,7 @@ fn draw_overlay(
 }
 
 pub(crate) fn panel_block(title: &str, plain: bool, area: Rect) -> Block<'static> {
-    let mut block = Block::new().title(Line::styled(format!(" {title} "), strong(ACCENT, plain)));
+    let mut block = Block::new().title(Line::styled(format!(" {title} "), strong(accent(), plain)));
     if area.width >= 30 && area.height >= 6 && !plain {
         block = block
             .borders(Borders::ALL)
@@ -402,7 +410,7 @@ fn status_line(view: &View<'_>, width: u16) -> Line<'static> {
     let tone = if warning {
         WARNING
     } else if matches!(status.as_str(), "ready" | "completed") {
-        ACCENT
+        accent()
     } else {
         TEXT
     };
@@ -424,7 +432,7 @@ fn status_line(view: &View<'_>, width: u16) -> Line<'static> {
     if let Some(index) = spinner {
         line.push(Span::styled(
             format!("{}  ", SPINNER[index % SPINNER.len()]),
-            strong(ACCENT, plain),
+            strong(accent(), plain),
         ));
     }
     if !marker.is_empty() {
@@ -456,8 +464,8 @@ fn draw_header(frame: &mut Frame<'_>, view: &View<'_>, area: Rect, show_status: 
         heading.push(Span::styled(
             format!(" {} ", crate::brand::MARK),
             Style::new()
-                .fg(Color::Rgb(43, 23, 16))
-                .bg(ACCENT)
+                .fg(Color::Rgb(23, 28, 33))
+                .bg(accent())
                 .add_modifier(Modifier::BOLD),
         ));
         heading.push(Span::raw("  "));
@@ -609,7 +617,7 @@ fn draw_team(frame: &mut Frame<'_>, plain: bool, team: &TeamView<'_>, area: Rect
                 let line = Line::from(vec![
                     Span::styled(
                         format!("{marker}{}", oneline(role.label)),
-                        strong(if active { ACCENT } else { TEXT }, plain),
+                        strong(if active { accent() } else { TEXT }, plain),
                     ),
                     Span::styled(
                         format!("  {}", oneline(role.text)),
@@ -720,7 +728,7 @@ fn draw_workspace(frame: &mut Frame<'_>, view: &View<'_>, area: Rect, welcome: b
     if welcome && !plain && info_area.height >= crate::brand::LOGO.len() as u16 {
         let parts =
             Layout::horizontal([Constraint::Length(14), Constraint::Min(1)]).split(info_area);
-        let mark = crate::brand::LOGO.map(|row| Line::styled(row, foreground(ACCENT, false)));
+        let mark = crate::brand::LOGO.map(|row| Line::styled(row, foreground(accent(), false)));
         frame.render_widget(Paragraph::new(mark.to_vec()), parts[0]);
         info_area = parts[1];
     }
@@ -748,7 +756,7 @@ fn draw_workspace(frame: &mut Frame<'_>, view: &View<'_>, area: Rect, welcome: b
 
     let shortcuts = WORKSPACE_SHORTCUTS.map(|(label, key, _)| {
         Line::from(vec![
-            Span::styled(format!("{key:8}"), strong(ACCENT, plain)),
+            Span::styled(format!("{key:8}"), strong(accent(), plain)),
             Span::styled(label, foreground(TEXT, plain)),
         ])
     });
@@ -794,7 +802,7 @@ fn draw_plan_summary(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
         "Unfinished plan"
     };
     let tone = if done == total || active {
-        ACCENT
+        accent()
     } else {
         WARNING
     };
@@ -818,7 +826,7 @@ fn draw_plan_summary(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
     let panes = Layout::horizontal([Constraint::Min(0), Constraint::Length(6)]).split(area);
     frame.render_widget(Paragraph::new(Line::from(spans)), panes[0]);
     frame.render_widget(
-        Paragraph::new(Line::styled("/plan", strong(ACCENT, plain))).right_aligned(),
+        Paragraph::new(Line::styled("/plan", strong(accent(), plain))).right_aligned(),
         panes[1],
     );
 }
@@ -853,7 +861,7 @@ fn draw_commands(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
     let mut lines = Vec::new();
     if title_rows != 0 {
         lines.push(Line::from(vec![
-            Span::styled("Commands", strong(ACCENT, plain)),
+            Span::styled("Commands", strong(accent(), plain)),
             Span::styled(
                 format!(
                     "   {}/{}{}",
@@ -880,7 +888,7 @@ fn draw_commands(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
         let line = Line::from(vec![
             Span::styled(
                 format!("{marker}{:name_width$}  ", oneline(item.label)),
-                strong(if active { ACCENT } else { TEXT }, plain),
+                strong(if active { accent() } else { TEXT }, plain),
             ),
             Span::styled(oneline(item.text), foreground(MUTED, plain)),
         ]);
@@ -918,7 +926,7 @@ fn draw_footer(
         && let Some(usage) = crate::tui::draft_command_usage(view.prompt)
     {
         let line = Line::from(vec![
-            Span::styled("Usage  ", strong(ACCENT, view.plain)),
+            Span::styled("Usage  ", strong(accent(), view.plain)),
             Span::styled(usage, foreground(TEXT, view.plain)),
         ]);
         frame.render_widget(Paragraph::new(line), area);
@@ -1012,7 +1020,7 @@ fn draw_footer(
         spans.push(Span::styled(
             *key,
             if index == 0 {
-                strong(ACCENT, view.plain)
+                strong(accent(), view.plain)
             } else {
                 foreground(TEXT, view.plain)
             },
@@ -1205,9 +1213,9 @@ mod tests {
             })
             .expect("draw rich header");
         let buffer = terminal.backend().buffer();
-        assert_eq!(buffer[(0, 0)].bg, ACCENT);
+        assert_eq!(buffer[(0, 0)].bg, accent());
         assert_eq!(buffer[(1, 0)].symbol(), "R");
-        assert_eq!(buffer[(1, 0)].bg, ACCENT);
+        assert_eq!(buffer[(1, 0)].bg, accent());
 
         let mut plain = view;
         plain.plain = true;

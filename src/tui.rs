@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use clap::ValueEnum;
 use crossterm::event::{
     DisableBracketedPaste, EnableBracketedPaste, Event as Input, EventStream, KeyCode, KeyEvent,
     KeyEventKind, KeyModifiers,
@@ -21,6 +22,7 @@ use crate::agent::{Event, Options, PlanStep};
 use crate::app::App;
 use crate::decisions::{Card, Reply};
 use crate::run_store::{Control, RunRecord, RunStatus};
+use crate::theme::Theme;
 use crate::tui_view::{
     Entry, InfoContent, PanelView, ScrollLimit, TeamView, View, WORKSPACE_SHORTCUTS, draw,
     sanitize_terminal,
@@ -173,6 +175,12 @@ const COMMANDS: &[CommandSpec] = &[
         command: "/effort",
         usage: "/effort",
         description: "Show the active model effort",
+        aliases: &[],
+    },
+    CommandSpec {
+        command: "/theme",
+        usage: "/theme [name]",
+        description: "List accent colors or preview one",
         aliases: &[],
     },
     CommandSpec {
@@ -609,6 +617,13 @@ fn activity_summary(text: &str, max_chars: usize) -> String {
     summary
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DisplayMode {
+    Color,
+    Plain,
+    Inline,
+}
+
 struct Display {
     rows: Vec<(String, String)>,
     plan: Vec<PlanStep>,
@@ -633,7 +648,7 @@ struct Display {
     panel: Option<Panel>,
     drafts: BTreeMap<Option<String>, (String, usize)>,
     launcher_scope: Option<std::path::PathBuf>,
-    supports_activity_shortcut: bool,
+    mode: DisplayMode,
 }
 
 fn byte_offset_at_column(text: &str, start: usize, end: usize, column: usize) -> usize {
@@ -682,7 +697,7 @@ impl Display {
             panel: None,
             drafts: BTreeMap::new(),
             launcher_scope: None,
-            supports_activity_shortcut: true,
+            mode: DisplayMode::Color,
         };
         if let Some(run) = previous {
             display.push("you", run.prompt.clone());
@@ -881,7 +896,7 @@ impl Display {
 
     fn switch_to(&mut self, mut next: Self) {
         next.launcher_scope.clone_from(&self.launcher_scope);
-        next.supports_activity_shortcut = self.supports_activity_shortcut;
+        next.mode = self.mode;
         next.drafts = std::mem::take(&mut self.drafts);
         if !self.composer.is_empty() {
             next.drafts.insert(
@@ -939,7 +954,7 @@ impl Display {
                         &error,
                         options,
                         current_failed_attempt,
-                        self.supports_activity_shortcut,
+                        self.mode != DisplayMode::Inline,
                     ),
                 ));
             }
@@ -1385,6 +1400,9 @@ pub async fn open_with_prompt(
         .transpose()?
         .unwrap_or_default();
     let mut display = Display::new(previous.as_ref());
+    if plain {
+        display.mode = DisplayMode::Plain;
+    }
     if previous.is_none() {
         display.launcher_scope.clone_from(&options.write_scope);
     }
@@ -1843,7 +1861,7 @@ pub async fn open_with_prompt(
                                             error,
                                             &options,
                                             run.status == RunStatus::Failed,
-                                            display.supports_activity_shortcut,
+                                            display.mode != DisplayMode::Inline,
                                         ),
                                     );
                                 }
@@ -1871,7 +1889,7 @@ pub async fn open_with_prompt(
                                         &format!("{error:#}"),
                                         &options,
                                         true,
-                                        display.supports_activity_shortcut,
+                                        display.mode != DisplayMode::Inline,
                                     ),
                                 );
                             }
@@ -1908,7 +1926,8 @@ fn busy_command(input: &str) -> bool {
     matches!(
         input.split_whitespace().next(),
         Some(
-            "/approvals"
+            "/theme"
+                | "/approvals"
                 | "/decisions"
                 | "/requests"
                 | "/runs"
@@ -1946,6 +1965,35 @@ fn command(
                 "Recent activity",
                 format!("{}\n\n{}", display.status, display.activity()),
             );
+        }
+        "/theme" => {
+            if !argument.is_empty() {
+                let theme = Theme::from_str(argument, true).map_err(|_| {
+                    anyhow::anyhow!("Unknown theme. Type /theme to list the colors.")
+                })?;
+                theme.select();
+            }
+            // Keep the welcome mark visible while auditioning colors.
+            if argument.is_empty() || display.mode != DisplayMode::Color || !display.rows.is_empty()
+            {
+                let names = Theme::value_variants()
+                    .iter()
+                    .map(|theme| theme.name())
+                    .collect::<Vec<_>>();
+                let hint = match display.mode {
+                    DisplayMode::Color => {
+                        format!("Choose with /theme <name>: {}.", names.join(", "))
+                    }
+                    DisplayMode::Plain | DisplayMode::Inline => format!(
+                        "Available: {}. Preview in a color-enabled fullscreen terminal.",
+                        names.join(", ")
+                    ),
+                };
+                display.replace(
+                    "Theme",
+                    format!("Selected {}. {hint}", Theme::current().name()),
+                );
+            }
         }
         "/model" => {
             if !argument.is_empty() {
@@ -2591,7 +2639,7 @@ fn focus_record(
         "this editor is restricted to its original file"
     );
     let mut next = Display::new(Some(&run));
-    next.supports_activity_shortcut = display.supports_activity_shortcut;
+    next.mode = display.mode;
     refresh_saved_decision(app, &mut next)?;
     let messages;
     if run.status == RunStatus::Running {
@@ -2891,7 +2939,7 @@ async fn open_inline(
         .transpose()?
         .unwrap_or_default();
     let mut display = Display::new(previous.as_ref());
-    display.supports_activity_shortcut = false;
+    display.mode = DisplayMode::Inline;
     if previous.is_none() {
         display.launcher_scope.clone_from(&options.write_scope);
     }
@@ -3040,7 +3088,7 @@ async fn open_inline(
                         error,
                         &options,
                         record.status == RunStatus::Failed,
-                        display.supports_activity_shortcut,
+                        display.mode != DisplayMode::Inline,
                     ))
                 );
             }
@@ -3064,6 +3112,46 @@ async fn open_inline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn theme_can_change_on_the_welcome_screen_without_starting_a_conversation() {
+        let (_data, workspace, app, _run, _owner) = run_fixture(RunStatus::Completed, None);
+        let mut options = app.options(workspace.path().to_owned());
+        let mut history = Vec::new();
+        let mut display = Display::new(None);
+        for (name, expected) in [
+            ("glacier", Theme::Glacier),
+            ("chartreuse", Theme::Chartreuse),
+            ("lagoon", Theme::Lagoon),
+        ] {
+            let prompt = format!("/theme {name}");
+            command(&app, &mut options, &prompt, &mut history, &mut display).unwrap();
+            assert_eq!(Theme::current(), expected);
+            assert!(display.rows.is_empty());
+        }
+        assert!(
+            command(
+                &app,
+                &mut options,
+                "/theme unknown",
+                &mut history,
+                &mut display
+            )
+            .is_err()
+        );
+        assert_eq!(Theme::current(), Theme::Lagoon);
+        display.mode = DisplayMode::Plain;
+        command(
+            &app,
+            &mut options,
+            "/theme copper",
+            &mut history,
+            &mut display,
+        )
+        .unwrap();
+        assert!(display.rows[0].1.contains("Selected copper"));
+        assert!(history.is_empty());
+    }
 
     #[test]
     fn turn_limit_recovery_guidance_uses_only_available_controls_and_check_setup() {

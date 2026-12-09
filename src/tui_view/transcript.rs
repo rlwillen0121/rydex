@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use super::{ACCENT, Entry, MUTED, TEXT, WARNING, foreground, sanitize_terminal, strong};
+use super::{Entry, MUTED, TEXT, WARNING, accent, foreground, sanitize_terminal, strong};
 
 /// Format transcript entries as owned lines suitable for rendering and scrolling.
 pub(super) fn lines(entries: &[Entry<'_>], plain: bool) -> Vec<Line<'static>> {
@@ -172,7 +172,7 @@ pub(super) fn lines(entries: &[Entry<'_>], plain: bool) -> Vec<Line<'static>> {
 
 fn speaker(label: &str) -> Option<(&'static str, Color)> {
     if matches!(label, "you" | "user" | "human") {
-        Some(("You", ACCENT))
+        Some(("You", accent()))
     } else if matches!(label, "assistant" | "agent") {
         Some((crate::brand::NAME, TEXT))
     } else {
@@ -780,7 +780,7 @@ mod tests {
         let rendered = lines(&short, false);
         assert_eq!(content(&rendered[0]), "You  test");
         assert_eq!(rendered[0].spans[0].content, "You  ");
-        assert_eq!(rendered[0].spans[0].style.fg, Some(ACCENT));
+        assert_eq!(rendered[0].spans[0].style.fg, Some(accent()));
         assert_eq!(rendered[0].spans[1].style.fg, Some(TEXT));
         let plain = lines(&short, true);
         assert_eq!(content(&plain[0]), "You  test");
@@ -834,7 +834,7 @@ mod tests {
         ];
         let rendered = lines(&entries, false);
         assert_eq!(content(&rendered[1]), "Check status.");
-        assert_eq!(rendered[0].style.fg, Some(ACCENT));
+        assert_eq!(rendered[0].style.fg, Some(accent()));
         let prompt_emphasis = rendered[1]
             .spans
             .iter()

@@ -5,7 +5,7 @@ use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph, Widget, Wrap};
 
-use super::{ACCENT, BORDER, MUTED, TEXT, foreground, sanitize_terminal, strong};
+use super::{BORDER, MUTED, TEXT, accent, foreground, sanitize_terminal, strong};
 
 const MAX_HEIGHT: u16 = 6;
 const FRAME_MIN_WIDTH: u16 = 20;
@@ -91,8 +91,8 @@ impl Composer<'_> {
             .all(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
         {
             return vec![Line::from(vec![
-                Span::styled(self.marker(), strong(ACCENT, self.plain)),
-                Span::styled(self.caret(), strong(ACCENT, self.plain)),
+                Span::styled(self.marker(), strong(accent(), self.plain)),
+                Span::styled(self.caret(), strong(accent(), self.plain)),
                 Span::raw(" "),
                 Span::styled(self.hint, foreground(MUTED, self.plain)),
             ])];
@@ -105,11 +105,11 @@ impl Composer<'_> {
         let mut after_lines = after.split('\n');
         for (index, before_line) in before.split('\n').enumerate() {
             let prefix = if index == 0 { self.marker() } else { "  " };
-            let mut spans = vec![Span::styled(prefix, strong(ACCENT, self.plain))];
+            let mut spans = vec![Span::styled(prefix, strong(accent(), self.plain))];
             spans.push(Span::raw(before_line.to_owned()));
 
             if index == caret_line {
-                spans.push(Span::styled(caret, strong(ACCENT, self.plain)));
+                spans.push(Span::styled(caret, strong(accent(), self.plain)));
                 if let Some(after_line) = after_lines.next() {
                     spans.push(Span::raw(after_line.to_owned()));
                 }
@@ -117,7 +117,7 @@ impl Composer<'_> {
 
                 for after_line in after_lines {
                     lines.push(Line::from(vec![
-                        Span::styled("  ", strong(ACCENT, self.plain)),
+                        Span::styled("  ", strong(accent(), self.plain)),
                         Span::raw(after_line.to_owned()),
                     ]));
                 }
@@ -348,7 +348,7 @@ mod tests {
         assert_eq!(buffer[(width - 1, height - 1)].symbol(), "╯");
         assert_eq!(buffer[(2, 1)].symbol(), "›");
         assert_eq!(buffer[(4, 1)].symbol(), "▏");
-        assert_eq!(buffer[(4, 1)].fg, ACCENT);
+        assert_eq!(buffer[(4, 1)].fg, accent());
         let row: String = (0..width).map(|x| buffer[(x, 1)].symbol()).collect();
         assert!(row.contains("› ▏ Ask about this folder"));
     }

@@ -3,7 +3,7 @@
 use crate::agent::{PlanStep, StepStatus};
 use ratatui::text::{Line, Span};
 
-use super::{ACCENT, MUTED, TEXT, WARNING, foreground, sanitize_terminal, strong};
+use super::{MUTED, TEXT, WARNING, accent, foreground, sanitize_terminal, strong};
 
 /// Format the keyboard controls and commands registered by the TUI.
 pub(super) fn help(width: u16, plain: bool) -> Vec<Line<'static>> {
@@ -90,7 +90,7 @@ pub(super) fn plan(
         .iter()
         .filter(|step| step.status == StepStatus::Done)
         .count();
-    let progress_tone = if done == total { ACCENT } else { MUTED };
+    let progress_tone = if done == total { accent() } else { MUTED };
     let mut lines = vec![Line::styled(
         format!("{done} of {total} complete"),
         strong(progress_tone, plain),
@@ -104,7 +104,7 @@ pub(super) fn plan(
     let inline = usize::from(width) >= label_width + 4 + 18;
     for (step, label) in steps.iter().zip(labels) {
         let tone = match label {
-            "done" | "working" => ACCENT,
+            "done" | "working" => accent(),
             "unfinished" => WARNING,
             _ => MUTED,
         };
@@ -138,7 +138,7 @@ fn append_section(
     if !lines.is_empty() {
         lines.push(Line::default());
     }
-    lines.push(Line::styled(title.to_owned(), strong(ACCENT, plain)));
+    lines.push(Line::styled(title.to_owned(), strong(accent(), plain)));
     let usage_width = entries
         .iter()
         .map(|(usage, _)| Line::from(*usage).width())
@@ -151,12 +151,12 @@ fn append_section(
         let description = sanitize_terminal(description).replace('\n', " ");
         if wide {
             lines.push(Line::from(vec![
-                Span::styled(format!("{usage:<usage_width$}"), strong(ACCENT, plain)),
+                Span::styled(format!("{usage:<usage_width$}"), strong(accent(), plain)),
                 Span::raw("   "),
                 Span::styled(description, foreground(TEXT, plain)),
             ]));
         } else {
-            lines.push(Line::styled(usage, strong(ACCENT, plain)));
+            lines.push(Line::styled(usage, strong(accent(), plain)));
             lines.push(Line::from(vec![
                 Span::raw("  "),
                 Span::styled(description, foreground(TEXT, plain)),

@@ -10,7 +10,7 @@ use ratatui::widgets::{List, ListItem, ListState, Paragraph, Wrap};
 
 use crate::app::App;
 use crate::run_store::{RunRecord, RunStatus};
-use crate::tui_view::{ACCENT, MUTED, WARNING, panel_block, sanitize_terminal, selected_style};
+use crate::tui_view::{MUTED, WARNING, accent, panel_block, sanitize_terminal, selected_style};
 
 const MAX_SESSIONS: usize = 500;
 const MAX_FILTER_CHARS: usize = 160;
@@ -431,7 +431,7 @@ fn status_label(status: RunStatus) -> &'static str {
 
 fn status_color(status: RunStatus) -> Color {
     match status {
-        RunStatus::Completed => ACCENT,
+        RunStatus::Completed => accent(),
         RunStatus::Failed | RunStatus::Stopped | RunStatus::Paused => WARNING,
         RunStatus::Running | RunStatus::Interrupted => Color::Reset,
     }

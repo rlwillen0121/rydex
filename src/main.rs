@@ -20,6 +20,7 @@ mod run_store;
 mod skills;
 mod state;
 mod team;
+mod theme;
 mod tools;
 mod trace;
 mod tui;

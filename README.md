@@ -20,7 +20,7 @@ cd /path/to/your/project
 rydex
 ```
 
-Rydex fills the terminal pane and resizes with it. The copper R sits at the top left and the prompt spans the bottom. If your shell sets `NO_COLOR`, launch with `env -u NO_COLOR rydex` to see the color theme. Press F1 to check the version of the running TUI.
+Rydex fills the terminal pane and resizes with it. The R mark sits at the top left and the prompt spans the bottom. If your shell sets `NO_COLOR`, launch with `env -u NO_COLOR rydex` to see the color theme. Press F1 to check the version of the running TUI.
 
 Rydex uses local Qwen4 at `http://127.0.0.1:8296/v1` by default. If you use a different model server, follow the provider setup below. Register a folder with `rydex init .` for project settings and a saved team.
 
@@ -43,6 +43,12 @@ PgUp holds your place in a streaming conversation. PgDn moves toward the newest 
 In the fullscreen terminal, type `test` by itself in a folder with `Cargo.toml` to request `cargo test`. That prompt uses the session’s permissions. An explicit `--check` command takes precedence. The conversation groups file reads and directory listings. Ctrl+L opens the individual actions, and `/plan` shows every step of the current plan.
 
 In the composer, Alt+Enter or Ctrl+J inserts a new line. Multiline paste stays in the draft until you press Enter. While work is active, Esc stops it. When approval is pending, Ctrl+Y allows it once and Ctrl+N denies it.
+
+### Try an accent color
+
+![Rydex marks in Glacier blue, Chartreuse green, and Lagoon teal](assets/accents.svg)
+
+Launch with `rydex --theme lagoon`. In the same session, enter `/theme glacier`, `/theme chartreuse`, or `/theme copper` to compare. Copper is the default. To use a favorite in future terminals, add a line such as `export RYDEX_THEME=lagoon` to your shell profile.
 
 ## Work headlessly
 
