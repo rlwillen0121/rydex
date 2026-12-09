@@ -283,7 +283,10 @@ impl RunStore {
             );
             record.session_id = Some(session.to_owned());
         }
-        index.last = index.last.checked_add(1).context("run number exhausted")?;
+        index.last = index
+            .last
+            .checked_add(1)
+            .context("attempt number exhausted")?;
         record.number = Some(index.last);
         // Reserve the number before publishing the directory. A crash can leave a gap,
         // but no later run can reuse a number that another process already observed.
@@ -321,11 +324,11 @@ impl RunStore {
                     continue;
                 }
                 Err(err) => {
-                    return Err(err).with_context(|| format!("publish run {}", dir.display()));
+                    return Err(err).with_context(|| format!("publish attempt {}", dir.display()));
                 }
             }
         }
-        anyhow::bail!("run id collision retries exhausted")
+        anyhow::bail!("could not allocate a unique attempt ID")
     }
 
     /// Loads the metadata for a single run.
@@ -334,7 +337,7 @@ impl RunStore {
         let dir = self.runs_dir.join(id);
         ensure!(
             dir.is_dir(),
-            "run directory {} does not exist",
+            "attempt directory {} does not exist",
             dir.display()
         );
         let mut record = read_meta(&dir)?;
@@ -371,9 +374,9 @@ impl RunStore {
     fn read_records(&self) -> Result<Vec<RunRecord>> {
         let mut records = Vec::new();
         let entries = fs::read_dir(&self.runs_dir)
-            .with_context(|| format!("read runs dir {}", self.runs_dir.display()))?;
+            .with_context(|| format!("read attempt records in {}", self.runs_dir.display()))?;
         for entry in entries {
-            let entry = entry.context("read runs dir entry")?;
+            let entry = entry.context("read attempt directory entry")?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if !is_run_dir_name(&name) {
@@ -387,7 +390,7 @@ impl RunStore {
             }
             let path = entry.path();
             let record = read_meta(&path)
-                .with_context(|| format!("malformed run record in {}", path.display()))?;
+                .with_context(|| format!("malformed attempt record in {}", path.display()))?;
             records.push(record);
         }
         records.sort_by(|a, b| {
@@ -518,7 +521,7 @@ impl RunStore {
         let dir = self.runs_dir.join(&run.id);
         ensure!(
             dir.is_dir(),
-            "run directory {} does not exist",
+            "attempt directory {} does not exist",
             dir.display()
         );
         state::write(&dir.join(META_FILE), run, false)
@@ -564,30 +567,27 @@ fn is_run_dir_name(name: &str) -> bool {
 /// Run ids must be safe to join into a path: only `[A-Za-z0-9-]+`, which
 /// excludes `.`, `..`, separators and everything else.
 fn validate_id(id: &str) -> Result<()> {
-    ensure!(!id.is_empty(), "run id is empty");
-    ensure!(id.len() <= 128, "run id too long: {}", id);
+    ensure!(!id.is_empty(), "attempt ID is empty");
+    ensure!(id.len() <= 128, "attempt ID too long: {}", id);
     ensure!(
         id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'),
-        "run id contains unsafe characters: {id:?}"
+        "attempt ID contains unsafe characters: {id:?}"
     );
-    ensure!(
-        !id.chars().all(|c| c == '-'),
-        "run id is not a real identifier: {id:?}"
-    );
+    ensure!(!id.chars().all(|c| c == '-'), "invalid attempt ID: {id:?}");
     Ok(())
 }
 
 fn read_meta(run_dir: &Path) -> Result<RunRecord> {
     ensure!(
         fs::symlink_metadata(run_dir)?.is_dir(),
-        "expected a real run directory"
+        "expected an attempt directory"
     );
     let mut record: RunRecord = state::read(&run_dir.join(META_FILE))?;
     ensure!(
         run_dir
             .file_name()
             .is_some_and(|name| name == record.id.as_str()),
-        "run id disagrees with its directory"
+        "attempt ID disagrees with its directory"
     );
     if record.status == RunStatus::Running {
         match OpenOptions::new().write(true).open(run_dir.join("owner")) {

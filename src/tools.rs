@@ -1,4 +1,4 @@
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -43,7 +43,7 @@ pub struct WorkspaceBusy;
 
 impl std::fmt::Display for WorkspaceBusy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("another writable harness run owns this directory")
+        f.write_str("another writable session owns this directory")
     }
 }
 
@@ -416,7 +416,7 @@ impl Workspace {
             if let Some(scope) = &self.write_scope {
                 ensure!(
                     target == *scope,
-                    "writes in this run are limited to {}",
+                    "writes in this session are limited to {}",
                     scope.display()
                 );
             }
@@ -425,14 +425,16 @@ impl Workspace {
     }
 
     async fn run_check(&self) -> Result<Value> {
-        let mut child = Command::new(&self.check[0])
+        let (program, path) = resolve_check_program(
+            &self.check[0],
+            std::env::var_os("PATH"),
+            std::env::var_os("HOME"),
+        )?;
+        let mut child = Command::new(program)
             .args(&self.check[1..])
             .current_dir(&self.path)
             .env_clear()
-            .env(
-                "PATH",
-                std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
-            )
+            .env("PATH", path)
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -452,6 +454,28 @@ impl Workspace {
         group.0 = None;
         Ok(json!({"ok":status.success(),"exit_code":status.code(),"stdout":stdout,"stderr":stderr}))
     }
+}
+
+fn resolve_check_program(
+    program: &str,
+    current_path: Option<OsString>,
+    home: Option<OsString>,
+) -> Result<(OsString, OsString)> {
+    let path = current_path.unwrap_or_else(|| "/usr/bin:/bin".into());
+    if program == "cargo"
+        && !std::env::split_paths(&path).any(|directory| directory.join(program).is_file())
+        && let Some(home) = home
+    {
+        let cargo_bin = PathBuf::from(home).join(".cargo/bin");
+        let cargo = cargo_bin.join(program);
+        if cargo.is_file() {
+            let mut paths = vec![cargo_bin];
+            paths.extend(std::env::split_paths(&path));
+            let path = std::env::join_paths(paths).context("extend check PATH for Cargo")?;
+            return Ok((cargo.into_os_string(), path));
+        }
+    }
+    Ok((program.into(), path))
 }
 
 fn add_registered_root(
@@ -636,29 +660,48 @@ fn replace_unique(source: &str, old: &str, new: &str) -> Result<String> {
 }
 
 async fn limited_output(mut stream: impl AsyncRead + Unpin) -> std::io::Result<String> {
-    let mut result = Vec::new();
-    let mut buffer = [0; 4096];
+    // Checks usually print their diagnosis and pass/fail summary last.
+    const HALF: usize = OUTPUT_LIMIT / 2;
+    let mut head = Vec::new();
+    let mut tail = std::collections::VecDeque::new();
+    let mut buffer = [0; HALF];
     let mut truncated = false;
     loop {
         let count = stream.read(&mut buffer).await?;
         if count == 0 {
             break;
         }
-        let take = count.min(OUTPUT_LIMIT - result.len());
-        result.extend_from_slice(&buffer[..take]);
-        truncated |= take != count;
+        let take = count.min(HALF - head.len());
+        head.extend_from_slice(&buffer[..take]);
+        let rest = &buffer[take..count];
+        let discard = (tail.len() + rest.len()).saturating_sub(HALF);
+        truncated |= discard != 0;
+        tail.drain(..discard);
+        tail.extend(rest.iter().copied());
     }
-    let mut text = String::from_utf8_lossy(&result).into_owned();
     if truncated {
-        text.push_str("\n[output truncated]");
+        head.extend_from_slice(b"\n[output truncated]\n");
     }
-    Ok(text)
+    head.extend(tail);
+    Ok(String::from_utf8_lossy(&head).into_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[tokio::test]
+    async fn check_output_preserves_the_summary_when_the_log_exceeds_its_limit() {
+        let exact = "x".repeat(OUTPUT_LIMIT);
+        assert_eq!(limited_output(exact.as_bytes()).await.unwrap(), exact);
+        let long = format!("starting tests\n{exact}\ntest result: FAILED");
+        let captured = limited_output(long.as_bytes()).await.unwrap();
+        assert!(captured.starts_with("starting tests\n"));
+        assert!(captured.contains("[output truncated]"));
+        assert!(captured.ends_with("test result: FAILED"));
+        assert!(captured.len() < long.len());
+    }
 
     #[test]
     fn exact_match_is_unambiguous_even_with_overlap() {
@@ -780,5 +823,42 @@ mod tests {
         drop(workspace);
         let reset = Workspace::open(&project, true, vec![]).unwrap();
         assert!(reset.parent(&allowed.join("scope.md"), false).is_err());
+    }
+
+    #[test]
+    fn cargo_check_falls_back_to_cargo_home_only_when_path_lacks_cargo() {
+        let home = tempfile::tempdir().unwrap();
+        let cargo_bin = home.path().join(".cargo/bin");
+        std::fs::create_dir_all(&cargo_bin).unwrap();
+        let cargo = cargo_bin.join("cargo");
+        std::fs::write(&cargo, "test stub").unwrap();
+        let original_path = std::ffi::OsString::from("/usr/bin:/bin");
+
+        let (program, path) = resolve_check_program(
+            "cargo",
+            Some(original_path.clone()),
+            Some(home.path().as_os_str().to_owned()),
+        )
+        .unwrap();
+        assert_eq!(PathBuf::from(program), cargo);
+        assert_eq!(std::env::split_paths(&path).next(), Some(cargo_bin));
+
+        let (program, path) = resolve_check_program(
+            "python3",
+            Some(original_path.clone()),
+            Some(home.path().as_os_str().to_owned()),
+        )
+        .unwrap();
+        assert_eq!(program, "python3");
+        assert_eq!(path, original_path);
+    }
+
+    #[tokio::test]
+    async fn run_check_reports_nonzero_exit_status() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = Workspace::open(root.path(), false, vec!["/usr/bin/false".into()]).unwrap();
+        let result = workspace.run_check().await.unwrap();
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["exit_code"], 1);
     }
 }

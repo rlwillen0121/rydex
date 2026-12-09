@@ -1,6 +1,6 @@
 //! Small native OAuth 2.1 client for HTTP MCP servers.
 //!
-//! This module uses ordinary HTTP/JSON and the harness Vault. Authorization codes, PKCE
+//! This module uses ordinary HTTP/JSON and the Rydex Vault. Authorization codes, PKCE
 //! verifiers, tokens and client secrets never enter registry files or command output.
 
 use std::io::{Read, Write};
@@ -25,7 +25,7 @@ const MAX_BODY: usize = 1 << 20;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
 const FIXED_REDIRECT_PORT: u16 = 38917;
-const MCP_CLIENT_NAME: &str = "rust-agent-harness";
+const MCP_CLIENT_NAME: &str = "Rydex";
 
 #[derive(Debug)]
 struct Discovery {
@@ -931,7 +931,13 @@ fn handle_callback(
     stream: &mut TcpStream,
     expected_state: &str,
 ) -> Option<Result<Callback, String>> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    // On BSD-derived systems an accepted socket can inherit the listener's
+    // nonblocking mode. A browser may connect before its headers are ready.
+    stream.set_nonblocking(false).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .ok()?;
     let mut request = Vec::new();
     let mut chunk = [0u8; 1024];
     while request.len() < 8192 && !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -1249,6 +1255,8 @@ mod tests {
                 .append_pair("iss", &callback_origin);
             let address = format!("127.0.0.1:{}", callback.port().unwrap());
             let mut stream = TcpStream::connect(address)?;
+            // Exercise the browser opening its connection before sending the callback.
+            thread::sleep(Duration::from_millis(75));
             let request_target = format!(
                 "{}?{}",
                 callback.path(),

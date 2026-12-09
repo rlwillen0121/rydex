@@ -495,8 +495,10 @@ struct Pack {
     templates: Vec<(String, Team)>,
 }
 
-const NATIVE_KIT_FORMAT: &str = "rust-agent-harness.kit/2";
-const PORTABLE_KIT_FORMAT: &str = "rust-agent-harness.skill-kit/1";
+const NATIVE_KIT_FORMAT: &str = "rydex.kit/2";
+const LEGACY_NATIVE_KIT_FORMAT: &str = "rust-agent-harness.kit/2";
+const PORTABLE_KIT_FORMAT: &str = "rydex.skill-kit/1";
+const LEGACY_PORTABLE_KIT_FORMAT: &str = "rust-agent-harness.skill-kit/1";
 const MAX_KIT_BYTES: u64 = 50 * 1024 * 1024;
 
 impl Library {
@@ -1431,7 +1433,7 @@ fn kit(app: &App, command: Kit, format: Format) -> Result<()> {
                 let kit: Pack = serde_json::from_value(document)?;
                 ensure!(
                     (kit.schema == 1 && kit.format.is_empty())
-                        || (kit.schema == 2 && kit.format == NATIVE_KIT_FORMAT),
+                        || (kit.schema == 2 && is_native_kit_format(&kit.format)),
                     "unsupported kit version or format"
                 );
                 ensure!(
@@ -2037,7 +2039,7 @@ fn preview_kit(bytes: &[u8], document: &Value) -> Result<Value> {
         let kit: Pack = serde_json::from_value(document.clone())?;
         ensure!(
             (kit.schema == 1 && kit.format.is_empty())
-                || (kit.schema == 2 && kit.format == NATIVE_KIT_FORMAT),
+                || (kit.schema == 2 && is_native_kit_format(&kit.format)),
             "unsupported kit version or format"
         );
         (kit.skills.len(), kit.servers.len(), 0, kit.templates.len())
@@ -2093,7 +2095,7 @@ fn is_portable_kit_document(document: &Value) -> bool {
     let Some(format) = document.get("format").and_then(Value::as_str) else {
         return false;
     };
-    let own_format = format == PORTABLE_KIT_FORMAT;
+    let own_format = matches!(format, PORTABLE_KIT_FORMAT | LEGACY_PORTABLE_KIT_FORMAT);
     let versioned_legacy_format = format
         .rsplit_once(".kit/")
         .is_some_and(|(vendor, version)| {
@@ -2120,6 +2122,10 @@ fn is_portable_kit_document(document: &Value) -> bool {
         return false;
     };
     !skills.is_empty() && skills.iter().all(valid_legacy_skill_shape)
+}
+
+fn is_native_kit_format(format: &str) -> bool {
+    matches!(format, NATIVE_KIT_FORMAT | LEGACY_NATIVE_KIT_FORMAT)
 }
 
 fn valid_legacy_skill_shape(item: &Value) -> bool {
@@ -3040,6 +3046,16 @@ mod kit_tests {
         let decoded: Pack = serde_json::from_value(serde_json::to_value(current).unwrap()).unwrap();
         assert_eq!(decoded.format, NATIVE_KIT_FORMAT);
         assert_eq!(decoded.schema, 2);
+
+        let old_format = json!({
+            "format": LEGACY_NATIVE_KIT_FORMAT,
+            "schema": 2,
+            "skills": [],
+            "servers": [],
+            "templates": []
+        });
+        let preview = preview_kit(&serde_json::to_vec(&old_format).unwrap(), &old_format).unwrap();
+        assert_eq!(preview["format"], LEGACY_NATIVE_KIT_FORMAT);
     }
 
     #[test]
@@ -3121,6 +3137,13 @@ mod kit_tests {
         .unwrap()
         .summary;
         assert_eq!(refused["refusedSkills"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn previous_rydex_portable_format_remains_importable() {
+        let mut old = foreign_portable_kit("Read the checklist before reviewing changes.");
+        old["format"] = json!(LEGACY_PORTABLE_KIT_FORMAT);
+        assert!(is_portable_kit_document(&old));
     }
 
     #[test]

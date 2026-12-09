@@ -324,7 +324,10 @@ fn open_relative(root: &Path, relative: &Path, directory: bool) -> Result<File> 
 fn parse_native_chart(text: &str) -> Result<Vec<ImportedRole>> {
     let document: Value = serde_json::from_str(text).context("decode .agents/org.json")?;
     ensure!(
-        document["format"] == "rust-agent-harness.org/1",
+        matches!(
+            document["format"].as_str(),
+            Some("rydex.org/1" | "rust-agent-harness.org/1")
+        ),
         ".agents/org.json has an unsupported chart format"
     );
     let roles = document["roles"]
@@ -728,6 +731,21 @@ mod tests {
                 .instructions
                 .contains("provider-model-a")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn imports_rydex_native_chart_format() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join(".agents");
+        fs::create_dir_all(&dir)?;
+        fs::write(
+            dir.join("org.json"),
+            r#"{"format":"rydex.org/1","roles":[{"slug":"lead","name":"Lead","description":"Lead work","prompt":"Plan safely.","tools":["Read"],"reportsTo":null,"model":"provider-model-a"}]}"#,
+        )?;
+        let report = scan(temp.path())?;
+        assert_eq!(report.imported, 1);
+        assert!(report.team.find("lead").unwrap().read_only);
         Ok(())
     }
 

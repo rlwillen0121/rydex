@@ -285,7 +285,7 @@ impl Pool {
                     "description":"Send a durable note to a related team role. Unrelated peer roles require --allow-peer-messages.",
                     "parameters":{"type":"object","properties":{"to":{"type":"string","enum":recipients},"text":{"type":"string","maxLength":8000}},"required":["to","text"]}}}),
                 json!({"type":"function","function":{"name":"read_team_messages",
-                    "description":"Read durable messages addressed to your role in this run. Messages are not injected automatically.",
+                    "description":"Read durable messages addressed to your role in this session. Messages are not injected automatically.",
                     "parameters":{"type":"object","properties":{"after":{"type":"integer","minimum":0}}}}}),
             ]);
         }
@@ -355,7 +355,7 @@ impl Pool {
         );
         ensure!(
             self.next < self.plan.max_concurrent.max(12),
-            "the run has used all report slots"
+            "the session has used all report slots"
         );
         ensure!(
             !args.task.trim().is_empty() && args.task.len() <= 16 * 1024,
@@ -540,9 +540,11 @@ impl Pool {
         if effort_auto {
             command.arg("--worker-auto-effort");
         }
-        command.env_remove("HARNESS_API_KEY");
+        command
+            .env_remove("RYDEX_API_KEY")
+            .env_remove("HARNESS_API_KEY");
         if let Some(key) = options.key()? {
-            command.env("HARNESS_API_KEY", key);
+            command.env("RYDEX_API_KEY", key);
         }
         if self.options.strict_delegation {
             command.arg("--strict-delegation");
@@ -603,7 +605,7 @@ impl Pool {
             drop(stdin);
             let result = child.wait_with_output().await?;
             let record: RunRecord = serde_json::from_slice(&result.stdout)
-                .context("worker did not produce a run record")?;
+                .context("worker did not produce an attempt record")?;
             Ok(record)
         });
         self.assigned.insert(role.slug.clone());

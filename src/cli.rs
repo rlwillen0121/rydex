@@ -36,9 +36,9 @@ enum TeamChoice {
 }
 
 #[derive(Parser)]
-#[command(version, about = "Toolrest, a lightweight Rust coding workspace")]
+#[command(version, about = crate::brand::ABOUT)]
 struct Cli {
-    #[arg(long, global = true)]
+    #[arg(long, global = true, env = "RYDEX_DATA_DIR")]
     data_dir: Option<PathBuf>,
     #[arg(long, global = true)]
     project: Option<String>,
@@ -103,7 +103,7 @@ enum Command {
         #[command(subcommand)]
         action: Projects,
     },
-    /// Inspect and update harness settings.
+    /// Inspect and update Rydex settings.
     Settings {
         #[command(subcommand)]
         action: Option<Settings>,
@@ -740,12 +740,7 @@ pub async fn main() -> Result<()> {
     }
     let cli = Cli::parse_from(argv);
     if let Some(Command::Completions { shell }) = cli.command {
-        generate(
-            shell,
-            &mut Cli::command(),
-            "rust-agent-harness",
-            &mut io::stdout(),
-        );
+        generate(shell, &mut Cli::command(), "rydex", &mut io::stdout());
         return Ok(());
     }
     let mut app = App::open(cli.data_dir)?;
@@ -865,7 +860,8 @@ pub async fn main() -> Result<()> {
                 app.use_team(&mut options, project.as_ref())?;
             }
             app.use_project_tools(&mut options, project.as_ref())?;
-            let plain = cli.no_color || cli.ax_screen_reader || args.ax_screen_reader;
+            let plain =
+                no_color_requested(cli.no_color) || cli.ax_screen_reader || args.ax_screen_reader;
             let inline = cli.inline
                 || cli.ax_screen_reader
                 || args.inline
@@ -899,12 +895,18 @@ pub async fn main() -> Result<()> {
                 let history = app.history(&saved)?;
                 headless(&app, options, prompt, history, args.settings.output(format)).await?;
             } else {
-                let inline = args.inline || args.ax_screen_reader || app.settings.inline;
+                let inline = cli.inline
+                    || cli.ax_screen_reader
+                    || args.inline
+                    || args.ax_screen_reader
+                    || app.settings.inline;
                 tui::open(
                     app,
                     options,
                     Some(saved),
-                    cli.no_color || args.ax_screen_reader,
+                    no_color_requested(cli.no_color)
+                        || cli.ax_screen_reader
+                        || args.ax_screen_reader,
                     inline,
                 )
                 .await?;
@@ -1493,6 +1495,27 @@ pub async fn main() -> Result<()> {
         Command::Completions { .. } => unreachable!("completions are generated before state opens"),
     }
     Ok(())
+}
+
+fn no_color_requested(cli_no_color: bool) -> bool {
+    no_color_with_environment(cli_no_color, std::env::var_os("NO_COLOR"))
+}
+
+fn no_color_with_environment(cli_no_color: bool, no_color: Option<std::ffi::OsString>) -> bool {
+    cli_no_color || no_color.is_some_and(|value| !value.is_empty())
+}
+
+#[cfg(test)]
+mod terminal_mode_tests {
+    use super::no_color_with_environment;
+
+    #[test]
+    fn no_color_flag_and_nonempty_environment_disable_color() {
+        assert!(no_color_with_environment(true, None));
+        assert!(no_color_with_environment(false, Some("1".into())));
+        assert!(!no_color_with_environment(false, Some("".into())));
+        assert!(!no_color_with_environment(false, None));
+    }
 }
 
 fn register_project(

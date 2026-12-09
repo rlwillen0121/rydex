@@ -1269,11 +1269,16 @@ impl Session {
             transport,
             next_id: 1,
         };
-        let init = session.request("initialize", json!({
-            "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": {"name": "rust-agent-harness", "version": env!("CARGO_PKG_VERSION")}
-        })).await?;
+        let init = session
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {"name": "rydex", "version": env!("CARGO_PKG_VERSION")}
+                }),
+            )
+            .await?;
         let version = init["protocolVersion"]
             .as_str()
             .context("MCP handshake omitted protocolVersion")?;

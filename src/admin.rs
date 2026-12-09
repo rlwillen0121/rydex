@@ -15,6 +15,16 @@ use crate::projects::StaffingMode;
 use crate::team::{self, ModelTier, Role, Team};
 use crate::worktrees;
 
+fn ambient_api_key_name() -> Option<&'static str> {
+    if std::env::var_os("RYDEX_API_KEY").is_some() {
+        Some("RYDEX_API_KEY")
+    } else if std::env::var_os("HARNESS_API_KEY").is_some() {
+        Some("HARNESS_API_KEY")
+    } else {
+        None
+    }
+}
+
 #[derive(Subcommand)]
 pub enum Admin {
     /// Manage isolated Git worktrees.
@@ -579,10 +589,7 @@ impl Admin {
                     registry.get(selection)?.clone()
                 } else {
                     let options = app.options(root.to_path_buf());
-                    let key_env = options
-                        .key_env
-                        .as_deref()
-                        .or_else(|| std::env::var_os("HARNESS_API_KEY").map(|_| "HARNESS_API_KEY"));
+                    let key_env = options.key_env.as_deref().or(ambient_api_key_name());
                     Connection::with_protocol(
                         "default",
                         &options.base_url,
@@ -1230,10 +1237,7 @@ async fn validate_role_route(app: &App, root: &Path, role: &Role, force_model: b
         registry.get(role.connection.as_deref())?.clone()
     } else {
         let options = app.options(root.to_path_buf());
-        let key_env = options
-            .key_env
-            .as_deref()
-            .or_else(|| std::env::var_os("HARNESS_API_KEY").map(|_| "HARNESS_API_KEY"));
+        let key_env = options.key_env.as_deref().or(ambient_api_key_name());
         Connection::with_protocol(
             "default",
             &options.base_url,

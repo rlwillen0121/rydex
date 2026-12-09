@@ -1431,29 +1431,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rust-agent-harness"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64",
- "clap",
- "clap_complete",
- "crossterm",
- "futures-util",
- "httpdate",
- "ratatui",
- "reqwest",
- "ring",
- "rustix",
- "security-framework",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "tokio",
-]
-
-[[package]]
 name = "rustc-hash"
 version = "2.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1561,6 +1538,29 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "rydex"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "clap",
+ "clap_complete",
+ "crossterm",
+ "futures-util",
+ "httpdate",
+ "ratatui",
+ "reqwest",
+ "ring",
+ "rustix",
+ "security-framework",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+]
 
 [[package]]
 name = "ryu"

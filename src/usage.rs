@@ -558,7 +558,7 @@ mod tests {
     #[test]
     fn cli_accepts_usage_filters_after_subcommands_and_safe_csv_flags() {
         let parsed = crate::cli::Cli::try_parse_from([
-            "harness", "usage", "show", "--range", "week", "--limit", "17",
+            "rydex", "usage", "show", "--range", "week", "--limit", "17",
         ])
         .unwrap();
         let Some(crate::cli::Command::Usage {
@@ -575,7 +575,7 @@ mod tests {
         assert!(matches!(action, Some(crate::cli::Usage::Show)));
 
         let csv = crate::cli::Cli::try_parse_from([
-            "harness",
+            "rydex",
             "usage",
             "--month",
             "2026-11",
@@ -592,6 +592,6 @@ mod tests {
                 ..
             })
         ));
-        assert!(crate::cli::Cli::try_parse_from(["harness", "usage", "csv", "--force"]).is_err());
+        assert!(crate::cli::Cli::try_parse_from(["rydex", "usage", "csv", "--force"]).is_err());
     }
 }

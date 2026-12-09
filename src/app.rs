@@ -45,20 +45,22 @@ pub struct App {
 
 impl App {
     pub fn open(data_dir: Option<PathBuf>) -> Result<Self> {
-        let path =
-            match data_dir.or_else(|| std::env::var_os("HARNESS_DATA_DIR").map(PathBuf::from)) {
-                Some(path) => path,
-                None => {
-                    let base = std::env::var_os("XDG_STATE_HOME")
-                        .map(PathBuf::from)
-                        .or_else(|| {
-                            std::env::var_os("HOME")
-                                .map(|home| PathBuf::from(home).join(".local/state"))
-                        })
-                        .context("set --data-dir or HOME")?;
-                    base.join("rust-agent-harness")
-                }
-            };
+        let path = match data_dir
+            .or_else(|| std::env::var_os("RYDEX_DATA_DIR").map(PathBuf::from))
+            .or_else(|| std::env::var_os("HARNESS_DATA_DIR").map(PathBuf::from))
+        {
+            Some(path) => path,
+            None => {
+                let base = std::env::var_os("XDG_STATE_HOME")
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        std::env::var_os("HOME")
+                            .map(|home| PathBuf::from(home).join(".local/state"))
+                    })
+                    .context("set --data-dir or HOME")?;
+                default_data_dir(&base)
+            }
+        };
         let runs = RunStore::open(&path)?;
         let data_dir = path.canonicalize()?;
         let projects = ProjectStore::open(&data_dir)?;
@@ -116,11 +118,13 @@ impl App {
     pub fn options(&self, workspace: PathBuf) -> Options {
         Options {
             workspace,
-            base_url: std::env::var("HARNESS_BASE_URL")
-                .unwrap_or_else(|_| self.settings.base_url.clone()),
-            model: std::env::var("HARNESS_MODEL").unwrap_or_else(|_| self.settings.model.clone()),
+            base_url: env_preferred("RYDEX_BASE_URL", "HARNESS_BASE_URL")
+                .unwrap_or_else(|| self.settings.base_url.clone()),
+            model: env_preferred("RYDEX_MODEL", "HARNESS_MODEL")
+                .unwrap_or_else(|| self.settings.model.clone()),
             effort: self.settings.effort.clone(),
-            explicit_model: std::env::var_os("HARNESS_MODEL").is_some(),
+            explicit_model: std::env::var_os("RYDEX_MODEL").is_some()
+                || std::env::var_os("HARNESS_MODEL").is_some(),
             explicit_effort: false,
             protocol: Default::default(),
             key_env: None,
@@ -440,7 +444,7 @@ impl App {
         ensure!(
             !agent.workspace().starts_with(&self.data_dir)
                 || (managed_checkout && options.team_run_id.is_some()),
-            "start runs from a project checkout outside the harness state directory"
+            "start sessions from a project checkout outside the Rydex state directory"
         );
         if let Some(id) = &options.team_run_id {
             let plan = options.team.as_ref().context("worker has no team")?;
@@ -449,7 +453,7 @@ impl App {
                 root.status == RunStatus::Running
                     && root.project == plan.root
                     && root.team_run_id.is_none(),
-                "worker parent is not an active run in this project"
+                "worker parent is not an active session in this project"
             );
             let role = plan
                 .roster
@@ -458,7 +462,7 @@ impl App {
                 .context("worker role is missing")?;
             ensure!(
                 !role.read_only || (!options.can_write() && options.check.is_empty()),
-                "read-only workers cannot write or run a check command"
+                "read-only workers cannot write or execute a check command"
             );
             ensure!(
                 !options.can_write() || managed_checkout,
@@ -588,6 +592,23 @@ impl App {
     }
 }
 
+pub(crate) fn env_preferred(primary: &str, legacy: &str) -> Option<String> {
+    std::env::var(primary)
+        .ok()
+        .or_else(|| std::env::var(legacy).ok())
+}
+
+fn default_data_dir(base: &Path) -> PathBuf {
+    let rydex = base.join("rydex");
+    let legacy = base.join("rust-agent-harness");
+    if !rydex.exists() && std::fs::symlink_metadata(&legacy).is_ok_and(|metadata| metadata.is_dir())
+    {
+        legacy
+    } else {
+        rydex
+    }
+}
+
 fn apply_decision(
     history: &mut Vec<Value>,
     card: crate::decisions::Card,
@@ -632,4 +653,22 @@ pub fn parse_check(check: Option<&str>) -> Result<Vec<String>> {
         bail!("check requires a program");
     }
     Ok(argv)
+}
+
+#[cfg(test)]
+mod brand_tests {
+    use super::*;
+
+    #[test]
+    fn default_state_uses_rydex_for_new_installations_and_reuses_existing_legacy_state() {
+        let base = tempfile::tempdir().unwrap();
+        assert_eq!(default_data_dir(base.path()), base.path().join("rydex"));
+
+        let legacy = base.path().join("rust-agent-harness");
+        std::fs::create_dir(&legacy).unwrap();
+        assert_eq!(default_data_dir(base.path()), legacy);
+
+        std::fs::create_dir(base.path().join("rydex")).unwrap();
+        assert_eq!(default_data_dir(base.path()), base.path().join("rydex"));
+    }
 }

@@ -56,8 +56,9 @@ fn incomplete_stream_commits_no_tool_actions() {
     let target = workspace.join("file.txt");
     let trace = fixture.path().join("run.jsonl");
     fs::write(&target, "old").unwrap();
-    let run = Command::new(env!("CARGO_BIN_EXE_rust-agent-harness"))
+    let run = Command::new(env!("CARGO_BIN_EXE_rydex"))
         .env_remove("HARNESS_API_KEY")
+        .env_remove("RYDEX_API_KEY")
         .args([
             "--base-url",
             &endpoint,

@@ -1,6 +1,7 @@
 mod admin;
 mod agent;
 mod app;
+mod brand;
 mod budget;
 mod cli;
 mod connections;
@@ -34,17 +35,17 @@ use anyhow::{Result, bail};
 use clap::Parser;
 
 use crate::agent::{Agent, Event, Options};
-use crate::app::parse_check;
+use crate::app::{env_preferred, parse_check};
 
 #[derive(Parser)]
 #[command(about = "Execute a single task with an explicit trace path")]
 struct LegacyArgs {
     #[arg(long, default_value = ".")]
     workspace: PathBuf,
-    #[arg(long, env = "HARNESS_BASE_URL")]
-    base_url: String,
-    #[arg(long, env = "HARNESS_MODEL")]
-    model: String,
+    #[arg(long)]
+    base_url: Option<String>,
+    #[arg(long)]
+    model: Option<String>,
     #[arg(long, default_value = "low")]
     effort: String,
     #[arg(long)]
@@ -85,10 +86,18 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let args = LegacyArgs::parse();
+    let base_url = args
+        .base_url
+        .or_else(|| env_preferred("RYDEX_BASE_URL", "HARNESS_BASE_URL"))
+        .ok_or_else(|| anyhow::anyhow!("provide --base-url or RYDEX_BASE_URL"))?;
+    let model = args
+        .model
+        .or_else(|| env_preferred("RYDEX_MODEL", "HARNESS_MODEL"))
+        .ok_or_else(|| anyhow::anyhow!("provide --model or RYDEX_MODEL"))?;
     let agent = Agent::new(Options {
         workspace: args.workspace,
-        base_url: args.base_url,
-        model: args.model,
+        base_url,
+        model,
         effort: args.effort,
         explicit_model: true,
         explicit_effort: true,

@@ -324,10 +324,11 @@ fn run_command_format(
     format: &str,
     args: &[&str],
 ) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_rust-agent-harness"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rydex"));
     command
         .current_dir(workspace)
         .env_remove("HARNESS_API_KEY")
+        .env_remove("RYDEX_API_KEY")
         .env_remove("OPENAI_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
         .arg("--data-dir")
@@ -340,10 +341,11 @@ fn run_command_format(
 }
 
 fn control_command(data_dir: &Path, workspace: &Path, args: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_rust-agent-harness"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rydex"));
     command
         .current_dir(workspace)
         .env_remove("HARNESS_API_KEY")
+        .env_remove("RYDEX_API_KEY")
         .env_remove("OPENAI_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
         .arg("--data-dir")
@@ -360,10 +362,11 @@ fn project_exec_command(
     endpoint: &str,
     args: &[&str],
 ) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_rust-agent-harness"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rydex"));
     command
         .current_dir(workspace)
         .env_remove("HARNESS_API_KEY")
+        .env_remove("RYDEX_API_KEY")
         .env_remove("OPENAI_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
         .arg("--data-dir")
@@ -505,10 +508,11 @@ fn positional_prompt_combines_fenced_stdin_and_rejects_oversized_input() {
     server.join().unwrap();
 
     let oversized = fixture.path().join("oversized-data");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_rust-agent-harness"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rydex"));
     command
         .current_dir(&work)
         .env_remove("HARNESS_API_KEY")
+        .env_remove("RYDEX_API_KEY")
         .env_remove("OPENAI_API_KEY")
         .arg("--data-dir")
         .arg(oversized)
@@ -567,10 +571,11 @@ fn run_numbers_and_continuation_chain_survive_resume() {
     assert_eq!(second["number"], 2);
     assert_ne!(first["session_id"], second["session_id"]);
 
-    let mut resume = Command::new(env!("CARGO_BIN_EXE_rust-agent-harness"));
+    let mut resume = Command::new(env!("CARGO_BIN_EXE_rydex"));
     resume
         .current_dir(&work)
         .env_remove("HARNESS_API_KEY")
+        .env_remove("RYDEX_API_KEY")
         .env_remove("OPENAI_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
         .arg("--data-dir")
@@ -777,10 +782,11 @@ fn separate_processes_pause_and_stop_runs_and_keep_resume_history() {
     assert_eq!(paused["status"], "paused");
     let paused_id = run_id(&paused).to_owned();
 
-    let mut resume = Command::new(env!("CARGO_BIN_EXE_rust-agent-harness"));
+    let mut resume = Command::new(env!("CARGO_BIN_EXE_rydex"));
     resume
         .current_dir(&work)
         .env_remove("HARNESS_API_KEY")
+        .env_remove("RYDEX_API_KEY")
         .env_remove("OPENAI_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
         .arg("--data-dir")
@@ -919,10 +925,11 @@ fn resumed_run_spawns_budgeted_writer_and_holds_its_unmerged_worktree() {
     let baseline = record(&baseline_output);
     assert_eq!(baseline["status"], "completed");
 
-    let mut resume = Command::new(env!("CARGO_BIN_EXE_rust-agent-harness"));
+    let mut resume = Command::new(env!("CARGO_BIN_EXE_rydex"));
     resume
         .current_dir(&repo)
         .env_remove("HARNESS_API_KEY")
+        .env_remove("RYDEX_API_KEY")
         .env_remove("OPENAI_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
         .arg("--data-dir")
@@ -1111,10 +1118,11 @@ fn saved_question_answer_is_applied_on_resume_and_cannot_be_replaced() {
     assert!(!replacement.status.success());
     assert!(String::from_utf8_lossy(&replacement.stderr).contains("different decision reply"));
 
-    let mut resume = Command::new(env!("CARGO_BIN_EXE_rust-agent-harness"));
+    let mut resume = Command::new(env!("CARGO_BIN_EXE_rydex"));
     resume
         .current_dir(&work)
         .env_remove("HARNESS_API_KEY")
+        .env_remove("RYDEX_API_KEY")
         .env_remove("OPENAI_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
         .arg("--data-dir")
@@ -1264,10 +1272,11 @@ fn permission_approval_is_exact_and_consumed_after_one_write() {
         String::from_utf8_lossy(&approve.stderr)
     );
 
-    let mut resume = Command::new(env!("CARGO_BIN_EXE_rust-agent-harness"));
+    let mut resume = Command::new(env!("CARGO_BIN_EXE_rydex"));
     resume
         .current_dir(&work)
         .env_remove("HARNESS_API_KEY")
+        .env_remove("RYDEX_API_KEY")
         .env_remove("OPENAI_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
         .arg("--data-dir")

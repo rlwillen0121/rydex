@@ -968,7 +968,7 @@ async fn benchmark_loop(
         .canonicalize()
         .context("resolve project for benchmark")?;
     let root = tempfile::Builder::new()
-        .prefix("rust-agent-harness-benchmark-")
+        .prefix("rydex-benchmark-")
         .tempdir()
         .context("create benchmark sandbox")?;
     let baseline = root.path().join("baseline");
