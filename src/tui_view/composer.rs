@@ -1,15 +1,17 @@
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Modifier;
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph, Widget, Wrap};
+use ratatui::widgets::{Block, Padding, Paragraph, Widget, Wrap};
 
-use super::{BORDER, MUTED, TEXT, accent, foreground, sanitize_terminal, strong};
+use super::{MUTED, TEXT, accent, foreground, sanitize_terminal, strong};
 
 const MAX_HEIGHT: u16 = 6;
-const FRAME_MIN_WIDTH: u16 = 20;
-const FRAME_PADDING: u16 = 1;
+const STRIP_BACKGROUND: Color = Color::Rgb(64, 68, 77);
+const STRIP_FOREGROUND: Color = Color::Rgb(232, 235, 241);
+const STRIP_HINT: Color = Color::Rgb(176, 181, 190);
+const CURSOR_BACKGROUND: Color = Color::Rgb(255, 255, 255);
 
 pub(super) struct Composer<'a> {
     pub prompt: &'a str,
@@ -19,11 +21,10 @@ pub(super) struct Composer<'a> {
 }
 
 impl Composer<'_> {
-    /// Return the preferred height, including its border rows.
+    /// Return the preferred height, including the strip's vertical padding.
     pub(super) fn height(&self, width: u16) -> u16 {
-        let framed = self.uses_frame(width);
-        let chrome = if framed { 2 } else { u16::from(!self.plain) };
-        let content_width = self.content_width(width, framed);
+        let vertical_padding = u16::from(!self.plain) * 2;
+        let content_width = self.content_width(width);
         let lines = self.lines();
         let logical_rows = lines.len();
         let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
@@ -32,8 +33,9 @@ impl Composer<'_> {
         } else {
             paragraph.line_count(content_width)
         }
-        .clamp(1, usize::from(MAX_HEIGHT - chrome)) as u16;
-        rows + chrome
+        .clamp(1, usize::from(MAX_HEIGHT.saturating_sub(vertical_padding)))
+            as u16;
+        rows + vertical_padding
     }
 
     pub(super) fn draw(&self, frame: &mut Frame<'_>, area: Rect) {
@@ -41,37 +43,36 @@ impl Composer<'_> {
             return;
         }
 
-        // A full frame needs room for both its border rows and useful content.
-        // At short heights, keep the single-line rule so the draft stays visible.
-        let framed = self.uses_frame(area.width) && area.height >= 3;
-        let top_rule = !framed && !self.plain && area.height >= 2;
-        let block = if framed {
-            Block::bordered()
-                .border_type(BorderType::Rounded)
-                .border_style(foreground(BORDER, self.plain))
-                .padding(Padding::horizontal(FRAME_PADDING))
-        } else if top_rule {
-            Block::new()
-                .borders(Borders::TOP)
-                .border_style(foreground(BORDER, self.plain))
+        // At normal heights, leave one row of air above and below the input.
+        // Short terminals drop that padding to keep the draft visible.
+        let vertical_padding = if !self.plain && area.height >= 3 {
+            1
         } else {
-            Block::new()
+            0
         };
+        let block = Block::new()
+            .style(self.background_style())
+            .padding(Padding::new(
+                self.horizontal_padding(area.width),
+                self.horizontal_padding(area.width),
+                vertical_padding,
+                vertical_padding,
+            ));
         let inside = block.inner(area);
+        frame.render_widget(block, area);
         if inside.width == 0 || inside.height == 0 {
-            frame.render_widget(block, area);
             return;
         }
 
         let paragraph = Paragraph::new(self.lines())
             .wrap(Wrap { trim: false })
-            .style(foreground(TEXT, self.plain));
+            .style(self.text_style());
         let cursor_row = self.cursor_row(&paragraph, inside.width);
         let scroll = cursor_row
             .saturating_sub(usize::from(inside.height.saturating_sub(1)))
             .min(usize::from(u16::MAX)) as u16;
 
-        frame.render_widget(paragraph.block(block).scroll((scroll, 0)), area);
+        frame.render_widget(paragraph.scroll((scroll, 0)), inside);
     }
 
     fn safe_parts(&self) -> (String, String) {
@@ -90,39 +91,55 @@ impl Composer<'_> {
             .chars()
             .all(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
         {
-            return vec![Line::from(vec![
-                Span::styled(self.marker(), strong(accent(), self.plain)),
-                Span::styled(self.caret(), strong(accent(), self.plain)),
-                Span::raw(" "),
-                Span::styled(self.hint, foreground(MUTED, self.plain)),
-            ])];
+            let mut spans = vec![
+                Span::styled(self.marker(), foreground(accent(), self.plain)),
+                Span::styled(self.caret(), self.caret_style()),
+            ];
+            if self.plain {
+                spans.push(Span::raw(" "));
+            }
+            spans.push(Span::styled(self.hint, self.hint_style()));
+            return vec![Line::from(spans)];
         }
 
         let (before, after) = self.safe_parts();
-        let caret = self.caret();
         let caret_line = before.matches('\n').count();
         let mut lines = Vec::with_capacity(caret_line + after.matches('\n').count() + 1);
         let mut after_lines = after.split('\n');
         for (index, before_line) in before.split('\n').enumerate() {
             let prefix = if index == 0 { self.marker() } else { "  " };
-            let mut spans = vec![Span::styled(prefix, strong(accent(), self.plain))];
-            spans.push(Span::raw(before_line.to_owned()));
+            let mut spans = vec![Span::styled(prefix, foreground(accent(), self.plain))];
 
             if index == caret_line {
-                spans.push(Span::styled(caret, strong(accent(), self.plain)));
-                if let Some(after_line) = after_lines.next() {
+                let after_line = after_lines.next().unwrap_or_default();
+                let mut current_line = String::with_capacity(before_line.len() + after_line.len());
+                current_line.push_str(before_line);
+                current_line.push_str(after_line);
+                if let Some((start, end)) = cluster_bounds_at(&current_line, before_line.len())
+                    && display_width(&current_line[start..end]) != 0
+                {
+                    spans.push(Span::raw(current_line[..start].to_owned()));
+                    spans.push(Span::styled(
+                        current_line[start..end].to_owned(),
+                        self.caret_style(),
+                    ));
+                    spans.push(Span::raw(current_line[end..].to_owned()));
+                } else {
+                    spans.push(Span::raw(before_line.to_owned()));
+                    spans.push(Span::styled(self.caret(), self.caret_style()));
                     spans.push(Span::raw(after_line.to_owned()));
                 }
                 lines.push(Line::from(spans));
 
                 for after_line in after_lines {
                     lines.push(Line::from(vec![
-                        Span::styled("  ", strong(accent(), self.plain)),
+                        Span::styled("  ", foreground(accent(), self.plain)),
                         Span::raw(after_line.to_owned()),
                     ]));
                 }
                 break;
             }
+            spans.push(Span::raw(before_line.to_owned()));
             lines.push(Line::from(spans));
         }
         lines
@@ -158,9 +175,10 @@ impl Composer<'_> {
             .find_map(|y| {
                 (0..probe_area.width).find_map(|x| {
                     let cell = &probe[(x, y)];
-                    (cell.symbol() == self.caret()
-                        && cell.style().add_modifier.contains(Modifier::BOLD))
-                    .then_some(usize::from(probe_start) + usize::from(y))
+                    cell.style()
+                        .add_modifier
+                        .contains(Modifier::BOLD)
+                        .then_some(usize::from(probe_start) + usize::from(y))
                 })
             })
             .unwrap_or(estimate)
@@ -190,7 +208,19 @@ impl Composer<'_> {
         } else {
             self.marker()
         };
-        let through_caret = format!("{prefix}{current}{caret}");
+        let after = self.safe_parts().1;
+        let after_line = after.split('\n').next().unwrap_or_default();
+        let mut current_line = String::with_capacity(current.len() + after_line.len());
+        current_line.push_str(current);
+        current_line.push_str(after_line);
+        let mut through_caret = format!("{prefix}{current}");
+        if let Some((start, end)) = cluster_bounds_at(&current_line, current.len())
+            && display_width(&current_line[start..end]) != 0
+        {
+            through_caret.push_str(&current_line[start..end]);
+        } else {
+            through_caret.push_str(caret);
+        }
         row + wrapped_line_count(&through_caret, wrap_width).saturating_sub(1)
     }
 
@@ -199,19 +229,52 @@ impl Composer<'_> {
     }
 
     fn caret(&self) -> &'static str {
-        if self.plain { "_" } else { "▏" }
+        if self.plain { "_" } else { "█" }
     }
 
-    fn uses_frame(&self, width: u16) -> bool {
-        !self.plain && width >= FRAME_MIN_WIDTH
-    }
-
-    fn content_width(&self, width: u16, framed: bool) -> u16 {
-        if framed {
-            width.saturating_sub(2 + 2 * FRAME_PADDING).max(1)
+    fn background_style(&self) -> Style {
+        if self.plain {
+            Style::new()
         } else {
-            width.max(1)
+            Style::new().bg(STRIP_BACKGROUND)
         }
+    }
+
+    fn text_style(&self) -> Style {
+        if self.plain {
+            foreground(TEXT, true)
+        } else {
+            Style::new().fg(STRIP_FOREGROUND)
+        }
+    }
+
+    fn caret_style(&self) -> Style {
+        if self.plain {
+            strong(accent(), true)
+        } else {
+            Style::new()
+                .fg(STRIP_BACKGROUND)
+                .bg(CURSOR_BACKGROUND)
+                .add_modifier(Modifier::BOLD)
+        }
+    }
+
+    fn hint_style(&self) -> Style {
+        if self.plain {
+            foreground(MUTED, true)
+        } else {
+            Style::new().fg(STRIP_HINT)
+        }
+    }
+
+    fn horizontal_padding(&self, width: u16) -> u16 {
+        u16::from(!self.plain && width >= 10)
+    }
+
+    fn content_width(&self, width: u16) -> u16 {
+        width
+            .saturating_sub(2 * self.horizontal_padding(width))
+            .max(1)
     }
 }
 
@@ -219,6 +282,27 @@ fn wrapped_line_count(text: &str, width: u16) -> usize {
     Paragraph::new(Line::raw(text))
         .wrap(Wrap { trim: false })
         .line_count(width.max(1))
+}
+
+fn display_width(text: &str) -> usize {
+    Span::raw(text).width()
+}
+
+/// Locate the exact grapheme that the terminal's paragraph renderer will draw.
+fn cluster_bounds_at(text: &str, cursor: usize) -> Option<(usize, usize)> {
+    if cursor >= text.len() || !text.is_char_boundary(cursor) {
+        return None;
+    }
+    let span = Span::raw(text);
+    let mut start = 0;
+    for grapheme in span.styled_graphemes(Style::default()) {
+        let end = start + grapheme.symbol.len();
+        if cursor < end {
+            return Some((start, end));
+        }
+        start = end;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -240,13 +324,13 @@ mod tests {
         (0..buffer.area.height).find(|&y| {
             (0..buffer.area.width).any(|x| {
                 let cell = &buffer[(x, y)];
-                cell.symbol() == "▏" && cell.style().add_modifier.contains(Modifier::BOLD)
+                cell.bg == CURSOR_BACKGROUND && cell.style().add_modifier.contains(Modifier::BOLD)
             })
         })
     }
 
     #[test]
-    fn height_counts_wrapped_lines_and_caps_the_top_rule() {
+    fn height_counts_wrapped_lines_and_caps_the_strip() {
         let prompt = (0..20)
             .map(|_| "wide 界 text")
             .collect::<Vec<_>>()
@@ -275,9 +359,9 @@ mod tests {
             plain: false,
             hint: "",
         };
-        // The top rule occupies row zero; the scrolled caret stays in the
-        // bottom visible content row even though the glyphs wrap at width 5.
-        assert_eq!(rendered_caret_row(&composer, 5, 3), Some(2));
+        // The padded strip keeps its caret in the content row even though the
+        // glyphs wrap at width 5.
+        assert_eq!(rendered_caret_row(&composer, 5, 3), Some(1));
     }
 
     #[test]
@@ -289,13 +373,13 @@ mod tests {
             plain: false,
             hint: "",
         };
-        assert_eq!(rendered_caret_row(&before_newline, 5, 3), Some(2));
+        assert_eq!(rendered_caret_row(&before_newline, 5, 3), Some(1));
 
         let after_newline = Composer {
             cursor: prompt.len(),
             ..before_newline
         };
-        assert_eq!(rendered_caret_row(&after_newline, 5, 3), Some(2));
+        assert_eq!(rendered_caret_row(&after_newline, 5, 3), Some(1));
     }
 
     #[test]
@@ -326,7 +410,7 @@ mod tests {
     }
 
     #[test]
-    fn roomy_composer_uses_a_rounded_frame_and_inset_hint() {
+    fn roomy_composer_uses_a_padded_square_strip_with_readable_hint() {
         let composer = Composer {
             prompt: "",
             cursor: 0,
@@ -342,15 +426,59 @@ mod tests {
             .expect("draw composer");
 
         let buffer = terminal.backend().buffer();
-        assert_eq!(buffer[(0, 0)].symbol(), "╭");
-        assert_eq!(buffer[(width - 1, 0)].symbol(), "╮");
-        assert_eq!(buffer[(0, height - 1)].symbol(), "╰");
-        assert_eq!(buffer[(width - 1, height - 1)].symbol(), "╯");
-        assert_eq!(buffer[(2, 1)].symbol(), "›");
-        assert_eq!(buffer[(4, 1)].symbol(), "▏");
-        assert_eq!(buffer[(4, 1)].fg, accent());
+        assert_eq!(height, 3);
+        assert_eq!(buffer[(0, 0)].symbol(), " ");
+        assert_eq!(buffer[(width - 1, 0)].symbol(), " ");
+        assert_eq!(buffer[(0, 1)].symbol(), " ");
+        assert_eq!(buffer[(0, 1)].bg, STRIP_BACKGROUND);
+        assert_eq!(buffer[(width - 1, 1)].bg, STRIP_BACKGROUND);
+        assert_eq!(buffer[(1, 1)].symbol(), "›");
+        assert_eq!(buffer[(3, 1)].symbol(), "█");
+        assert_eq!(buffer[(3, 1)].fg, STRIP_BACKGROUND);
+        assert_eq!(buffer[(3, 1)].bg, CURSOR_BACKGROUND);
+        assert_eq!(buffer[(4, 1)].symbol(), "A");
+        assert_eq!(buffer[(4, 1)].fg, STRIP_HINT);
         let row: String = (0..width).map(|x| buffer[(x, 1)].symbol()).collect();
-        assert!(row.contains("› ▏ Ask about this folder"));
+        assert!(row.contains("› █Ask about this folder"));
+    }
+
+    #[test]
+    fn typed_text_has_explicit_contrast_and_plain_mode_has_no_color() {
+        let colored = Composer {
+            prompt: "typed",
+            cursor: 2,
+            plain: false,
+            hint: "Ask about this folder",
+        };
+        let backend = TestBackend::new(24, 3);
+        let mut terminal = Terminal::new(backend).expect("test backend");
+        terminal
+            .draw(|frame| colored.draw(frame, frame.area()))
+            .expect("draw colored composer");
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(1, 1)].symbol(), "›");
+        assert_eq!(buffer[(3, 1)].symbol(), "t");
+        assert_eq!(buffer[(3, 1)].fg, STRIP_FOREGROUND);
+        assert_eq!(buffer[(3, 1)].bg, STRIP_BACKGROUND);
+        assert_eq!(buffer[(5, 1)].symbol(), "p");
+        assert_eq!(buffer[(5, 1)].fg, STRIP_BACKGROUND);
+        assert_eq!(buffer[(5, 1)].bg, CURSOR_BACKGROUND);
+        assert_eq!(buffer[(6, 1)].symbol(), "e");
+
+        let plain = Composer {
+            plain: true,
+            ..colored
+        };
+        let backend = TestBackend::new(24, 1);
+        let mut terminal = Terminal::new(backend).expect("test backend");
+        terminal
+            .draw(|frame| plain.draw(frame, frame.area()))
+            .expect("draw plain composer");
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(0, 0)].symbol(), ">");
+        assert_eq!(buffer[(2, 0)].symbol(), "t");
+        assert_eq!(buffer[(2, 0)].fg, Color::Reset);
+        assert_eq!(buffer[(2, 0)].bg, Color::Reset);
     }
 
     #[test]
@@ -364,7 +492,7 @@ mod tests {
 
         let row = composer.lines().remove(0);
         let rendered: String = row.spans.iter().map(|span| span.content.as_ref()).collect();
-        assert_eq!(rendered, "› ▏ Ask about this folder");
+        assert_eq!(rendered, "› █Ask about this folder");
     }
 
     #[test]
@@ -383,7 +511,24 @@ mod tests {
     }
 
     #[test]
-    fn short_and_plain_modes_drop_the_frame_without_hiding_the_caret() {
+    fn active_cursor_tracks_combining_and_zwj_clusters_without_inserting_a_glyph() {
+        let combining = "e\u{301}x";
+        assert_eq!(cluster_bounds_at(combining, 0), Some((0, "e\u{301}".len())));
+        assert_eq!(cluster_bounds_at(combining, 1), Some((0, "e\u{301}".len())));
+
+        let emoji = "👩\u{200d}💻x";
+        let cluster_end = "👩\u{200d}💻".len();
+        assert_eq!(cluster_bounds_at(emoji, 0), Some((0, cluster_end)));
+        assert_eq!(cluster_bounds_at(emoji, "👩".len()), Some((0, cluster_end)));
+        assert_eq!(
+            cluster_bounds_at(emoji, cluster_end),
+            Some((cluster_end, emoji.len()))
+        );
+        assert_eq!(cluster_bounds_at(emoji, emoji.len()), None);
+    }
+
+    #[test]
+    fn short_and_plain_modes_keep_the_caret_visible() {
         let framed = Composer {
             prompt: "draft",
             cursor: "draft".len(),
@@ -396,8 +541,9 @@ mod tests {
             .draw(|frame| framed.draw(frame, frame.area()))
             .expect("draw short composer");
         let short = short_terminal.backend().buffer();
-        assert_eq!(short[(0, 0)].symbol(), "─");
-        assert_eq!(rendered_caret_row(&framed, 32, 2), Some(1));
+        assert_eq!(short[(0, 0)].symbol(), " ");
+        assert_eq!(short[(1, 0)].symbol(), "›");
+        assert_eq!(rendered_caret_row(&framed, 32, 2), Some(0));
 
         let plain = Composer {
             plain: true,
@@ -431,7 +577,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_composer_keeps_usable_width_without_a_box() {
+    fn compact_composer_keeps_usable_width_without_a_border() {
         let composer = Composer {
             prompt: "draft",
             cursor: 5,
@@ -447,7 +593,8 @@ mod tests {
             .expect("draw compact composer");
 
         let buffer = terminal.backend().buffer();
-        assert_eq!(buffer[(0, 0)].symbol(), "─");
+        assert_eq!(buffer[(0, 0)].symbol(), " ");
+        assert_eq!(buffer[(0, 1)].bg, STRIP_BACKGROUND);
         assert!(rendered_caret_row(&composer, width, height).is_some());
     }
 }

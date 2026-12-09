@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
@@ -16,6 +16,8 @@ use transport::StreamMapper;
 const MAX_EVENT_BYTES: usize = 512 * 1024;
 const MAX_TOOL_CALLS: usize = 16;
 const MAX_PROVIDER_STATE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_MODEL_LIST_BYTES: usize = 256 * 1024;
+const MODEL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -46,6 +48,70 @@ impl Protocol {
             Self::AnthropicMessages => "anthropic_messages",
         }
     }
+}
+
+/// Metrics for one provider response/turn. `context_tokens` is the provider's
+/// input plus output token count for this response only, never an attempt total.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "snake_case")]
+pub struct TurnMetrics {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub context_tokens: Option<u64>,
+    pub generation_tokens_per_second: Option<f64>,
+    pub generation_duration_ms: Option<u64>,
+    pub generation_speed_source: Option<GenerationSpeedSource>,
+    pub generation_speed_approximate: bool,
+}
+
+impl TurnMetrics {
+    /// Build token counts from one normalized provider usage object.
+    pub(crate) fn from_usage(usage: &Value, protocol: Protocol) -> Self {
+        let output_tokens = usage["completion_tokens"].as_u64();
+        let reported_input = usage["prompt_tokens"].as_u64();
+        let input_tokens = if protocol == Protocol::AnthropicMessages {
+            reported_input.map(|input| {
+                input
+                    .saturating_add(
+                        usage["prompt_tokens_details"]["cached_tokens"]
+                            .as_u64()
+                            .unwrap_or_default(),
+                    )
+                    .saturating_add(
+                        usage["prompt_tokens_details"]["cache_creation_tokens"]
+                            .as_u64()
+                            .unwrap_or_default(),
+                    )
+            })
+        } else {
+            reported_input
+        };
+        let context_tokens = if protocol == Protocol::AnthropicMessages {
+            input_tokens
+                .zip(output_tokens)
+                .map(|(input, output)| input.saturating_add(output))
+        } else {
+            usage["total_tokens"].as_u64().or_else(|| {
+                input_tokens
+                    .zip(output_tokens)
+                    .map(|(input, output)| input.saturating_add(output))
+            })
+        };
+        Self {
+            input_tokens,
+            output_tokens,
+            context_tokens,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GenerationSpeedSource {
+    ProviderNative,
+    ProviderEvalTiming,
+    StreamEstimate,
 }
 
 #[derive(Debug)]
@@ -95,10 +161,19 @@ pub struct Turn {
     pub text: String,
     reasoning: String,
     pub usage: Value,
+    pub metrics: TurnMetrics,
+    provider_timing: ProviderTiming,
     model: Option<String>,
     finish: Option<String>,
     pub calls: BTreeMap<usize, ToolCall>,
     provider_state: Option<Value>,
+}
+
+#[derive(Default)]
+struct ProviderTiming {
+    native_tokens_per_second: Option<f64>,
+    eval_tokens: Option<u64>,
+    eval_duration_ms: Option<f64>,
 }
 
 impl Turn {
@@ -122,6 +197,19 @@ impl Turn {
     fn accept(&mut self, event: Value) -> Result<bool> {
         if event.get("error").is_some() {
             bail!("provider reported a streaming error");
+        }
+        if let Some(rate) = positive_number(&event["provider_metrics"]["tokens_per_second"]) {
+            self.provider_timing.native_tokens_per_second = Some(rate);
+        }
+        if let Some(tokens) = event["provider_metrics"]["eval_tokens"]
+            .as_u64()
+            .filter(|tokens| *tokens > 0)
+        {
+            self.provider_timing.eval_tokens = Some(tokens);
+        }
+        if let Some(milliseconds) = positive_number(&event["provider_metrics"]["eval_duration_ms"])
+        {
+            self.provider_timing.eval_duration_ms = Some(milliseconds);
         }
         if let Some(model) = event["model"].as_str() {
             self.model = Some(model.to_owned());
@@ -197,6 +285,60 @@ impl Turn {
         Ok(!content.is_empty() || !reasoning.is_empty() || !calls.is_empty())
     }
 
+    fn finalize_metrics(
+        &mut self,
+        protocol: Protocol,
+        stream_duration: Option<Duration>,
+        stream_samples: usize,
+    ) {
+        self.metrics = TurnMetrics::from_usage(&self.usage, protocol);
+        let output_tokens = self.metrics.output_tokens;
+
+        let eval_duration_ms = self
+            .provider_timing
+            .eval_duration_ms
+            .filter(|milliseconds| milliseconds.is_finite() && *milliseconds > 0.0);
+        if let Some(rate) = self
+            .provider_timing
+            .native_tokens_per_second
+            .filter(|rate| rate.is_finite() && *rate > 0.0)
+        {
+            self.metrics.generation_tokens_per_second = Some(rate);
+            self.metrics.generation_speed_source = Some(GenerationSpeedSource::ProviderNative);
+            self.metrics.generation_duration_ms = eval_duration_ms.and_then(duration_ms_value);
+            return;
+        }
+        if let (Some(tokens), Some(milliseconds)) =
+            (self.provider_timing.eval_tokens, eval_duration_ms)
+        {
+            let rate = tokens as f64 * 1_000.0 / milliseconds;
+            if rate.is_finite() && rate > 0.0 {
+                self.metrics.generation_tokens_per_second = Some(rate);
+                self.metrics.generation_duration_ms = duration_ms_value(milliseconds);
+                self.metrics.generation_speed_source =
+                    Some(GenerationSpeedSource::ProviderEvalTiming);
+                return;
+            }
+        }
+        let (Some(tokens), Some(duration)) =
+            (output_tokens.filter(|tokens| *tokens > 0), stream_duration)
+        else {
+            return;
+        };
+        if stream_samples < 2 || duration < Duration::from_millis(10) {
+            return;
+        }
+        let seconds = duration.as_secs_f64();
+        let rate = tokens as f64 / seconds;
+        if rate.is_finite() && rate > 0.0 {
+            self.metrics.generation_tokens_per_second = Some(rate);
+            self.metrics.generation_duration_ms =
+                Some(duration.as_millis().min(u64::MAX as u128) as u64);
+            self.metrics.generation_speed_source = Some(GenerationSpeedSource::StreamEstimate);
+            self.metrics.generation_speed_approximate = true;
+        }
+    }
+
     fn validate(&self, done: bool) -> Result<()> {
         ensure!(done, "model stream ended without a terminal event");
         let finish = self.finish.as_deref().unwrap_or("");
@@ -217,6 +359,20 @@ impl Turn {
         }
         Ok(())
     }
+}
+
+fn positive_number(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .filter(|number| number.is_finite() && *number > 0.0)
+}
+
+fn duration_ms_value(milliseconds: f64) -> Option<u64> {
+    if !milliseconds.is_finite() || milliseconds <= 0.0 || milliseconds > u64::MAX as f64 {
+        return None;
+    }
+    let duration = milliseconds.round() as u64;
+    (duration > 0).then_some(duration)
 }
 
 #[derive(Default)]
@@ -332,14 +488,7 @@ impl Model {
     }
 
     pub async fn available(&self) -> Result<Vec<String>> {
-        let mut url = self.endpoint.clone();
-        let suffix = format!("/{}", self.protocol.route());
-        let path = url
-            .path()
-            .strip_suffix(&suffix)
-            .context("invalid model path")?
-            .to_owned();
-        url.set_path(&format!("{path}/models"));
+        let url = self.models_url()?;
         let request = self.auth(self.client.get(url).timeout(Duration::from_secs(8)));
         let response = checked_response(request.send().await.context("request model list")?)?;
         let body: Value = response.json().await?;
@@ -350,6 +499,45 @@ impl Model {
             .iter()
             .filter_map(|item| item["id"].as_str().map(str::to_owned))
             .collect())
+    }
+
+    /// Best-effort provider-supplied context capacity for this exact model.
+    pub async fn advertised_context_capacity(&self) -> Result<Option<u64>> {
+        let request = self.auth(
+            self.client
+                .get(self.models_url()?)
+                .timeout(MODEL_DISCOVERY_TIMEOUT),
+        );
+        let response = checked_response(request.send().await.context("request model capacity")?)?;
+        ensure!(
+            response
+                .content_length()
+                .is_none_or(|length| length <= MAX_MODEL_LIST_BYTES as u64),
+            "provider model list exceeds the size limit"
+        );
+        let mut body = Vec::new();
+        let mut chunks = response.bytes_stream();
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk?;
+            ensure!(
+                body.len().saturating_add(chunk.len()) <= MAX_MODEL_LIST_BYTES,
+                "provider model list exceeds the size limit"
+            );
+            body.extend_from_slice(&chunk);
+        }
+        Ok(parse_context_capacity(&body, &self.name))
+    }
+
+    fn models_url(&self) -> Result<Url> {
+        let mut url = self.endpoint.clone();
+        let suffix = format!("/{}", self.protocol.route());
+        let path = url
+            .path()
+            .strip_suffix(&suffix)
+            .context("invalid model path")?
+            .to_owned();
+        url.set_path(&format!("{path}/models"));
+        Ok(url)
     }
 
     pub async fn complete(
@@ -381,6 +569,8 @@ impl Model {
         let mut mapper = StreamMapper::new(self.protocol);
         let mut turn = Turn::default();
         let mut first = true;
+        let mut generation_started = None;
+        let mut generation_delta_count = 0;
         let mut done = false;
         'stream: while let Some(chunk) = incoming.next().await {
             for event in sse.push(&chunk.context("read model stream")?)? {
@@ -391,11 +581,18 @@ impl Model {
                 let provider_event: Value =
                     serde_json::from_slice(&event).context("decode SSE event")?;
                 let mapped = mapper.map(provider_event)?;
+                let generation_delta = mapped.generation_delta;
                 for chunk in mapped.chunks {
                     if let Some(text) = chunk["choices"][0]["delta"]["content"].as_str() {
                         on_text(text);
                     }
                     let activity = turn.accept(chunk)?;
+                    if generation_delta && activity {
+                        generation_delta_count += 1;
+                        if generation_started.is_none() {
+                            generation_started = Some(Instant::now());
+                        }
+                    }
                     if first && activity {
                         trace.record("first_delta", json!({"turn":turn_id}))?;
                         first = false;
@@ -423,6 +620,14 @@ impl Model {
                 "model endpoint returned an unexpected model"
             );
         }
+        turn.finalize_metrics(
+            self.protocol,
+            generation_started.map(|started: Instant| started.elapsed()),
+            generation_delta_count,
+        );
+        let mut metrics = serde_json::to_value(&turn.metrics)?;
+        metrics["turn"] = json!(turn_id);
+        trace.record("turn_metrics", metrics)?;
         if let Some(items) = mapper.provider_items()? {
             ensure!(
                 serde_json::to_vec(&items)?.len() <= MAX_PROVIDER_STATE_BYTES,
@@ -452,9 +657,156 @@ impl Model {
     }
 }
 
+fn parse_context_capacity(body: &[u8], model: &str) -> Option<u64> {
+    let body: Value = serde_json::from_slice(body).ok()?;
+    let entry = body["data"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["id"].as_str() == Some(model))?;
+    ["max_model_len", "context_length", "context_window"]
+        .iter()
+        .find_map(|field| {
+            entry
+                .get(*field)
+                .and_then(Value::as_u64)
+                .filter(|capacity| *capacity > 0)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn usage_turn(input: Option<u64>, output: Option<u64>) -> Turn {
+        let mut turn = Turn::default();
+        let mut usage = json!({});
+        if let Some(input) = input {
+            usage["prompt_tokens"] = json!(input);
+        }
+        if let Some(output) = output {
+            usage["completion_tokens"] = json!(output);
+        }
+        turn.accept(json!({"usage":usage,"choices":[]})).unwrap();
+        turn
+    }
+
+    #[test]
+    fn turn_metrics_use_only_current_provider_usage_and_native_rate() {
+        let mut turn = usage_turn(Some(12), Some(7));
+        turn.accept(json!({
+            "provider_metrics":{
+                "tokens_per_second":35.0,
+                "eval_tokens":7,
+                "eval_duration_ms":200.0
+            },
+            "choices":[]
+        }))
+        .unwrap();
+
+        turn.finalize_metrics(Protocol::ChatCompletions, Some(Duration::from_secs(3)), 1);
+
+        assert_eq!(turn.metrics.input_tokens, Some(12));
+        assert_eq!(turn.metrics.output_tokens, Some(7));
+        assert_eq!(turn.metrics.context_tokens, Some(19));
+        assert_eq!(turn.metrics.generation_tokens_per_second, Some(35.0));
+        assert_eq!(turn.metrics.generation_duration_ms, Some(200));
+        assert_eq!(
+            turn.metrics.generation_speed_source,
+            Some(GenerationSpeedSource::ProviderNative)
+        );
+        assert!(!turn.metrics.generation_speed_approximate);
+
+        let mut next = usage_turn(Some(2), Some(3));
+        next.finalize_metrics(Protocol::ChatCompletions, None, 0);
+        assert_eq!(next.metrics.context_tokens, Some(5));
+    }
+
+    #[test]
+    fn context_usage_adds_anthropic_cache_once_without_changing_openai_semantics() {
+        let usage = json!({
+            "prompt_tokens":10,
+            "completion_tokens":4,
+            "total_tokens":14,
+            "prompt_tokens_details":{"cached_tokens":7,"cache_creation_tokens":3}
+        });
+        let anthropic = TurnMetrics::from_usage(&usage, Protocol::AnthropicMessages);
+        assert_eq!(anthropic.input_tokens, Some(20));
+        assert_eq!(anthropic.context_tokens, Some(24));
+
+        let openai = TurnMetrics::from_usage(&usage, Protocol::OpenAiResponses);
+        assert_eq!(openai.input_tokens, Some(10));
+        assert_eq!(openai.context_tokens, Some(14));
+    }
+
+    #[test]
+    fn turn_metrics_fall_back_to_eval_timing_then_stream_estimate() {
+        let mut eval = usage_turn(Some(10), Some(8));
+        eval.accept(json!({
+            "provider_metrics":{"eval_tokens":8,"eval_duration_ms":400.0},
+            "choices":[]
+        }))
+        .unwrap();
+        eval.finalize_metrics(
+            Protocol::ChatCompletions,
+            Some(Duration::from_millis(50)),
+            1,
+        );
+        assert_eq!(eval.metrics.generation_tokens_per_second, Some(20.0));
+        assert_eq!(eval.metrics.generation_duration_ms, Some(400));
+        assert_eq!(
+            eval.metrics.generation_speed_source,
+            Some(GenerationSpeedSource::ProviderEvalTiming)
+        );
+        assert!(!eval.metrics.generation_speed_approximate);
+
+        let mut estimate = usage_turn(Some(10), Some(10));
+        estimate.finalize_metrics(Protocol::ChatCompletions, Some(Duration::from_secs(2)), 2);
+        assert_eq!(estimate.metrics.generation_tokens_per_second, Some(5.0));
+        assert_eq!(estimate.metrics.generation_duration_ms, Some(2_000));
+        assert_eq!(
+            estimate.metrics.generation_speed_source,
+            Some(GenerationSpeedSource::StreamEstimate)
+        );
+        assert!(estimate.metrics.generation_speed_approximate);
+
+        let mut one_delta = usage_turn(Some(10), Some(10));
+        one_delta.finalize_metrics(Protocol::ChatCompletions, Some(Duration::from_secs(2)), 1);
+        assert_eq!(one_delta.metrics.generation_tokens_per_second, None);
+        assert_eq!(one_delta.metrics.generation_speed_source, None);
+    }
+
+    #[test]
+    fn missing_zero_and_unmeasurable_rates_remain_unavailable() {
+        let mut zero_native = usage_turn(Some(4), Some(2));
+        zero_native
+            .accept(json!({
+                "provider_metrics":{"tokens_per_second":0.0,"eval_tokens":0,"eval_duration_ms":0.0},
+                "choices":[]
+            }))
+            .unwrap();
+        zero_native.finalize_metrics(Protocol::ChatCompletions, Some(Duration::from_millis(5)), 2);
+        assert_eq!(zero_native.metrics.generation_tokens_per_second, None);
+        assert_eq!(zero_native.metrics.generation_speed_source, None);
+        assert!(!zero_native.metrics.generation_speed_approximate);
+
+        let mut partial_usage = usage_turn(Some(4), None);
+        partial_usage.finalize_metrics(Protocol::ChatCompletions, Some(Duration::from_secs(1)), 2);
+        assert_eq!(partial_usage.metrics.input_tokens, Some(4));
+        assert_eq!(partial_usage.metrics.context_tokens, None);
+        assert_eq!(partial_usage.metrics.generation_tokens_per_second, None);
+    }
+
+    #[test]
+    fn turn_metrics_serde_defaults_legacy_fields_and_ignores_unknown_fields() {
+        let empty: TurnMetrics = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(empty, TurnMetrics::default());
+        let restored: TurnMetrics = serde_json::from_value(json!({
+            "context_tokens":17,
+            "future_metric":99
+        }))
+        .unwrap();
+        assert_eq!(restored.context_tokens, Some(17));
+    }
 
     #[test]
     fn tool_arguments_survive_split_sse_frames() {
@@ -486,5 +838,54 @@ mod tests {
             "choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"edit_file","arguments":"{"}}]},"finish_reason":"tool_calls"}]
         })).unwrap();
         assert!(turn.validate(true).is_err());
+    }
+
+    #[test]
+    fn model_capacity_requires_an_exact_advertised_model_match() {
+        let catalog = br#"{"data":[{"id":"qwen4-35b-a3b","max_model_len":409600},{"id":"qwen4-other","max_model_len":8192}]}"#;
+        assert_eq!(
+            parse_context_capacity(catalog, "qwen4-35b-a3b"),
+            Some(409600)
+        );
+        assert_eq!(parse_context_capacity(catalog, "qwen4-35b"), None);
+    }
+
+    #[test]
+    fn model_capacity_uses_explicit_context_fallbacks_only() {
+        assert_eq!(
+            parse_context_capacity(
+                br#"{"data":[{"id":"model-a","max_output_tokens":16384,"context_length":8192}]}"#,
+                "model-a"
+            ),
+            Some(8192)
+        );
+        assert_eq!(
+            parse_context_capacity(
+                br#"{"data":[{"id":"model-a","max_output_tokens":16384,"context_window":32768}]}"#,
+                "model-a"
+            ),
+            Some(32768)
+        );
+        assert_eq!(
+            parse_context_capacity(
+                br#"{"data":[{"id":"model-a","max_output_tokens":8192}]}"#,
+                "model-a"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_context_capacity(
+                br#"{"data":[{"id":"other-model","context_window":32768}]}"#,
+                "model-a"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_context_capacity(
+                br#"{"data":[{"id":"model-a","max_model_len":0}]}"#,
+                "model-a"
+            ),
+            None
+        );
     }
 }

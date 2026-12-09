@@ -940,6 +940,8 @@ fn resumed_run_spawns_budgeted_writer_and_holds_its_unmerged_worktree() {
         .arg(baseline["id"].as_str().unwrap())
         .args([
             "--exec",
+            "--team",
+            "default",
             "--allow-edits",
             "--allow-unmerged",
             "--max-budget",

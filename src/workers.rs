@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::Stdio;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::Digest;
@@ -117,6 +117,9 @@ pub struct Pool {
     scope_prefix: String,
     local_prefix: String,
     completed: BTreeMap<String, WorkerBranch>,
+    activated: bool,
+    activation_allowed: bool,
+    explicit_delegation: bool,
 }
 
 #[derive(Deserialize)]
@@ -128,6 +131,20 @@ struct Spawn {
     tier: Option<ModelTier>,
     #[serde(default)]
     effort: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Activation {
+    reason: String,
+    assignments: Vec<Assignment>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Assignment {
+    role: String,
+    task: String,
 }
 
 #[derive(Deserialize)]
@@ -150,7 +167,10 @@ struct ReadTeamMessages {
 }
 
 impl Pool {
-    pub fn new(plan: Plan, options: Options, run_id: &str) -> Self {
+    pub fn new(plan: Plan, options: Options, run_id: &str, prompt: &str) -> Self {
+        let activated = options.delegation_mode == crate::agent::DelegationMode::Team;
+        let explicit_delegation = explicitly_requests_delegation(prompt, &plan.roles);
+        let activation_allowed = !forbids_delegation(prompt, explicit_delegation);
         let mailbox_run_id = options
             .team_run_id
             .clone()
@@ -169,13 +189,19 @@ impl Pool {
             scope_prefix: scope_prefix.clone(),
             local_prefix: format!("{scope_prefix}{run_hash}-"),
             completed: BTreeMap::new(),
+            activated,
+            activation_allowed,
+            explicit_delegation,
         }
     }
 
     /// Reports only worker branches with actual unmerged commits, dirty
     /// files, or untracked files. The scope prefix includes nested workers.
     pub fn unmerged(&self) -> Result<Vec<WorkerBranch>> {
-        if !self.can_spawn_writer() || self.plan.roles.iter().all(|role| role.read_only) {
+        if !self.activated
+            || !self.can_spawn_writer()
+            || self.plan.roles.iter().all(|role| role.read_only)
+        {
             return Ok(Vec::new());
         }
         let prefix = if self.options.team_run_id.is_some() {
@@ -245,6 +271,31 @@ impl Pool {
     }
 
     pub fn schemas(&self) -> Vec<Value> {
+        if self.options.delegation_mode == crate::agent::DelegationMode::Single {
+            return Vec::new();
+        }
+        if self.options.delegation_mode == crate::agent::DelegationMode::SoloFirst
+            && !self.activated
+        {
+            let mut schemas = Vec::new();
+            let min = if self.explicit_delegation { 1 } else { 2 };
+            let max = self.plan.max_concurrent.min(self.plan.roles.len());
+            if self.activation_allowed && min <= max {
+                let roles = self
+                    .plan
+                    .roles
+                    .iter()
+                    .map(|role| role.slug.as_str())
+                    .collect::<Vec<_>>();
+                schemas.push(json!({"type":"function","function":{"name":"activate_team",
+                    "description":"Only for distinct, independently useful assignments or when the user explicitly asks for delegation. Explain the concrete benefit and assign bounded tasks to direct reports. Simple tasks and requests to test the team stay solo.",
+                    "parameters":{"type":"object","properties":{"reason":{"type":"string"},"assignments":{"type":"array","items":{"type":"object","properties":{"role":{"type":"string","enum":roles},"task":{"type":"string","maxLength":16384}},"required":["role","task"],"additionalProperties":false},"minItems":min,"maxItems":max}},"required":["reason","assignments"],"additionalProperties":false}}}));
+            }
+            if self.options.team_run_id.is_some() {
+                self.add_message_schemas(&mut schemas);
+            }
+            return schemas;
+        }
         let roles = self
             .plan
             .roles
@@ -252,7 +303,7 @@ impl Pool {
             .map(|role| &role.slug)
             .collect::<Vec<_>>();
         let mut schemas = Vec::new();
-        if !roles.is_empty() {
+        if !roles.is_empty() && self.options.delegation_mode == crate::agent::DelegationMode::Team {
             schemas.extend([
                 json!({"type":"function","function":{"name":"spawn_report",
                 "description":"Start a bounded independent report when it saves work.",
@@ -262,6 +313,19 @@ impl Pool {
                 "parameters":{"type":"object","properties":{"report":{"type":"string"}},"required":["report"]}}}),
             ]);
         }
+        if !roles.is_empty()
+            && self.options.delegation_mode == crate::agent::DelegationMode::SoloFirst
+            && self.activated
+        {
+            schemas.push(json!({"type":"function","function":{"name":"wait_report",
+                "description":"Wait for the result from an assigned report.",
+                "parameters":{"type":"object","properties":{"report":{"type":"string"}},"required":["report"],"additionalProperties":false}}}));
+        }
+        self.add_message_schemas(&mut schemas);
+        schemas
+    }
+
+    fn add_message_schemas(&self, schemas: &mut Vec<Value>) {
         let team = crate::team::Team {
             roles: self.plan.roster.clone(),
         };
@@ -280,16 +344,13 @@ impl Pool {
             .map(|role| role.slug.as_str())
             .collect();
         if !recipients.is_empty() {
-            schemas.extend([
-                json!({"type":"function","function":{"name":"send_team_message",
-                    "description":"Send a durable note to a related team role. Unrelated peer roles require --allow-peer-messages.",
-                    "parameters":{"type":"object","properties":{"to":{"type":"string","enum":recipients},"text":{"type":"string","maxLength":8000}},"required":["to","text"]}}}),
-                json!({"type":"function","function":{"name":"read_team_messages",
-                    "description":"Read durable messages addressed to your role in this session. Messages are not injected automatically.",
-                    "parameters":{"type":"object","properties":{"after":{"type":"integer","minimum":0}}}}}),
-            ]);
+            schemas.push(json!({"type":"function","function":{"name":"send_team_message",
+                "description":"Send a note to a related team role. Messaging an unrelated role requires peer messaging.",
+                "parameters":{"type":"object","properties":{"to":{"type":"string","enum":recipients},"text":{"type":"string","maxLength":8000}},"required":["to","text"]}}}));
         }
-        schemas
+        if self.options.team_run_id.is_some() || !recipients.is_empty() {
+            schemas.push(read_team_messages_schema());
+        }
     }
 
     pub fn pending(&self) -> Vec<&str> {
@@ -307,12 +368,95 @@ impl Pool {
 
     pub async fn execute(&mut self, tool: &str, arguments: &str) -> Result<Value> {
         match tool {
+            "activate_team" => self.activate(serde_json::from_str(arguments)?),
             "spawn_report" => self.spawn(serde_json::from_str(arguments)?),
             "wait_report" => self.wait(serde_json::from_str(arguments)?).await,
             "send_team_message" => self.send_team_message(serde_json::from_str(arguments)?),
             "read_team_messages" => self.read_team_messages(serde_json::from_str(arguments)?),
             _ => anyhow::bail!("unsupported team tool"),
         }
+    }
+
+    fn activate(&mut self, activation: Activation) -> Result<Value> {
+        ensure!(
+            self.options.delegation_mode == crate::agent::DelegationMode::SoloFirst,
+            "team activation is only available in solo-first mode"
+        );
+        ensure!(self.activation_allowed, "the request forbids delegation");
+        ensure!(!self.activated, "the team is already active");
+        ensure!(
+            !activation.reason.trim().is_empty() && activation.reason.len() <= 2_000,
+            "explain the concrete benefit of delegation"
+        );
+        let assignment_limit = self.plan.max_concurrent.min(self.plan.roles.len());
+        ensure!(
+            !activation.assignments.is_empty() && activation.assignments.len() <= assignment_limit,
+            "assign between one and {assignment_limit} direct reports"
+        );
+        ensure!(
+            self.explicit_delegation || activation.assignments.len() >= 2,
+            "solo-first activation requires multiple independent assignments"
+        );
+
+        let mut roles = BTreeSet::new();
+        let mut tasks = BTreeSet::new();
+        for assignment in &activation.assignments {
+            ensure!(
+                self.plan
+                    .roles
+                    .iter()
+                    .any(|role| role.slug == assignment.role),
+                "{} is not a direct report",
+                assignment.role
+            );
+            ensure!(
+                roles.insert(assignment.role.clone()),
+                "assign each direct report once"
+            );
+            let task = assignment.task.trim();
+            ensure!(
+                !task.is_empty() && task.len() <= 16 * 1024,
+                "provide a bounded task for {}",
+                assignment.role
+            );
+            ensure!(
+                tasks.insert(task.to_lowercase()),
+                "assign distinct tasks to each direct report"
+            );
+        }
+
+        // The structured assignments are the entire authorization envelope:
+        // start exactly these tasks and do not expose an open-ended spawn tool.
+        self.activated = true;
+        let mut started = Vec::with_capacity(activation.assignments.len());
+        let mut failures = Vec::new();
+        for assignment in activation.assignments {
+            match self.spawn_inner(
+                Spawn {
+                    role: assignment.role,
+                    task: assignment.task,
+                    tier: None,
+                    effort: None,
+                },
+                true,
+            ) {
+                Ok(report) => started.push(report),
+                Err(error) => failures.push(format!("{error:#}")),
+            }
+        }
+        if started.is_empty() {
+            self.activated = false;
+            bail!(
+                "could not start any assigned report: {}",
+                failures.join("; ")
+            );
+        }
+        Ok(json!({
+            "activated": true,
+            "reason": activation.reason,
+            "started": started,
+            "failures": failures,
+        }))
     }
 
     fn mailbox(&self) -> Result<crate::team::Mailbox> {
@@ -341,14 +485,41 @@ impl Pool {
         )
     }
 
+    pub fn next_unread(&self) -> Result<Option<u64>> {
+        // A solo turn has no participating peer. Keep its completion path free of mailbox I/O.
+        if self.assigned.is_empty() && self.options.team_run_id.is_none() {
+            return Ok(None);
+        }
+        Ok(self
+            .mailbox()?
+            .inbox(&self.plan.lead_slug, self.read_cursor)?
+            .messages
+            .first()
+            .map(|message| message.sequence))
+    }
+
     fn read_team_messages(&mut self, args: ReadTeamMessages) -> Result<Value> {
         let after = args.after.unwrap_or(self.read_cursor);
         let inbox = self.mailbox()?.inbox(&self.plan.lead_slug, after)?;
-        self.read_cursor = inbox.cursor;
+        // A lookup starting beyond the unread page cannot acknowledge the skipped notes.
+        if after <= self.read_cursor {
+            self.read_cursor = self.read_cursor.max(inbox.cursor);
+        }
         Ok(serde_json::to_value(inbox)?)
     }
 
     fn spawn(&mut self, args: Spawn) -> Result<Value> {
+        self.spawn_inner(args, false)
+    }
+
+    fn spawn_inner(&mut self, args: Spawn, accepted_assignment: bool) -> Result<Value> {
+        ensure!(
+            self.options.delegation_mode == crate::agent::DelegationMode::Team
+                || (accepted_assignment
+                    && self.options.delegation_mode == crate::agent::DelegationMode::SoloFirst
+                    && self.activated),
+            "solo-first assignments must be started by activate_team"
+        );
         ensure!(
             self.reports.len() < self.plan.max_concurrent,
             "configured concurrent report limit reached"
@@ -367,6 +538,11 @@ impl Pool {
             .iter()
             .find(|role| role.slug == args.role)
             .context("role is not a direct report")?;
+        ensure!(
+            !self.assigned.contains(&role.slug),
+            "{} has already been assigned",
+            role.slug
+        );
         let role_slug = role.slug.clone();
         let mut options = self.options.clone();
         // Child processes are headless; only their inherited noninteractive
@@ -534,6 +710,9 @@ impl Pool {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        if let Some(connection_id) = &options.connection_id {
+            command.arg("--worker-connection").arg(connection_id);
+        }
         if model_auto {
             command.arg("--worker-auto-model");
         }
@@ -569,7 +748,7 @@ impl Pool {
                         .get_name(),
                 );
             }
-            if !self.options.check.is_empty() {
+            if !self.options.check.is_empty() && self.options.check_is_explicit {
                 command
                     .arg("--check")
                     .arg(serde_json::to_string(&self.options.check)?);
@@ -699,10 +878,285 @@ fn short_hash(value: &str) -> String {
     format!("{:x}", sha2::Sha256::digest(value.as_bytes()))[..16].to_string()
 }
 
+fn read_team_messages_schema() -> Value {
+    json!({"type":"function","function":{"name":"read_team_messages",
+        "description":"Read durable messages addressed to your role in this session. Messages are not injected automatically.",
+        "parameters":{"type":"object","properties":{"after":{"type":"integer","minimum":0}}}}})
+}
+
+fn forbids_delegation(prompt: &str, explicit_delegation: bool) -> bool {
+    let prompt = prompt.to_lowercase().replace('’', "'");
+    [
+        "no agents",
+        "no subagents",
+        "without a team",
+        "without helpers",
+        "without subagents",
+        "don't use a team",
+        "don't use the team",
+        "do not use a team",
+        "do not use the team",
+        "work alone",
+        "without agents",
+        "don't use agents",
+        "do not use agents",
+        "don't use an agent",
+        "do not use an agent",
+        "don't use subagents",
+        "do not use subagents",
+        "dont use agents",
+        "no workers",
+        "without workers",
+        "don't delegate",
+        "do not delegate",
+        "dont delegate",
+        "stay solo",
+        "solo only",
+    ]
+    .iter()
+    .any(|phrase| prompt.contains(phrase))
+        || (prompt.contains("test")
+            && (prompt.contains("agent team")
+                || prompt.contains("team behavior")
+                || prompt.contains("team behaviour"))
+            && !explicit_delegation)
+}
+
+fn explicitly_requests_delegation(prompt: &str, roles: &[Role]) -> bool {
+    let prompt = prompt.to_lowercase().replace('’', "'");
+    [
+        "delegate ",
+        "delegating ",
+        "use agents",
+        "use an agent",
+        "use a team",
+        "use a subagent",
+        "use subagents",
+        "use the agent team",
+        "have agents",
+        "use workers",
+        "use the team",
+        "ask the reviewer",
+        "ask reviewer",
+        "have the reviewer",
+        "assign the reviewer",
+        "ask an agent",
+        "ask a worker",
+        "have an agent",
+        "have a worker",
+        "parallelize ",
+        "parallelise ",
+        "split this among",
+        "split the work among",
+    ]
+    .iter()
+    .any(|phrase| prompt.contains(phrase))
+        || roles.iter().any(|role| {
+            let name = role.name.to_lowercase();
+            let slug = role.slug.replace(['-', '_'], " ").to_lowercase();
+            [
+                format!("ask {name}"),
+                format!("ask the {name}"),
+                format!("ask {slug}"),
+                format!("ask the {slug}"),
+                format!("have {name}"),
+                format!("have the {name}"),
+                format!("have {slug}"),
+                format!("have the {slug}"),
+                format!("assign {name}"),
+                format!("assign the {name}"),
+                format!("assign {slug}"),
+                format!("assign the {slug}"),
+                format!("delegate to {name}"),
+                format!("delegate to {slug}"),
+                format!("use {name}"),
+                format!("use the {name}"),
+                format!("use {slug}"),
+                format!("use the {slug}"),
+            ]
+            .iter()
+            .any(|phrase| prompt.contains(phrase))
+        })
+}
+
 impl Drop for Pool {
     fn drop(&mut self) {
         for report in self.reports.values() {
             report.task.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod inbox_checks {
+    use super::*;
+
+    #[test]
+    fn finishing_a_team_task_requires_delivery_of_the_entire_unread_page() {
+        let data = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let app = crate::app::App::open(Some(data.path().join("state"))).unwrap();
+        let project = app.projects.add(repo.path(), None).unwrap();
+        let mut lead = Role::new("lead", "Lead");
+        lead.reports_to = None;
+        let chart = Team { roles: vec![lead] };
+        let plan = Plan::from_team(app.data_dir.clone(), &project, &chart, None, 0).unwrap();
+        let mut pool = Pool::new(
+            plan,
+            app.options(project.path.clone()),
+            "root-session",
+            "Review the change",
+        );
+        let inbox = pool.mailbox().unwrap();
+        inbox.send("review", "lead", "The check failed.").unwrap();
+        assert_eq!(pool.next_unread().unwrap(), None);
+        pool.assigned.insert("review".into());
+        let unread = pool.next_unread().unwrap().unwrap();
+        pool.read_team_messages(ReadTeamMessages {
+            after: Some(unread),
+        })
+        .unwrap();
+        assert_eq!(pool.next_unread().unwrap(), Some(unread));
+        let delivered = pool
+            .read_team_messages(ReadTeamMessages::default())
+            .unwrap();
+        assert_eq!(delivered["messages"][0]["text"], "The check failed.");
+        assert_eq!(pool.next_unread().unwrap(), None);
+    }
+}
+
+#[cfg(test)]
+mod solo_first_tests {
+    use super::*;
+
+    fn pool(
+        prompt: &str,
+        mode: crate::agent::DelegationMode,
+    ) -> (tempfile::TempDir, tempfile::TempDir, Pool) {
+        let data = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let app = crate::app::App::open(Some(data.path().join("state"))).unwrap();
+        let project = app.projects.add(repo.path(), None).unwrap();
+        let mut lead = Role::new("assistant", "Assistant");
+        lead.reports_to = None;
+        let mut reviewer = Role::new("reviewer", "Reviewer");
+        reviewer.reports_to = Some("assistant".into());
+        let mut writer = Role::new("writer", "Writer");
+        writer.reports_to = Some("assistant".into());
+        let plan = Plan::from_team(
+            data.path().into(),
+            &project,
+            &Team {
+                roles: vec![lead, reviewer, writer],
+            },
+            None,
+            0,
+        )
+        .unwrap();
+        let mut options = app.options(project.path);
+        options.delegation_mode = mode;
+        let pool = Pool::new(plan, options, "solo-first-root", prompt);
+        (data, repo, pool)
+    }
+
+    #[test]
+    fn solo_first_exposes_only_the_structured_activation_gate() {
+        let (_data, _repo, pool) = pool(
+            "Review the new API and test coverage as independent findings.",
+            crate::agent::DelegationMode::SoloFirst,
+        );
+        let names = pool
+            .schemas()
+            .into_iter()
+            .map(|schema| schema["function"]["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["activate_team"]);
+    }
+
+    #[test]
+    fn simple_team_tests_and_no_agent_requests_do_not_offer_activation() {
+        for prompt in ["test the agent team", "no agents, please"] {
+            let (_data, _repo, pool) = pool(prompt, crate::agent::DelegationMode::SoloFirst);
+            assert!(
+                pool.schemas().is_empty(),
+                "unexpected delegation tool for {prompt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn forced_team_keeps_the_legacy_direct_spawn_tools_and_single_hides_them() {
+        let (_data, _repo, forced) =
+            pool("Summarize the change.", crate::agent::DelegationMode::Team);
+        let names = forced
+            .schemas()
+            .into_iter()
+            .map(|schema| schema["function"]["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"spawn_report".into()));
+
+        let (_data, _repo, single) = pool(
+            "Summarize the change.",
+            crate::agent::DelegationMode::Single,
+        );
+        assert!(single.schemas().is_empty());
+    }
+
+    #[test]
+    fn report_with_no_direct_reports_keeps_its_mailbox_reader() {
+        let data = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let app = crate::app::App::open(Some(data.path().join("state"))).unwrap();
+        let project = app.projects.add(repo.path(), None).unwrap();
+        let mut lead = Role::new("assistant", "Assistant");
+        lead.reports_to = None;
+        let mut reviewer = Role::new("reviewer", "Reviewer");
+        reviewer.reports_to = Some("assistant".into());
+        let plan = Plan::from_team(
+            data.path().into(),
+            &project,
+            &Team {
+                roles: vec![lead, reviewer],
+            },
+            Some("reviewer"),
+            1,
+        )
+        .unwrap();
+        assert!(plan.roles.is_empty());
+        let mut options = app.options(project.path);
+        options.team_run_id = Some("active-root".into());
+        let pool = Pool::new(plan, options, "review-worker", "review the assigned file");
+        let names = pool
+            .schemas()
+            .into_iter()
+            .map(|schema| schema["function"]["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["send_team_message", "read_team_messages"]);
+    }
+
+    #[tokio::test]
+    async fn solo_first_rejects_open_spawn_and_single_assignment_activation() {
+        let (_data, _repo, mut pool) = pool(
+            "Update the parser.",
+            crate::agent::DelegationMode::SoloFirst,
+        );
+        assert!(
+            pool.execute(
+                "spawn_report",
+                r#"{"role":"writer","task":"write a helper"}"#
+            )
+            .await
+            .is_err()
+        );
+        let activation = Activation {
+            reason: "The lead should keep control of this simple change.".into(),
+            assignments: vec![Assignment {
+                role: "writer".into(),
+                task: "Update one parser branch.".into(),
+            }],
+        };
+        assert!(pool.activate(activation).is_err());
+        assert!(pool.assigned.is_empty());
+        assert!(pool.pending().is_empty());
     }
 }

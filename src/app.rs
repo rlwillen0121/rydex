@@ -131,6 +131,7 @@ impl App {
             connection_id: None,
             data_dir: Some(self.data_dir.clone()),
             team: None,
+            delegation_mode: Default::default(),
             role_slug: None,
             team_run_id: None,
             allow_peer_messages: false,
@@ -155,6 +156,9 @@ impl App {
             allow_edits: false,
             write_scope: None,
             check: Vec::new(),
+            check_is_explicit: false,
+            check_override: false,
+            check_approved_for_attempt: false,
             max_turns: self.settings.max_turns,
             seconds: self.settings.seconds,
             completion_budget: self.settings.completion_budget,
@@ -209,7 +213,16 @@ impl App {
         Ok(messages)
     }
 
-    pub fn options_for_run(&self, run: &RunRecord) -> Options {
+    pub fn options_for_run(&self, run: &RunRecord) -> Result<Options> {
+        self.options_for_run_inner(run, true)
+    }
+
+    /// Build options for a saved session when a command-line `--check` will replace its saved argv.
+    pub fn options_for_run_with_check_override(&self, run: &RunRecord) -> Result<Options> {
+        self.options_for_run_inner(run, false)
+    }
+
+    fn options_for_run_inner(&self, run: &RunRecord, restore_check: bool) -> Result<Options> {
         let mut options = self.options(run.project.clone());
         options.base_url = run.endpoint.clone();
         options.model = run.model.clone();
@@ -217,8 +230,15 @@ impl App {
         options.explicit_model = true;
         options.explicit_effort = true;
         options.protocol = run.protocol;
+        options.role_slug.clone_from(&run.role);
+        options.team_run_id.clone_from(&run.team_run_id);
         options.resumed_from = Some(run.id.clone());
         options.write_scope.clone_from(&run.write_scope);
+        if restore_check {
+            let (check, explicit) = self.runs.load_check(&run.id)?;
+            options.check = check;
+            options.check_is_explicit = explicit;
+        }
         options.key_env.clone_from(&run.key_env);
         options.connection_id.clone_from(&run.connection_id);
         if let Some(route) = &run.continuation {
@@ -229,7 +249,7 @@ impl App {
             options.key_env.clone_from(&route.key_env);
             options.connection_id.clone_from(&route.connection_id);
         }
-        options
+        Ok(options)
     }
 
     pub fn use_connection(
@@ -275,12 +295,9 @@ impl App {
             )?;
             options.instructions = plan.lead_instructions.clone();
             options.role_slug = Some(plan.lead_slug.clone());
-            if !plan.roles.is_empty()
-                || options.team_run_id.is_some()
-                || options.allow_peer_messages
-            {
-                options.team = Some(plan);
-            }
+            // Retain the active role even when it has no direct reports. The
+            // role still controls permissions and saved-session identity.
+            options.team = Some(plan);
         }
         Ok(())
     }
@@ -433,6 +450,14 @@ impl App {
             };
             options.permissions = Some(permissions);
         }
+        if options.check.is_empty()
+            && let Some(parent) = &options.resumed_from
+        {
+            let (check, explicit) = self.runs.load_check(parent)?;
+            options.check = check;
+            options.check_is_explicit = explicit;
+        }
+        options.configure_default_check();
         let agent = Agent::new(options.clone())?;
         ensure!(
             !self.data_dir.starts_with(agent.workspace()),
@@ -489,6 +514,10 @@ impl App {
             && options.team_run_id.is_none()
             && options.project_scope.is_some();
         let (mut record, _owner) = self.runs.start(record)?;
+        if !options.check.is_empty() {
+            self.runs
+                .save_check(&record.id, &options.check, options.check_is_explicit)?;
+        }
         let trace = self.runs.trace_path(&record.id)?;
         if !history.is_empty() {
             state::write(
@@ -658,6 +687,77 @@ pub fn parse_check(check: Option<&str>) -> Result<Vec<String>> {
 #[cfg(test)]
 mod brand_tests {
     use super::*;
+
+    #[test]
+    fn saved_check_overrides_the_rust_default_and_legacy_rust_sessions_recover() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("Cargo.toml"), "[package]\n").unwrap();
+        let app = App::open(Some(data.path().join("state"))).unwrap();
+
+        let pending = RunRecord::pending(
+            workspace.path(),
+            "implement and verify the change",
+            "test-model",
+            "http://localhost:1234",
+            "low",
+        );
+        let (mut saved, owner) = app.runs.start(pending).unwrap();
+        app.runs
+            .save_check(&saved.id, &["cargo".into(), "check".into()], true)
+            .unwrap();
+        saved.status = RunStatus::Completed;
+        app.runs.save(&saved).unwrap();
+        drop(owner);
+
+        let resumed = app.options_for_run(&saved).unwrap();
+        assert_eq!(resumed.check, ["cargo", "check"]);
+        assert!(resumed.check_is_explicit);
+
+        let legacy_pending = RunRecord::pending(
+            workspace.path(),
+            "continue the old Rust session",
+            "test-model",
+            "http://localhost:1234",
+            "low",
+        );
+        let (mut legacy, _legacy_owner) = app.runs.start(legacy_pending).unwrap();
+        legacy.status = RunStatus::Completed;
+        let mut options = app.options_for_run(&legacy).unwrap();
+        assert!(options.check.is_empty());
+        options.configure_default_check();
+        assert_eq!(options.check, ["cargo", "test"]);
+        assert!(!options.check_is_explicit);
+    }
+
+    #[test]
+    fn saved_worker_route_role_and_parent_survive_resume_options() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let app = App::open(Some(data.path().join("state"))).unwrap();
+        let mut pending = RunRecord::pending(
+            workspace.path(),
+            "inspect the implementation",
+            "worker-model",
+            "https://provider.example/v1",
+            "medium",
+        );
+        pending.role = Some("reviewer".into());
+        pending.team_run_id = Some("root-session".into());
+        pending.connection_id = Some("review-provider".into());
+        pending.key_env = Some("REVIEW_PROVIDER_KEY".into());
+        let (saved, owner) = app.runs.start(pending).unwrap();
+        drop(owner);
+
+        let resumed = app.options_for_run(&saved).unwrap();
+        assert_eq!(resumed.model, "worker-model");
+        assert_eq!(resumed.base_url, "https://provider.example/v1");
+        assert_eq!(resumed.effort, "medium");
+        assert_eq!(resumed.connection_id.as_deref(), Some("review-provider"));
+        assert_eq!(resumed.key_env.as_deref(), Some("REVIEW_PROVIDER_KEY"));
+        assert_eq!(resumed.role_slug.as_deref(), Some("reviewer"));
+        assert_eq!(resumed.team_run_id.as_deref(), Some("root-session"));
+    }
 
     #[test]
     fn default_state_uses_rydex_for_new_installations_and_reuses_existing_legacy_state() {

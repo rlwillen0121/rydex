@@ -1233,7 +1233,7 @@ async fn outputs_command(
                 None
             };
             let mut options = if let Some(run) = &previous {
-                app.options_for_run(run)
+                app.options_for_run(run)?
             } else {
                 let mut options = app.options(project.path.clone());
                 app.use_connection(&mut options, project.settings.connection.as_deref(), None)?;

@@ -21,15 +21,19 @@ use tokio::sync::{mpsc, oneshot};
 use crate::agent::{Event, Options, PlanStep};
 use crate::app::App;
 use crate::decisions::{Card, Reply};
-use crate::run_store::{Control, RunRecord, RunStatus};
+use crate::run_store::{Control, Outcome, RunRecord, RunStatus};
 use crate::theme::Theme;
 use crate::tui_view::{
     Entry, InfoContent, PanelView, ScrollLimit, TeamView, View, WORKSPACE_SHORTCUTS, draw,
     sanitize_terminal,
 };
 
+mod context_capacity;
+mod metrics;
 pub(crate) mod session_menu;
+mod sidebar;
 use session_menu::{MenuAction, SessionMenu};
+use sidebar::SidebarState;
 
 struct CommandSpec {
     command: &'static str,
@@ -112,6 +116,12 @@ const COMMANDS: &[CommandSpec] = &[
         aliases: &[],
     },
     CommandSpec {
+        command: "/sidebar",
+        usage: "/sidebar",
+        description: "Toggle the task sidebar (Ctrl+B; Shift+Tab to focus)",
+        aliases: &[],
+    },
+    CommandSpec {
         command: "/role",
         usage: "/role <name>",
         description: "Inspect a configured role",
@@ -181,6 +191,12 @@ const COMMANDS: &[CommandSpec] = &[
         command: "/effort",
         usage: "/effort",
         description: "Show the active model effort",
+        aliases: &[],
+    },
+    CommandSpec {
+        command: "/intro",
+        usage: "/intro",
+        description: "Replay the Rydex opening",
         aliases: &[],
     },
     CommandSpec {
@@ -355,6 +371,7 @@ struct TeamMenu {
     roles: Vec<crate::team::Role>,
     reports: Vec<RunRecord>,
     lead: String,
+    enabled: bool,
     selected: usize,
     scroll: u16,
     delegated: bool,
@@ -409,28 +426,34 @@ impl TeamMenu {
             roles,
             reports: Vec::new(),
             lead: lead.to_owned(),
+            enabled: options.delegation_mode == crate::agent::DelegationMode::Team,
             selected: 0,
             scroll: 0,
-            delegated: options
-                .team
-                .as_ref()
-                .is_some_and(|plan| !plan.roles.is_empty()),
+            delegated: false,
         };
         menu.refresh(app, attempt)?;
         Ok(menu)
     }
 
     fn refresh(&mut self, app: &App, attempt: Option<&str>) -> Result<()> {
+        let runs = match attempt.filter(|_| self.roles.len() > 1) {
+            Some(parent) => app.runs.reports_for(parent)?,
+            None => Vec::new(),
+        };
+        self.refresh_from_runs(&runs, attempt);
+        Ok(())
+    }
+
+    fn refresh_from_runs(&mut self, runs: &[RunRecord], attempt: Option<&str>) {
         self.reports = if let Some(attempt) = attempt.filter(|_| self.roles.len() > 1) {
-            app.runs
-                .list()?
-                .into_iter()
+            runs.iter()
                 .filter(|record| record.team_run_id.as_deref() == Some(attempt))
+                .cloned()
                 .collect()
         } else {
             Vec::new()
         };
-        Ok(())
+        self.delegated = self.enabled || !self.reports.is_empty();
     }
 
     fn report(&self, slug: &str) -> Option<&RunRecord> {
@@ -633,6 +656,11 @@ enum DisplayMode {
 
 struct Display {
     rows: Vec<(String, String)>,
+    activity_details: Vec<String>,
+    pending_blocked_tool_failures: usize,
+    active_team_roles: std::collections::BTreeSet<String>,
+    team_monitor: bool,
+    sidebar: SidebarState,
     plan: Vec<PlanStep>,
     composer: String,
     cursor: usize,
@@ -656,6 +684,7 @@ struct Display {
     drafts: BTreeMap<Option<String>, (String, usize)>,
     launcher_scope: Option<std::path::PathBuf>,
     mode: DisplayMode,
+    metrics: Option<crate::model::TurnMetrics>,
 }
 
 fn byte_offset_at_column(text: &str, start: usize, end: usize, column: usize) -> usize {
@@ -678,6 +707,11 @@ impl Display {
     fn new(previous: Option<&RunRecord>) -> Self {
         let mut display = Self {
             rows: Vec::new(),
+            activity_details: Vec::new(),
+            pending_blocked_tool_failures: 0,
+            active_team_roles: std::collections::BTreeSet::new(),
+            team_monitor: false,
+            sidebar: SidebarState::default(),
             plan: Vec::new(),
             composer: String::new(),
             cursor: 0,
@@ -705,6 +739,7 @@ impl Display {
             drafts: BTreeMap::new(),
             launcher_scope: None,
             mode: DisplayMode::Color,
+            metrics: None,
         };
         if let Some(run) = previous {
             display.push("you", run.prompt.clone());
@@ -712,7 +747,12 @@ impl Display {
                 display.push("assistant", answer.clone());
             }
             if let Some(error) = &run.error {
-                display.push("error", error.clone());
+                if run.outcome == Some(Outcome::Blocked) {
+                    display.push("blocked", blocked_notice(error));
+                    display.add_blocked_detail(error);
+                } else {
+                    display.push("error", error.clone());
+                }
             }
             if let Some(card) = &run.decision {
                 display.pending_decision = Some((run.id.clone(), card.clone()));
@@ -811,6 +851,17 @@ impl Display {
         }
     }
 
+    fn open_selected_sidebar_role(&mut self, app: &App, options: &Options) {
+        let selected = self.sidebar.focused_task_slug().map(str::to_owned);
+        self.sidebar.leave_focus();
+        self.open_team(app, options);
+        if let (Some(selected), Some(Panel::Team(menu))) = (selected, &mut self.panel)
+            && let Some(index) = menu.roles.iter().position(|role| role.slug == selected)
+        {
+            menu.selected = index;
+        }
+    }
+
     fn open_sessions(&mut self, app: &App, options: &Options) {
         match SessionMenu::load(app, &options.workspace, self.active_session_id.as_deref()) {
             Ok(menu) => self.panel = Some(Panel::Sessions(menu)),
@@ -895,15 +946,33 @@ impl Display {
             })
             .map(|(label, text)| format!("{label}  {text}"))
             .collect::<Vec<_>>();
+        lines.extend(self.activity_details.iter().cloned());
         if lines.is_empty() {
             lines.push("Tool calls and decisions appear here as the session progresses.".into());
         }
         lines.join("\n")
     }
 
+    fn add_blocked_detail(&mut self, error: &str) {
+        if !error.trim().is_empty() {
+            self.activity_details
+                .push(format!("Full blocked reason\n{error}"));
+        }
+    }
+
+    fn settle_blocked_tool_failures(&mut self, blocked: bool) {
+        let pending = std::mem::take(&mut self.pending_blocked_tool_failures);
+        if !blocked {
+            for _ in 0..pending {
+                self.push("tool", "mark_blocked failed");
+            }
+        }
+    }
+
     fn switch_to(&mut self, mut next: Self) {
         next.launcher_scope.clone_from(&self.launcher_scope);
         next.mode = self.mode;
+        next.sidebar.inherit_preference(&self.sidebar);
         next.drafts = std::mem::take(&mut self.drafts);
         if !self.composer.is_empty() {
             next.drafts.insert(
@@ -919,6 +988,11 @@ impl Display {
     }
 
     fn restore_transcript(&mut self, app: &App, current: &RunRecord, options: &Options) {
+        self.metrics = app.runs.trace_path(&current.id).ok().and_then(|path| {
+            crate::trace::latest_metrics(&path, current.protocol)
+                .ok()
+                .flatten()
+        });
         let mut attempts = vec![current.clone()];
         let mut seen = std::collections::HashSet::from([current.id.clone()]);
         while attempts.len() < 200 {
@@ -935,6 +1009,8 @@ impl Display {
             };
             attempts.push(run);
         }
+        self.plan = sidebar::restored_plan(app, current).unwrap_or_default();
+        self.sidebar.auto_open_for_plan(&self.plan);
         self.rows.retain(|(label, text)| match label.as_str() {
             "you" | "assistant" | "diff" => false,
             "error" => !attempts.iter().any(|run| {
@@ -942,8 +1018,16 @@ impl Display {
                     .as_deref()
                     .is_some_and(|error| is_attempt_error_row(text, error))
             }),
+            "blocked" => !attempts.iter().any(|run| {
+                run.outcome == Some(Outcome::Blocked)
+                    && run
+                        .error
+                        .as_deref()
+                        .is_some_and(|error| text.as_str() == blocked_notice(error))
+            }),
             _ => true,
         });
+        self.activity_details.clear();
         self.prompt_history.clear();
         let mut rows = Vec::new();
         for run in attempts.into_iter().rev() {
@@ -960,17 +1044,22 @@ impl Display {
                 rows.push(("assistant".to_owned(), answer));
             }
             if let Some(error) = run.error {
-                let current_failed_attempt =
-                    run.id == current.id && run.status == RunStatus::Failed;
-                rows.push((
-                    "error".to_owned(),
-                    failure_message(
-                        &error,
-                        options,
-                        current_failed_attempt,
-                        self.mode != DisplayMode::Inline,
-                    ),
-                ));
+                if run.outcome == Some(Outcome::Blocked) {
+                    rows.push(("blocked".to_owned(), blocked_notice(&error)));
+                    self.add_blocked_detail(&error);
+                } else {
+                    let current_failed_attempt =
+                        run.id == current.id && run.status == RunStatus::Failed;
+                    rows.push((
+                        "error".to_owned(),
+                        failure_message(
+                            &error,
+                            options,
+                            current_failed_attempt,
+                            self.mode != DisplayMode::Inline,
+                        ),
+                    ));
+                }
             }
         }
         self.rows.splice(..0, rows);
@@ -978,6 +1067,10 @@ impl Display {
 
     fn attempt_started(&mut self) {
         self.plan.clear();
+        self.pending_blocked_tool_failures = 0;
+        self.active_team_roles.clear();
+        self.team_monitor = false;
+        self.sidebar.clear_attempt();
         self.current_answer = None;
         self.status = "working".into();
         for (label, text) in &mut self.rows {
@@ -987,6 +1080,54 @@ impl Display {
                 text.truncate(index);
             }
         }
+    }
+
+    fn refresh_active_team_roles(&mut self, app: &App, options: &Options) -> Result<bool> {
+        let Some(attempt) = self.active_run_id.as_deref() else {
+            let changed = !self.active_team_roles.is_empty() || self.sidebar.has_tasks();
+            self.active_team_roles.clear();
+            self.sidebar.clear_attempt();
+            return Ok(changed);
+        };
+        if !self.sidebar.refresh_due(attempt, Instant::now()) {
+            return Ok(false);
+        }
+
+        let reports = app.runs.reports_for(attempt)?;
+        let roles = reports
+            .iter()
+            .filter_map(|run| run.role.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        let roles_changed = roles != self.active_team_roles;
+        self.active_team_roles = roles;
+
+        let role_definitions = if let Some(team) = &options.team {
+            team.roster.as_slice().to_vec()
+        } else if !reports.is_empty() {
+            project_roles(app, options)?
+        } else {
+            Vec::new()
+        };
+        let lead_slug = options
+            .team
+            .as_ref()
+            .map(|team| team.lead_slug.as_str())
+            .or(options.role_slug.as_deref());
+        let tasks_changed =
+            self.sidebar
+                .refresh_from_runs(&reports, attempt, &role_definitions, lead_slug);
+        if let Some(Panel::Team(menu)) = &mut self.panel {
+            menu.refresh_from_runs(&reports, Some(attempt));
+        }
+        Ok(roles_changed || tasks_changed)
+    }
+
+    fn toggle_sidebar(&mut self, app: &App, options: &Options) -> Result<()> {
+        self.sidebar.toggle();
+        if self.sidebar.visible() {
+            self.refresh_active_team_roles(app, options)?;
+        }
+        Ok(())
     }
 
     fn push(&mut self, label: &str, text: impl Into<String>) {
@@ -1231,6 +1372,7 @@ impl Display {
 
     fn apply(&mut self, event: Event) {
         match event {
+            Event::Metrics(metrics) => self.metrics = Some(metrics),
             Event::Text(text) => {
                 let index = if let Some(index) = self.current_answer {
                     index
@@ -1247,6 +1389,12 @@ impl Display {
             }
             Event::Tool { name, running, ok } => {
                 self.current_answer = None;
+                if !running && ok && matches!(name.as_str(), "activate_team" | "spawn_report") {
+                    self.team_monitor = true;
+                }
+                if !running && ok && name == "spawn_report" {
+                    self.sidebar.auto_open_for_delegation();
+                }
                 self.status = if running {
                     match name.as_str() {
                         "read_file" => "reading file".into(),
@@ -1261,14 +1409,21 @@ impl Display {
                     "working".into()
                 };
                 if !running {
-                    self.push(
-                        "tool",
-                        format!("{name} {}", if ok { "completed" } else { "failed" }),
-                    );
+                    if name == "mark_blocked" && !ok {
+                        self.pending_blocked_tool_failures += 1;
+                    } else {
+                        self.push(
+                            "tool",
+                            format!("{name} {}", if ok { "completed" } else { "failed" }),
+                        );
+                    }
                 }
             }
             Event::FilePatch(patch) => self.push("diff", patch),
-            Event::Plan(steps) => self.plan = steps,
+            Event::Plan(steps) => {
+                self.sidebar.auto_open_for_plan(&steps);
+                self.plan = steps;
+            }
             Event::Started { .. } => {}
             Event::Approval { .. } => {}
         }
@@ -1310,10 +1465,6 @@ fn failure_message(
             message.push_str("\nDelegated sessions cannot enable checks automatically.");
         } else if check_denied {
             message.push_str("\nCurrent permissions block check commands.");
-        } else if options.workspace.join("Cargo.toml").is_file() && !options.interactive {
-            message.push_str(
-                "\nFor Rust tests in inline mode, launch with: rydex tui --inline --check '[\"cargo\",\"test\"]'",
-            );
         } else if !options.workspace.join("Cargo.toml").is_file() {
             message.push_str(
                 "\nTo configure a check command, launch with --check '[\"command\",\"arg\"]'.",
@@ -1323,14 +1474,58 @@ fn failure_message(
     message
 }
 
+fn blocked_notice(error: &str) -> String {
+    format!(
+        "{}\nOpen /activity for details. Use /resume when ready.",
+        concise_blocked_reason(error)
+    )
+}
+
+fn concise_blocked_reason(error: &str) -> String {
+    let reason = error.strip_suffix(": Blocked").unwrap_or(error);
+    let first_line = reason
+        .lines()
+        .map(|line| {
+            let cleaned = line
+                .trim()
+                .trim_start_matches(|character: char| {
+                    matches!(character, '#' | '-' | '*' | '`' | ' ' | '>')
+                })
+                .trim_matches(|character: char| matches!(character, '*' | '_' | '`'))
+                .trim();
+            cleaned.strip_prefix("Blocked: ").unwrap_or(cleaned)
+        })
+        .find(|line| {
+            !line.is_empty()
+                && !line.starts_with("```")
+                && !line.eq_ignore_ascii_case("blocked")
+                && !line.eq_ignore_ascii_case("blocked.")
+        })
+        .unwrap_or("an unmet prerequisite");
+    let sentence = first_line
+        .split_once(". ")
+        .map_or(first_line, |(first, _)| first);
+    let summary = compact_field(sentence.trim_end_matches(['.', ';', ':']), 140);
+    if summary.is_empty() {
+        "an unmet prerequisite".into()
+    } else {
+        summary
+    }
+}
+
 fn options_for_prompt(options: &Options, prompt: &str) -> Options {
     let mut attempt = options.clone();
-    if options.check.is_empty()
+    let inferred_cargo_check = options.check.is_empty()
+        || (!options.check_is_explicit && options.check == ["cargo", "test"]);
+    if inferred_cargo_check
         && options.can_run_foreground_check()
         && prompt.trim().eq_ignore_ascii_case("test")
         && options.workspace.join("Cargo.toml").is_file()
     {
-        attempt.check = vec!["cargo".to_owned(), "test".to_owned()];
+        if attempt.check.is_empty() {
+            attempt.check = vec!["cargo".to_owned(), "test".to_owned()];
+        }
+        attempt.check_approved_for_attempt = true;
         if !attempt.instructions.is_empty() {
             attempt.instructions.push_str("\n\n");
         }
@@ -1355,19 +1550,20 @@ fn is_attempt_error_row(text: &str, error: &str) -> bool {
 }
 
 pub(crate) fn plan_step_label(step: &PlanStep, attempt_status: &str) -> &'static str {
-    if step.status == crate::agent::StepStatus::InProgress
-        && matches!(attempt_status, "failed" | "stopped" | "interrupted")
-    {
-        "unfinished"
-    } else {
-        step.status.label()
+    if step.status != crate::agent::StepStatus::InProgress {
+        return step.status.label();
+    }
+    match attempt_status {
+        "paused" => "paused",
+        "failed" | "stopped" | "interrupted" => "unfinished",
+        _ => step.status.label(),
     }
 }
 
 struct AlternateScreen;
 
 fn startup_frame(elapsed: Duration) -> Option<u8> {
-    let frame = elapsed.as_millis() / 56;
+    let frame = elapsed.as_millis() / u128::from(crate::brand::STARTUP_FRAME_MS);
     (frame < u128::from(crate::brand::STARTUP_FRAMES)).then_some(frame as u8)
 }
 
@@ -1438,6 +1634,7 @@ pub async fn open_with_prompt(
     if let Some(run) = &previous {
         display.restore_transcript(&app, run, &options);
     }
+    let _ = display.refresh_active_team_roles(&app, &options);
     if let Some(prompt) = initial_prompt {
         display.composer = prompt;
         display.cursor = display.composer.len();
@@ -1472,20 +1669,26 @@ pub async fn open_with_prompt(
         (!plain && !reduced_motion && previous.is_none() && display.composer.is_empty())
             .then(Instant::now);
     let mut last_startup_frame = None;
+    let mut context_window = metrics::ContextWindow::default();
     while !quit || busy {
         let show_activity = !plain
             && (busy || display.observing_run)
             && display.pending_approval.is_none()
             && display.pending_decision.is_none();
         tokio::select! {
+            _ = context_window.receive(), if context_window.pending() => { dirty = true; }
+
             _ = animate.tick(), if show_activity => {
                 spinner = spinner.wrapping_add(1);
                 dirty = true;
             }
-            _ = team_watch.tick(), if display.team_menu().is_some() && (busy || display.observing_run) => {
-                if let Some(Panel::Team(menu)) = &mut display.panel {
-                    let _ = menu.refresh(&app, display.active_run_id.as_deref());
+            _ = team_watch.tick(), if display.team_monitor || display.sidebar.has_active_tasks() || display.team_menu().is_some() => {
+                dirty |= display.refresh_active_team_roles(&app, &options).unwrap_or(false);
+                if display.team_menu().is_some() {
                     dirty = true;
+                }
+                if !busy && !display.observing_run && display.team_menu().is_none() && !display.sidebar.has_active_tasks() {
+                    display.team_monitor = false;
                 }
             }
             _ = tick.tick(), if dirty || startup_started.is_some() => {
@@ -1497,6 +1700,9 @@ pub async fn open_with_prompt(
                     continue;
                 }
                 last_startup_frame = startup_frame;
+                if display.metrics.as_ref().is_some_and(|m| m.context_tokens.is_some()) {
+                    context_window.select(&options);
+                }
                 let transcript = display.rows.iter().map(|(label, text)| Entry { label, text }).collect::<Vec<_>>();
                 let session_label = display.active_session_id.as_deref()
                     .map(|id| compact_field(id, 16))
@@ -1541,6 +1747,19 @@ pub async fn open_with_prompt(
                         scroll: menu.scroll,
                         delegated: menu.delegated,
                     });
+                let configured_roles = options.team.as_ref().map_or_else(Vec::new, |plan| {
+                    plan.roster
+                        .iter()
+                        .filter(|role| {
+                            role.slug == plan.lead_slug
+                                || display.active_team_roles.contains(&role.slug)
+                        })
+                        .cloned()
+                        .collect()
+                });
+                let sidebar_tasks = display.sidebar.tasks_for_view();
+                let sidebar = display.sidebar.visible()
+                    .then(|| display.sidebar.view(&sidebar_tasks));
                 let activity;
                 let panel = match &display.panel {
                     Some(Panel::Team(_)) => team.map(PanelView::Team),
@@ -1571,7 +1790,9 @@ pub async fn open_with_prompt(
                         spinner: (show_activity && !reduced_motion).then_some(spinner), startup_frame, elapsed_seconds,
                         prompt: &display.composer, cursor: display.cursor,
                         transcript: &transcript, notice: notice.as_ref(), plan: &display.plan, commands: &commands,
-                        configured_roles: options.team.as_ref().map_or(&[], |team| team.roster.as_slice()),
+                        sidebar,
+                        metrics: display.metrics.as_ref(), context_window: context_window.tokens,
+                        configured_roles: &configured_roles,
                         command_palette_open: palette_open,
                         command_selection: display.command_selection, panel,
                         scroll: display.transcript_scroll(), plain,
@@ -1579,6 +1800,10 @@ pub async fn open_with_prompt(
                 })?;
                 match limit {
                     ScrollLimit::Transcript(max) => display.remember_transcript_scroll_limit(max),
+                    ScrollLimit::TranscriptAndSidebar(history, sidebar) => {
+                        display.remember_transcript_scroll_limit(history);
+                        display.sidebar.set_scroll(sidebar);
+                    }
                     ScrollLimit::Details(max) => match display.panel.as_mut() {
                         Some(Panel::Team(menu)) => menu.scroll = menu.scroll.min(max),
                         Some(Panel::Info { scroll, .. }) => *scroll = (*scroll).min(max),
@@ -1599,7 +1824,10 @@ pub async fn open_with_prompt(
                 } else {
                     crate::cli::label(run.status).into()
                 };
-                display.replace("activity snapshot", activity_snapshot(&app, &run)?);
+                observe_activity(&app, &run, &mut display)?;
+                if display.team_monitor {
+                    let _ = display.refresh_active_team_roles(&app, &options);
+                }
                 if run.status != RunStatus::Running {
                     display.observing_run = false;
                     history = app.history(&run)?;
@@ -1612,9 +1840,8 @@ pub async fn open_with_prompt(
                         );
                     }
                     refresh_saved_decision(&app, &mut display)?;
-                    if let Some(Panel::Team(menu)) = &mut display.panel {
-                        let _ = menu.refresh(&app, display.active_run_id.as_deref());
-                    }
+                    display.sidebar.invalidate_refresh();
+                    let _ = display.refresh_active_team_roles(&app, &options);
                 }
                 dirty = true;
             }
@@ -1635,6 +1862,7 @@ pub async fn open_with_prompt(
                     Input::Paste(text) if display.panel.is_none() => {
                         startup_started = None;
                         display.command_selection = 0;
+                        display.sidebar.leave_focus();
                         display.insert(&clean_paste(&text));
                         dirty = true;
                     }
@@ -1663,6 +1891,7 @@ pub async fn open_with_prompt(
                                 display.status = "stopping".into();
                             }
                             KeyCode::Esc if display.panel.is_some() => display.panel = None,
+                            KeyCode::Esc if display.sidebar.focused() => display.sidebar.leave_focus(),
                             KeyCode::Esc if command_palette_open(&display.composer, display.cursor, false) => {
                                 display.composer.clear();
                                 display.cursor = 0;
@@ -1686,9 +1915,14 @@ pub async fn open_with_prompt(
                             KeyCode::Char('t') if key.modifiers == KeyModifiers::CONTROL && approval.is_none() => {
                                 if display.team_menu().is_some() {
                                     display.panel = None;
+                                } else if display.sidebar.focused() && display.sidebar.focused_task_slug().is_some() {
+                                    display.open_selected_sidebar_role(&app, &options);
                                 } else {
                                     display.open_team(&app, &options);
                                 }
+                            }
+                            KeyCode::Char('b') if key.modifiers == KeyModifiers::CONTROL && approval.is_none() => {
+                                display.toggle_sidebar(&app, &options)?;
                             }
                             KeyCode::Char('o') if key.modifiers == KeyModifiers::CONTROL && approval.is_none() && !busy => {
                                 if matches!(display.panel, Some(Panel::Sessions(_))) {
@@ -1700,6 +1934,41 @@ pub async fn open_with_prompt(
                             KeyCode::F(1) if approval.is_none() => display.show_info(InfoPane::Keys),
                             KeyCode::Char('l') if key.modifiers == KeyModifiers::CONTROL && approval.is_none() =>
                                 display.show_info(InfoPane::Activity),
+                            KeyCode::BackTab if approval.is_none() && display.panel.is_none() => {
+                                if !display.sidebar.visible() {
+                                    display.toggle_sidebar(&app, &options)?;
+                                }
+                                display.sidebar.toggle_focus(display.plan.len());
+                            }
+                            KeyCode::Tab if display.sidebar.focused() && display.panel.is_none() => display.sidebar.leave_focus(),
+                            KeyCode::Up if display.sidebar.focused() && display.panel.is_none() => {
+                                display.sidebar.move_focus(false, display.plan.len());
+                            }
+                            KeyCode::Down if display.sidebar.focused() && display.panel.is_none() => {
+                                display.sidebar.move_focus(true, display.plan.len());
+                            }
+                            KeyCode::PageUp if display.sidebar.focused() && display.panel.is_none() => display.sidebar.page(false, display.plan.len()),
+                            KeyCode::PageDown if display.sidebar.focused() && display.panel.is_none() => display.sidebar.page(true, display.plan.len()),
+                            KeyCode::Char('p') if display.sidebar.focused() && display.panel.is_none() => {
+                                let selected = display.sidebar.focused_plan_step();
+                                display.sidebar.leave_focus();
+                                display.show_info(InfoPane::Plan);
+                                if let (Some(selected), Some(Panel::Info { scroll, .. })) = (selected, &mut display.panel) {
+                                    *scroll = selected.min(usize::from(u16::MAX)) as u16;
+                                }
+                            }
+                            KeyCode::Enter if display.sidebar.focused() && display.panel.is_none() => {
+                                if display.sidebar.focused_plan_step().is_none() {
+                                    display.open_selected_sidebar_role(&app, &options);
+                                } else {
+                                    let selected = display.sidebar.focused_plan_step();
+                                    display.sidebar.leave_focus();
+                                    display.show_info(InfoPane::Plan);
+                                    if let (Some(selected), Some(Panel::Info { scroll, .. })) = (selected, &mut display.panel) {
+                                        *scroll = selected.min(usize::from(u16::MAX)) as u16;
+                                    }
+                                }
+                            }
                             _ if display.panel.is_some() => {
                                 display.handle_panel_key(key, &app, &mut options, &mut history);
                             }
@@ -1728,8 +1997,10 @@ pub async fn open_with_prompt(
                                 display.move_word_right();
                             }
                             KeyCode::Tab => display.complete_selected_command(),
-                            KeyCode::Char(ch) if key.modifiers.intersection(KeyModifiers::CONTROL | KeyModifiers::ALT).is_empty() =>
-                                display.insert(ch.encode_utf8(&mut [0; 4])),
+                            KeyCode::Char(ch) if key.modifiers.intersection(KeyModifiers::CONTROL | KeyModifiers::ALT).is_empty() => {
+                                display.sidebar.leave_focus();
+                                display.insert(ch.encode_utf8(&mut [0; 4]));
+                            }
                             KeyCode::Backspace => {
                                 let previous = display.previous();
                                 display.composer.replace_range(previous..display.cursor, "");
@@ -1759,6 +2030,14 @@ pub async fn open_with_prompt(
                             KeyCode::Enter if key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
                                 display.insert("\n"),
                             KeyCode::Enter if approval.is_none() && !display.prepare_submission() => {}
+                            KeyCode::Enter if display.composer.trim() == "/intro" && !plain
+                                && !reduced_motion && !busy && approval.is_none() && !display.observing_run
+                                && display.pending_decision.is_none() => {
+                                display.composer.clear();
+                                display.cursor = 0;
+                                last_startup_frame = None;
+                                startup_started = Some(Instant::now());
+                            }
                             KeyCode::Enter if display.composer.trim() == "/team" && approval.is_none() => {
                                 display.composer.clear();
                                 display.cursor = 0;
@@ -1898,21 +2177,28 @@ pub async fn open_with_prompt(
                                 }
                             }
                             Ok(run) => {
+                                let blocked = run.outcome == Some(Outcome::Blocked);
+                                display.settle_blocked_tool_failures(blocked);
                                 options.resumed_from = Some(run.id.clone());
                                 display.active_run_id = Some(run.id.clone());
                                 display.active_session_id = Some(session_key(&run).to_owned());
                                 display.active_run_number = run.number;
                                 display.status = crate::cli::label(run.status).into();
                                 if let Some(error) = &run.error {
-                                    display.push(
-                                        "error",
-                                        failure_message(
-                                            error,
-                                            &options,
-                                            run.status == RunStatus::Failed,
-                                            display.mode != DisplayMode::Inline,
-                                        ),
-                                    );
+                                    if blocked {
+                                        display.push("blocked", blocked_notice(error));
+                                        display.add_blocked_detail(error);
+                                    } else {
+                                        display.push(
+                                            "error",
+                                            failure_message(
+                                                error,
+                                                &options,
+                                                run.status == RunStatus::Failed,
+                                                display.mode != DisplayMode::Inline,
+                                            ),
+                                        );
+                                    }
                                 }
                                 if let Some(card) = &run.decision {
                                     display.pending_decision = Some((run.id.clone(), card.clone()));
@@ -1931,6 +2217,7 @@ pub async fn open_with_prompt(
                                 }
                             }
                             Err(error) => {
+                                display.settle_blocked_tool_failures(false);
                                 display.status = "failed".into();
                                 display.push(
                                     "error",
@@ -1954,9 +2241,8 @@ pub async fn open_with_prompt(
                         cancel = None;
                         approval = None;
                         display.pending_approval = None;
-                        if let Some(Panel::Team(menu)) = &mut display.panel {
-                            let _ = menu.refresh(&app, display.active_run_id.as_deref());
-                        }
+                        display.sidebar.invalidate_refresh();
+                        dirty |= display.refresh_active_team_roles(&app, &options).unwrap_or(false);
                     }
                 }
             }
@@ -1976,6 +2262,7 @@ fn busy_command(input: &str) -> bool {
         input.split_whitespace().next(),
         Some(
             "/theme"
+                | "/sidebar"
                 | "/diff"
                 | "/approvals"
                 | "/decisions"
@@ -2003,6 +2290,20 @@ fn command(
     let argument = argument.trim();
     match name {
         "/quit" | "/exit" => return Ok(true),
+        "/sidebar" => {
+            if display.mode == DisplayMode::Inline {
+                display.push(
+                    "sidebar",
+                    "The task sidebar is available in the fullscreen TUI.",
+                );
+            } else {
+                display.toggle_sidebar(app, options)?;
+            }
+        }
+        "/intro" => display.replace(
+            "Rydex",
+            "The opening plays in an idle fullscreen terminal with color and motion enabled.",
+        ),
         "/new" => {
             history.clear();
             options.resumed_from = None;
@@ -2048,6 +2349,7 @@ fn command(
         "/model" => {
             if !argument.is_empty() {
                 app.use_connection(options, None, Some(argument))?;
+                display.metrics = None;
             }
             display.push("model", format!("{}  {}", options.model, options.effort));
         }
@@ -2404,7 +2706,7 @@ fn command(
                 .iter()
                 .filter_map(|row| row["data"]["estimated_usd"].as_f64())
                 .collect::<Vec<_>>();
-            let details = if known_costs.is_empty() {
+            let mut details = if known_costs.is_empty() {
                 "estimated cost unavailable (no priced usage records)".to_owned()
             } else {
                 format!(
@@ -2413,6 +2715,14 @@ fn command(
                     known_costs.iter().sum::<f64>()
                 )
             };
+            if let Some(latest) = rows
+                .iter()
+                .rev()
+                .find_map(|row| crate::trace::turn_metrics(row, run.protocol))
+            {
+                details.push('\n');
+                details.push_str(&metrics::details(&latest));
+            }
             let run_number = run
                 .number
                 .map(|number| format!("A{number}"))
@@ -2678,8 +2988,12 @@ fn command(
     Ok(false)
 }
 
-fn set_options_for_run(app: &App, options: &mut Options, run: &RunRecord) {
-    let route = app.options_for_run(run);
+fn set_options_for_run(app: &App, options: &mut Options, run: &RunRecord) -> Result<()> {
+    let route = if options.check_override {
+        app.options_for_run_with_check_override(run)?
+    } else {
+        app.options_for_run(run)?
+    };
     options.model = route.model;
     options.base_url = route.base_url;
     options.effort = route.effort;
@@ -2688,8 +3002,20 @@ fn set_options_for_run(app: &App, options: &mut Options, run: &RunRecord) {
     options.key_env = route.key_env;
     options.connection_id = route.connection_id;
     options.write_scope = route.write_scope;
+    options.role_slug.clone_from(&route.role_slug);
+    options.team_run_id.clone_from(&route.team_run_id);
+    if !options.check_override {
+        options.check = route.check;
+        options.check_is_explicit = route.check_is_explicit;
+        options.check_approved_for_attempt = false;
+    }
     options.explicit_model = route.explicit_model;
     options.explicit_effort = route.explicit_effort;
+    let project = app.projects.find(None, &run.project)?;
+    let role = options.role_slug.clone();
+    app.use_role(options, project.as_ref(), role.as_deref(), 0)?;
+    app.use_project_tools(options, project.as_ref())?;
+    Ok(())
 }
 
 fn continue_from_run(
@@ -2727,12 +3053,13 @@ fn focus_record(
         messages = Vec::new();
         next.observing_run = true;
         next.status = "observing".into();
-        next.push("activity snapshot", activity_snapshot(app, &run)?);
+        observe_activity(app, &run, &mut next)?;
     } else {
         messages = app.history(&run)?;
     }
     next.restore_transcript(app, &run, options);
-    set_options_for_run(app, options, &run);
+    set_options_for_run(app, options, &run)?;
+    let _ = next.refresh_active_team_roles(app, options);
     display.switch_to(next);
     *history = messages;
     Ok(())
@@ -2933,7 +3260,7 @@ fn safe_log_summary(row: &Value) -> String {
     }
 }
 
-fn activity_snapshot(app: &App, run: &RunRecord) -> Result<String> {
+fn observe_activity(app: &App, run: &RunRecord, display: &mut Display) -> Result<()> {
     let rows = crate::trace::read(&app.runs.trace_path(&run.id)?)?
         .into_iter()
         .filter(|row| row["event"] != "message")
@@ -2949,11 +3276,34 @@ fn activity_snapshot(app: &App, run: &RunRecord) -> Result<String> {
             )
         })
         .collect::<Vec<_>>();
-    Ok(if lines.is_empty() {
-        "No activity events recorded yet".into()
-    } else {
-        lines.join("\n")
-    })
+    display.metrics = rows
+        .iter()
+        .rev()
+        .find_map(|row| crate::trace::turn_metrics(row, run.protocol));
+    if let Some(plan) = rows.iter().rev().find_map(sidebar::accepted_plan) {
+        display.sidebar.auto_open_for_plan(&plan);
+        display.plan = plan;
+    }
+    if !display.team_monitor {
+        display.team_monitor = rows.iter().any(|row| {
+            row["event"] == "tool_result"
+                && matches!(
+                    row["data"]["name"].as_str(),
+                    Some("activate_team" | "spawn_report")
+                )
+                && row["data"]["result"].is_object()
+                && crate::agent::tool_succeeded(&row["data"]["result"])
+        });
+    }
+    display.replace(
+        "activity snapshot",
+        if lines.is_empty() {
+            "No activity events recorded yet".into()
+        } else {
+            lines.join("\n")
+        },
+    );
+    Ok(())
 }
 
 fn compact_field(value: &str, max_chars: usize) -> String {
@@ -3121,6 +3471,7 @@ async fn open_inline(
                             running: true,
                             ..
                         } => println!("\ntool {}", sanitize_terminal(&name)),
+                        Event::Metrics(metrics) => display.metrics = Some(metrics),
                         Event::FilePatch(patch) => println!("\n{}", sanitize_terminal(&patch)),
                         Event::Plan(steps) => {
                             for step in &steps {
@@ -3158,21 +3509,41 @@ async fn open_inline(
             display.active_run_id = Some(record.id.clone());
             display.active_session_id = Some(session_key(&record).to_owned());
             display.active_run_number = record.number;
+            if let Some(metrics) = display.metrics.take() {
+                let mut fields = Vec::new();
+                if let Some(tokens) = metrics.context_tokens {
+                    fields.push(format!("ctx {tokens}"));
+                }
+                if let Some(rate) = metrics.generation_tokens_per_second {
+                    let prefix = if metrics.generation_speed_approximate {
+                        "~"
+                    } else {
+                        ""
+                    };
+                    fields.push(format!("{prefix}{rate:.1} tok/s"));
+                }
+                if !fields.is_empty() {
+                    println!("{}", fields.join("  "));
+                }
+            }
             if record.status == RunStatus::Completed {
                 history = app.history(&record)?;
                 display.seed_prompt_history(&history);
                 display.status = "completed".into();
             } else if let Some(error) = &record.error {
                 display.status = crate::cli::label(record.status).into();
-                eprintln!(
-                    "{}",
-                    sanitize_terminal(&failure_message(
+                let message = if record.outcome == Some(Outcome::Blocked) {
+                    display.add_blocked_detail(error);
+                    blocked_notice(error)
+                } else {
+                    failure_message(
                         error,
                         &options,
                         record.status == RunStatus::Failed,
                         display.mode != DisplayMode::Inline,
-                    ))
-                );
+                    )
+                };
+                eprintln!("{}", sanitize_terminal(&message));
             }
             if let Some(card) = &record.decision {
                 display.pending_decision = Some((record.id.clone(), card.clone()));
@@ -3196,11 +3567,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn startup_shimmer_finishes_once_even_when_frames_were_skipped() {
+    fn startup_sequence_finishes_once_even_when_frames_were_skipped() {
         assert_eq!(startup_frame(Duration::ZERO), Some(0));
-        assert_eq!(startup_frame(Duration::from_millis(560)), Some(10));
-        assert_eq!(startup_frame(Duration::from_millis(1175)), Some(20));
-        assert_eq!(startup_frame(Duration::from_millis(1176)), None);
+        assert_eq!(startup_frame(Duration::from_millis(360)), Some(10));
+        assert_eq!(startup_frame(Duration::from_millis(3095)), Some(85));
+        assert_eq!(startup_frame(Duration::from_millis(3096)), None);
         assert_eq!(startup_frame(Duration::from_secs(3600)), None);
     }
 
@@ -3311,12 +3682,97 @@ mod tests {
 
         std::fs::write(workspace.path().join("Cargo.toml"), "[package]\n").unwrap();
         let rust = failure_message("agent reached the turn limit", &options, true, true);
-        assert!(rust.contains("rydex tui --inline --check '[\"cargo\",\"test\"]'"));
+        assert!(!rust.contains("--check"));
         assert!(!rust.contains("passed"));
 
         options.check = vec!["cargo".into(), "test".into()];
         let configured = failure_message("agent reached the turn limit", &options, true, true);
         assert!(!configured.contains("To enable Rust tests"));
+    }
+
+    #[test]
+    fn blocked_attempt_has_one_concise_notice_and_keeps_its_full_activity_detail() {
+        let (_data, workspace, app, mut run, _owner) = run_fixture(RunStatus::Paused, None);
+        let reason = "# Missing approval\n\nThe deployment cannot continue until the operator grants access. Run `rydex tui --inline --check '[\"cargo\",\"test\"]'` after approval. Full diagnostic context follows here.";
+        run.outcome = Some(crate::run_store::Outcome::Blocked);
+        run.error = Some(format!("{reason}: Blocked"));
+        run.answer = Some(reason.to_owned());
+        let options = app.options(workspace.path().to_owned());
+        let mut display = Display::new(Some(&run));
+        display.apply(Event::Tool {
+            name: "mark_blocked".into(),
+            running: false,
+            ok: false,
+        });
+        display.settle_blocked_tool_failures(true);
+        display.restore_transcript(&app, &run, &options);
+        display.status = "paused".into();
+
+        let notices = display
+            .rows
+            .iter()
+            .filter(|(label, _)| label == "blocked")
+            .collect::<Vec<_>>();
+        assert_eq!(notices.len(), 1, "rows: {:?}", display.rows);
+        assert!(notices[0].1.starts_with("Missing approval\n"));
+        assert!(!notices[0].1.contains("rydex tui --inline --check"));
+        assert!(
+            !display
+                .rows
+                .iter()
+                .any(|(label, text)| { label == "tool" && text == "mark_blocked failed" })
+        );
+        assert!(
+            display
+                .activity()
+                .contains("Full diagnostic context follows here")
+        );
+        display.restore_transcript(&app, &run, &options);
+        assert_eq!(
+            display
+                .rows
+                .iter()
+                .filter(|(label, _)| label == "blocked")
+                .count(),
+            1
+        );
+        assert_eq!(display.activity().matches("Full blocked reason").count(), 1);
+        assert_eq!(display.status, "paused");
+
+        let in_progress = PlanStep {
+            task: "Wait for approval".into(),
+            status: crate::agent::StepStatus::InProgress,
+        };
+        assert_eq!(plan_step_label(&in_progress, "paused"), "paused");
+        assert_eq!(plan_step_label(&in_progress, "failed"), "unfinished");
+
+        let mut genuine_tool_error = Display::new(None);
+        genuine_tool_error.apply(Event::Tool {
+            name: "mark_blocked".into(),
+            running: false,
+            ok: false,
+        });
+        genuine_tool_error.settle_blocked_tool_failures(false);
+        assert!(
+            genuine_tool_error
+                .rows
+                .iter()
+                .any(|(label, text)| { label == "tool" && text == "mark_blocked failed" })
+        );
+
+        let mut failed = run;
+        failed.status = RunStatus::Failed;
+        failed.outcome = Some(Outcome::Failed);
+        let actionable_error =
+            "Permission denied while opening src/private.rs\nCaused by workspace policy.";
+        failed.error = Some(actionable_error.into());
+        let failed_display = Display::new(Some(&failed));
+        assert!(
+            failed_display
+                .rows
+                .iter()
+                .any(|(label, text)| { label == "error" && text == actionable_error })
+        );
     }
 
     #[test]
@@ -3328,6 +3784,8 @@ mod tests {
 
         let attempt = options_for_prompt(&options, " test ");
         assert_eq!(attempt.check, ["cargo", "test"]);
+        assert!(attempt.check_approved_for_attempt);
+        assert!(!attempt.check_is_explicit);
         assert!(
             attempt
                 .instructions
@@ -3335,7 +3793,7 @@ mod tests {
         );
         assert!(options.check.is_empty());
         assert!(options.instructions.is_empty());
-        assert!(options_for_prompt(&options, "continue").check.is_empty());
+        assert!(!options_for_prompt(&options, "continue").check_approved_for_attempt);
 
         assert!(
             options_for_prompt(&options, "test the feature")
@@ -3345,7 +3803,9 @@ mod tests {
 
         let mut manual = options.clone();
         manual.check = vec!["cargo".into(), "fmt".into()];
+        manual.check_is_explicit = true;
         assert_eq!(options_for_prompt(&manual, "test").check, manual.check);
+        assert!(!options_for_prompt(&manual, "test").check_approved_for_attempt);
 
         let mut plan_mode = options.clone();
         let mut permissions = crate::permissions::Permissions::default();
@@ -3408,7 +3868,7 @@ mod tests {
         assert_eq!(failures.len(), 2);
         assert_eq!(failures[0], "earlier distinct failure");
         assert!(failures[1].starts_with("Attempt stopped: turn limit reached."));
-        assert!(failures[1].contains("rydex tui --inline --check '[\"cargo\",\"test\"]'"));
+        assert!(!failures[1].contains("--check"));
         assert_eq!(
             display
                 .rows
@@ -3509,6 +3969,7 @@ mod tests {
             roles: vec![lead, reviewer],
             reports: vec![report],
             lead: "assistant".into(),
+            enabled: false,
             selected: 0,
             scroll: 0,
             delegated: true,

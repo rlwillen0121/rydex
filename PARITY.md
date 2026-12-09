@@ -4,18 +4,18 @@ Rydex covers local terminal and headless workflows with direct provider APIs. Ru
 
 | Surface | Implemented | Remaining |
 | --- | --- | --- |
-| Terminal | Native transcript, editable history, plan and role inspection, start with a prompt, session switching, pause and stop, live tool approvals, saved decisions, project save, worktree diff, inline and screen-reader modes | Desktop event subscriptions and concurrent decision panels |
+| Terminal | Native transcript, editable history, live agent and task sidebar, keyboard plan and role inspection, start with a prompt, session switching, pause and stop, live tool approvals, saved decisions, project save, worktree diff, inline and screen-reader modes | Desktop event subscriptions and concurrent decision panels |
 | Headless sessions | Piped context, images, typed completion and failure outcomes, portable results and live events, bounded plan continuation, deadline-aware retry, explicit merge holds, strict delegation, and a shared session budget | Replay of transient text and richer live event metadata |
 | Session history | Stable project attempt numbers, continuations, local control, interrupted tool recovery, saved replies, replay of lifecycle metadata, and scoped peer messaging | Session archive import and scheduling controls for paused sessions |
 | Projects | Registration, templates, local agent definition import, setup, saved quick sessions, trust inspection, staffing, review, report limits, and budget | Desktop trust approval and automatic storage retention |
 | Connections and models | Direct Chat Completions, Responses and Messages, route-bound continuation, cached first-party model discovery, connection enablement, tier mappings, vault or environment credentials and explicit local price overrides | Automatic price catalog for direct providers that do not expose pricing through their APIs |
-| Team and worktrees | Charts, nested reports, bounded staffing, scoped inboxes, branch reviews, isolated writer worktrees, and preflight | Automatic branch review and broader plugin interoperability |
+| Team and worktrees | Solo-first delegation, charts, nested reports, bounded staffing, scoped inboxes, branch reviews, isolated writer worktrees, and preflight | Automatic branch review and broader plugin interoperability |
 | Team chart and tuning | Chart proposals, local skill discovery and recommendations, explicit install and undo, attempt recaps, local and hybrid tuning, and independent benchmark trials | Broader integration recommendations |
 | Knowledge and notes | Engagement graph, bounded read-only search and recall with evidence IDs, note revisions, retirement and plan | Agent-authored graph changes and graph migration |
 | Permissions | Persistent rules, descriptor-relative registered folders and references, live approvals and saved decisions with exact one-time native file approval | Provider-side safety classifier and durable approval for other effectful tools |
 | MCP and skills | Stdio and Streamable HTTP, native PKCE OAuth, vault-backed tokens, live library links and scoped overrides, local connector assistance and role-scoped skills | Live interoperability with more OAuth providers and richer installation assistance |
 | Outputs and kit | Registration, version capture and restore, notes and revision, native project bundles, and portable skills, connectors, and team templates with digest-bound apply and rollback | Broader external bundle interoperability |
-| Usage and maintenance | Trace-derived spend, calendar ranges, per-role and model views, overview and safe CSV export, endpoint check, shell completions and vault recovery | Full host diagnostics and cost refresh from provider feeds |
+| Usage and maintenance | Per-response context use and generation speed, trace-derived spend, calendar ranges, per-role and model views, overview and safe CSV export, endpoint check, shell completions and vault recovery | Full host diagnostics and cost refresh from provider feeds |
 
 ## Performance
 

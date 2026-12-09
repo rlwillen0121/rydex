@@ -37,6 +37,7 @@ use sha2::{Digest, Sha256};
 use crate::state;
 
 const META_FILE: &str = "meta.json";
+const CHECK_FILE: &str = "check.json";
 const TRACE_FILE: &str = "trace.jsonl";
 const RUN_DIR_PREFIX: &str = "r-";
 
@@ -222,6 +223,8 @@ struct RunIndex {
 pub struct RunStore {
     runs_dir: PathBuf,
     indexes_dir: PathBuf,
+    /// Parent links are immutable after publication. Avoid decoding unrelated records on every live refresh.
+    report_parents: std::sync::Mutex<BTreeMap<String, Option<String>>>,
     /// Per-process randomness mixed into generated ids so two clients (and
     /// even two threads) rarely collide on the same millisecond.
     nonce: u64,
@@ -241,6 +244,7 @@ impl RunStore {
         Ok(Self {
             runs_dir,
             indexes_dir,
+            report_parents: Default::default(),
             nonce: fresh_nonce(),
             counter: AtomicU64::new(0),
         })
@@ -369,6 +373,42 @@ impl RunStore {
             }
         }
         Ok(records)
+    }
+
+    /// Discover new child attempts and refresh the records already attached to this parent.
+    pub fn reports_for(&self, parent: &str) -> Result<Vec<RunRecord>> {
+        validate_id(parent)?;
+        let mut parents = self
+            .report_parents
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let mut reports = Vec::new();
+        for entry in fs::read_dir(&self.runs_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(id) = name.to_str() else { continue };
+            if !is_run_dir_name(id)
+                || parents
+                    .get(id)
+                    .is_some_and(|p| p.as_deref() != Some(parent))
+            {
+                continue;
+            }
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let mut record = read_meta(&entry.path())?;
+            parents
+                .entry(id.to_owned())
+                .or_insert_with(|| record.team_run_id.clone());
+            if record.team_run_id.as_deref() == Some(parent) {
+                if record.number.is_none() {
+                    record.number = self.index_for(&record.project)?.legacy.get(id).copied();
+                }
+                reports.push(record);
+            }
+        }
+        Ok(reports)
     }
 
     fn read_records(&self) -> Result<Vec<RunRecord>> {
@@ -539,6 +579,41 @@ impl RunStore {
         validate_id(id)?;
         Ok(self.runs_dir.join(id))
     }
+
+    /// Store the fixed argv used for this attempt outside the public run record.
+    /// Command arguments can contain local values that should not appear in run JSON output.
+    pub fn save_check(&self, id: &str, argv: &[String], explicit: bool) -> Result<()> {
+        ensure!(!argv.is_empty(), "check requires a program");
+        let file = self.directory(id)?.join(CHECK_FILE);
+        state::write(
+            &file,
+            &SavedCheck {
+                argv: argv.to_vec(),
+                explicit,
+            },
+            true,
+        )
+    }
+
+    /// Return the saved argv and whether it was explicitly configured. Legacy attempts have no sidecar.
+    pub fn load_check(&self, id: &str) -> Result<(Vec<String>, bool)> {
+        let file = self.directory(id)?.join(CHECK_FILE);
+        match fs::symlink_metadata(&file) {
+            Ok(_) => {
+                let saved: SavedCheck = state::read(&file)?;
+                ensure!(!saved.argv.is_empty(), "saved check has no program");
+                Ok((saved.argv, saved.explicit))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((Vec::new(), false)),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedCheck {
+    argv: Vec<String>,
+    explicit: bool,
 }
 
 pub fn now_ms() -> u64 {
@@ -691,6 +766,38 @@ mod tests {
             store.load(&created.id).unwrap().status,
             RunStatus::Interrupted
         );
+    }
+
+    #[test]
+    fn saved_check_argv_is_private_and_legacy_attempts_have_no_check() {
+        let (_tmp, store) = sample_store();
+        let (run, owner) = create_running(&store);
+        let argv = vec!["cargo".into(), "test".into(), "--locked".into()];
+        store.save_check(&run.id, &argv, true).unwrap();
+        let check_path = store.directory(&run.id).unwrap().join(CHECK_FILE);
+        assert_eq!(
+            fs::metadata(&check_path).unwrap().permissions().mode() & 0o077,
+            0
+        );
+        assert_eq!(store.load_check(&run.id).unwrap(), (argv, true));
+        store.save(&run).unwrap();
+        assert!(
+            !serde_json::to_string(&store.load(&run.id).unwrap())
+                .unwrap()
+                .contains("--locked")
+        );
+        drop(owner);
+
+        let (legacy, _owner) = store
+            .start(RunRecord::pending(
+                Path::new("/tmp/legacy-project"),
+                "continue the work",
+                "test-model",
+                "http://localhost:1234",
+                "low",
+            ))
+            .unwrap();
+        assert_eq!(store.load_check(&legacy.id).unwrap(), (Vec::new(), false));
     }
 
     #[test]

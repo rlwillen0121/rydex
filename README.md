@@ -1,8 +1,8 @@
 # <img src="assets/rydex.svg" width="36" height="36" alt=""> Rydex
 
-Rydex is Ryanware’s terminal workspace for coding agents. Start a conversation in a checkout, follow the tools your agent uses, and review its work with your team. The interactive terminal and headless CLI use the same Rust binary. Rydex talks directly to model providers over HTTP.
+Rydex is Ryanware’s terminal workspace for coding agents. Start a conversation in a checkout, follow the tools your agent uses, and review its changes in the terminal. The interactive terminal and headless CLI use the same Rust binary. Rydex talks directly to model providers over HTTP.
 
-![A diagonal highlight crosses the Rydex logo on startup and settles into neon pink](assets/startup.gif)
+![Two neon-pink trails draw RYDEX and its letters fly into the corner badge](assets/startup.gif)
 
 ## Try Rydex
 
@@ -20,7 +20,7 @@ cd /path/to/your/project
 rydex
 ```
 
-Rydex fills the terminal pane and resizes with it. On a fresh launch, a highlight sweeps across the R and the wordmark. You can type immediately. Set `RYDEX_REDUCED_MOTION=1` for a static logo and activity indicator. If your shell sets `NO_COLOR`, launch with `env -u NO_COLOR rydex` to see the color theme. Press F1 to check the version of the running TUI.
+Rydex fills the terminal pane and resizes with it. On a fresh launch, two pink trails draw the RYDEX wordmark. The letters break into dots and fly into the corner R. Type at any point to start your draft, or enter `/intro` in an idle terminal to replay it. Set `RYDEX_REDUCED_MOTION=1` for a static logo and activity indicator. If your shell sets `NO_COLOR`, launch with `env -u NO_COLOR rydex` to see the color theme. Press F1 to check the version of the running TUI.
 
 Rydex uses local Qwen4 at `http://127.0.0.1:8296/v1` by default. If you use a different model server, follow the provider setup below. Register a folder with `rydex init .` for project settings and a saved team.
 
@@ -28,9 +28,11 @@ Rydex uses local Qwen4 at `http://127.0.0.1:8296/v1` by default. If you use a di
 | --- | --- |
 | `/` | Browse commands |
 | `Ctrl+T` | Inspect the agent team |
+| `Ctrl+B` or `/sidebar` | Show or hide the team and task sidebar |
 | `Ctrl+O` | Find and reopen a session |
 | `Ctrl+L` | Inspect tool activity |
 | `/diff` | Review file edits made in the session |
+| `/intro` | Replay the opening |
 | `F1` | Show keyboard help |
 | `Esc` | Close a panel or stop active work |
 | `/quit` | Exit Rydex |
@@ -45,7 +47,9 @@ After Rydex edits a file, the transcript shows removed lines in blue with `-` an
 
 ![A Rydex conversation with a file edit, its blue removal and green addition, and the assistant’s reply](assets/conversation.png)
 
-In the fullscreen terminal, type `test` by itself in a folder with `Cargo.toml` to request `cargo test`. That prompt uses the session’s permissions. An explicit `--check` command takes precedence. The conversation groups file reads and directory listings. Ctrl+L opens the individual actions, and `/plan` shows every step of the current plan.
+In a Rust workspace with `Cargo.toml`, Rydex makes `cargo test` available through `run_check` unless a saved or explicit check command takes precedence. The assistant can use the check when you ask for verification or after editing code. Type `test` by itself to run the check before the response. Check execution follows the session’s permissions. The conversation groups file reads and directory listings. Ctrl+L opens the individual actions, and `/plan` shows every step of the current plan.
+
+The footer shows the context used by the last model response and its generation speed in tokens per second. When the provider advertises a context window, wide terminals also show its capacity and the percentage used. A tilde marks a speed estimated from stream timing. A dash means the provider supplied too little information. Open `/usage` to see exact token counts and the timing source.
 
 In the composer, Alt+Enter or Ctrl+J inserts a new line. Multiline paste stays in the draft until you press Enter. While work is active, Esc stops it. When approval is pending, Ctrl+Y allows it once and Ctrl+N denies it.
 
@@ -105,6 +109,12 @@ If a session pauses for a question, `sessions show A1` includes its saved decisi
 During a registered project session, the lead can register an artifact it produced and associate the version with the current attempt. `outputs refresh` snapshots changed workspace files already tracked by the registry. Use `outputs list` and `outputs show` to inspect their versions.
 
 ## Work with a team
+
+Sessions start with a single assistant. When a registered project has suitable roles, the lead can explain why delegation helps and give each helper a distinct assignment. The lead waits for the reports and reads pending team messages before finishing. Use `--team single` to keep the entire task with one assistant. Use `--team default` to explicitly enable the project’s configured team.
+
+The sidebar opens for a multi-step plan or delegated work. At 110 columns and wider it sits to the left of the conversation. Narrow terminals show a compact view above the transcript. Ctrl+B toggles it. Shift+Tab focuses it, ↑ and ↓ move between assignments and plan steps, and Enter opens the selected details. Browsing the roster or opening the sidebar keeps the current staffing decision.
+
+![The Rydex task sidebar alongside a conversation, with context and generation speed below the prompt](assets/team-sidebar.png)
 
 Press Ctrl+T to browse the roster. Selecting a role shows its model, permissions, reporting manager, and most recent task or result.
 

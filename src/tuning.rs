@@ -846,7 +846,7 @@ async fn hybrid_guidance_for_run(
     session: &RunRecord,
     samples: &[Sample],
 ) -> Result<(Option<String>, ModelUsage)> {
-    let options = app.options_for_run(session);
+    let options = app.options_for_run(session)?;
     hybrid_guidance_with_options(app, &options, samples).await
 }
 

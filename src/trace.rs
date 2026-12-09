@@ -58,6 +58,36 @@ pub fn file_patches(path: &Path) -> Result<Vec<String>> {
     })
 }
 
+/// Old traces already contain provider token counts, even when they lack generation timing.
+pub fn turn_metrics(
+    row: &Value,
+    protocol: crate::model::Protocol,
+) -> Option<crate::model::TurnMetrics> {
+    let data = &row["data"];
+    match row["event"].as_str()? {
+        "turn_metrics" => serde_json::from_value(data.clone()).ok(),
+        "request_end" if data["terminal_event"].as_bool() != Some(false) => Some(
+            crate::model::TurnMetrics::from_usage(&data["usage"], protocol),
+        ),
+        _ => None,
+    }
+}
+
+pub fn latest_metrics(
+    path: &Path,
+    protocol: crate::model::Protocol,
+) -> Result<Option<crate::model::TurnMetrics>> {
+    let mut rows = read_rows(path, |line| {
+        if !std::str::from_utf8(line)
+            .is_ok_and(|s| s.contains("\"turn_metrics\"") || s.contains("\"request_end\""))
+        {
+            return Ok(None);
+        }
+        Ok(turn_metrics(&serde_json::from_slice(line)?, protocol))
+    })?;
+    Ok(rows.pop())
+}
+
 fn read_rows<T>(
     path: &Path,
     decode: impl Fn(&[u8]) -> serde_json::Result<Option<T>>,
@@ -81,4 +111,48 @@ fn read_rows<T>(
         }
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod metrics_tests {
+    use super::*;
+
+    #[test]
+    fn resume_uses_the_latest_turn_and_prefers_its_measured_rate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace.jsonl");
+        let mut trace = Trace::create(&path).unwrap();
+        trace
+            .record(
+                "request_end",
+                json!({"usage":{"prompt_tokens":12,"completion_tokens":2}}),
+            )
+            .unwrap();
+        assert_eq!(
+            latest_metrics(&path, crate::model::Protocol::ChatCompletions)
+                .unwrap()
+                .unwrap()
+                .context_tokens,
+            Some(14)
+        );
+        trace
+            .record(
+                "request_end",
+                json!({"usage":{"prompt_tokens":120,"completion_tokens":6}}),
+            )
+            .unwrap();
+        let measured = crate::model::TurnMetrics {
+            context_tokens: Some(126),
+            generation_tokens_per_second: Some(8.0),
+            ..Default::default()
+        };
+        trace.record("turn_metrics", json!(measured)).unwrap();
+        let actual = latest_metrics(&path, crate::model::Protocol::ChatCompletions)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (actual.context_tokens, actual.generation_tokens_per_second),
+            (Some(126), Some(8.0))
+        );
+    }
 }

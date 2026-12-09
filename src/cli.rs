@@ -30,9 +30,24 @@ pub(crate) enum Format {
 
 #[derive(Copy, Clone, Default, ValueEnum)]
 enum TeamChoice {
+    /// Start solo and delegate independent work when it helps.
     #[default]
+    Auto,
+    /// Enable the configured team and its direct-report tools.
     Default,
+    /// Keep all work with one assistant.
     Single,
+}
+
+impl TeamChoice {
+    fn configure(self, options: &mut Options) {
+        options.delegation_mode = match self {
+            Self::Auto if options.strict_delegation => crate::agent::DelegationMode::Team,
+            Self::Auto => crate::agent::DelegationMode::SoloFirst,
+            Self::Default => crate::agent::DelegationMode::Team,
+            Self::Single => crate::agent::DelegationMode::Single,
+        };
+    }
 }
 
 #[derive(Parser)]
@@ -154,6 +169,8 @@ pub struct Exec {
     #[arg(long, hide = true, requires = "worker_role")]
     worker_run_id: Option<String>,
     #[arg(long, hide = true, requires = "worker_role")]
+    worker_connection: Option<String>,
+    #[arg(long, hide = true, requires = "worker_role")]
     worker_auto_model: bool,
     #[arg(long, hide = true, requires = "worker_role")]
     worker_auto_effort: bool,
@@ -186,7 +203,8 @@ struct RunArgs {
     allow_peer_messages: bool,
     #[arg(long)]
     wait_for_reset: bool,
-    #[arg(long, value_enum, default_value = "default")]
+    /// Delegation policy: auto starts solo, default enables the configured team, single never starts workers.
+    #[arg(long, value_enum, default_value = "auto")]
     team: TeamChoice,
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3600))]
     stall_timeout: Option<u64>,
@@ -243,6 +261,7 @@ impl RunArgs {
             .max_budget
             .or_else(|| project.and_then(|p| p.settings.max_budget_usd));
         options.strict_delegation = self.strict_delegation;
+        self.team.configure(options);
         options.staffing_goal = self
             .goal
             .or_else(|| project.map(|p| p.settings.staffing_goal))
@@ -253,7 +272,11 @@ impl RunArgs {
                 .unwrap_or(false);
         options.wait_for_reset = self.wait_for_reset;
         options.allow_unpriced_budget = self.allow_unpriced_budget;
-        options.check = parse_check(self.check.as_deref())?;
+        if self.check.is_some() {
+            options.check = parse_check(self.check.as_deref())?;
+            options.check_is_explicit = true;
+            options.check_override = true;
+        }
         app.use_permissions(options, project, self.permission_mode)?;
         if let Some(seconds) = self.stall_timeout {
             options.stall_timeout = seconds;
@@ -305,7 +328,7 @@ impl RunArgs {
 
 #[derive(Args, Default)]
 struct Tui {
-    #[arg(long, value_enum, default_value = "default")]
+    #[arg(long, value_enum, default_value = "auto")]
     team: TeamChoice,
     #[arg(value_name = "SESSION")]
     run: Option<String>,
@@ -792,27 +815,45 @@ pub async fn main() -> Result<()> {
             } else {
                 None
             };
-            let mut options = previous
-                .as_ref()
-                .map(|run| app.options_for_run(run))
-                .unwrap_or_else(|| app.options(workspace));
+            let mut options = match previous.as_ref() {
+                Some(run) if args.settings.check.is_some() => {
+                    app.options_for_run_with_check_override(run)?
+                }
+                Some(run) => app.options_for_run(run)?,
+                None => app.options(workspace),
+            };
             args.settings.apply(&app, &mut options, project.as_ref())?;
+            if let Some(connection_id) = args.worker_connection.as_deref() {
+                let registry = crate::connections::load(&app.data_dir.join("connections.json"))?;
+                let connection = registry.get_enabled(Some(connection_id))?;
+                ensure!(
+                    connection.base_url == options.base_url,
+                    "worker connection route changed before startup"
+                );
+                options.connection_id = Some(connection.id.clone());
+                options.key_env.clone_from(&connection.key_env);
+            }
             options.explicit_model &= !args.worker_auto_model;
             options.explicit_effort &= !args.worker_auto_effort;
             options.decision_policy = Some(args.settings.decisions.clone());
-            options.team_run_id = args.worker_run_id;
+            if let Some(run_id) = args.worker_run_id {
+                options.team_run_id = Some(run_id);
+            }
             if options.team_run_id.is_some() {
                 options.max_budget = None;
             }
             options.images = attach_images(&args.images)?;
-            if matches!(args.settings.team, TeamChoice::Default) {
-                app.use_role(
-                    &mut options,
-                    project.as_ref(),
-                    args.worker_role.as_deref(),
-                    args.worker_depth.unwrap_or_default(),
-                )?;
-            }
+            let role = args
+                .worker_role
+                .as_deref()
+                .or(options.role_slug.as_deref())
+                .map(str::to_owned);
+            app.use_role(
+                &mut options,
+                project.as_ref(),
+                role.as_deref(),
+                args.worker_depth.unwrap_or_default(),
+            )?;
             app.use_project_tools(&mut options, project.as_ref())?;
             let prompt = read_prompt(args.prompt.as_deref(), args.prompt_file.as_deref(), true)?;
             headless(
@@ -838,10 +879,13 @@ pub async fn main() -> Result<()> {
                 .as_deref()
                 .map(|id| app.pick_run(Some(id), project_filter))
                 .transpose()?;
-            let mut options = saved
-                .as_ref()
-                .map(|run| app.options_for_run(run))
-                .unwrap_or_else(|| app.options(workspace));
+            let mut options = match saved.as_ref() {
+                Some(run) if args.check.is_some() => {
+                    app.options_for_run_with_check_override(run)?
+                }
+                Some(run) => app.options_for_run(run)?,
+                None => app.options(workspace),
+            };
             if saved.is_none() {
                 app.use_connection(
                     &mut options,
@@ -852,7 +896,11 @@ pub async fn main() -> Result<()> {
                 )?;
             }
             options.allow_edits = args.allow_edits;
-            options.check = parse_check(args.check.as_deref())?;
+            if args.check.is_some() {
+                options.check = parse_check(args.check.as_deref())?;
+                options.check_is_explicit = true;
+                options.check_override = true;
+            }
             if let Some(project) = &project {
                 options.max_budget = project.settings.max_budget_usd;
                 options.allow_peer_messages = project.settings.run_messaging.unwrap_or_default();
@@ -866,9 +914,9 @@ pub async fn main() -> Result<()> {
                 }
             }
             app.use_permissions(&mut options, project.as_ref(), args.permission_mode)?;
-            if matches!(args.team, TeamChoice::Default) {
-                app.use_team(&mut options, project.as_ref())?;
-            }
+            args.team.configure(&mut options);
+            let role = options.role_slug.clone();
+            app.use_role(&mut options, project.as_ref(), role.as_deref(), 0)?;
             app.use_project_tools(&mut options, project.as_ref())?;
             let plain =
                 no_color_requested(cli.no_color) || cli.ax_screen_reader || args.ax_screen_reader;
@@ -888,12 +936,15 @@ pub async fn main() -> Result<()> {
                 Some(project) => Some(project),
                 None => app.projects.find(None, &saved.project)?,
             };
-            let mut options = app.options_for_run(&saved);
+            let mut options = if args.settings.check.is_some() {
+                app.options_for_run_with_check_override(&saved)?
+            } else {
+                app.options_for_run(&saved)?
+            };
             args.settings.apply(&app, &mut options, project.as_ref())?;
             options.images = attach_images(&args.images)?;
-            if matches!(args.settings.team, TeamChoice::Default) {
-                app.use_team(&mut options, project.as_ref())?;
-            }
+            let role = options.role_slug.clone();
+            app.use_role(&mut options, project.as_ref(), role.as_deref(), 0)?;
             app.use_project_tools(&mut options, project.as_ref())?;
             if args.exec || args.now || args.prompt.is_some() || args.prompt_file.is_some() {
                 options.decision_policy = Some(args.settings.decisions.clone());
@@ -1030,7 +1081,7 @@ pub async fn main() -> Result<()> {
                 yes,
             } => {
                 let mut run = app.pick_run(Some(&run), project_filter)?;
-                let mut options = app.options_for_run(&run);
+                let mut options = app.options_for_run(&run)?;
                 if model.is_some() || connection.is_some() {
                     ensure!(
                         run.status != RunStatus::Running,
@@ -1517,7 +1568,7 @@ fn no_color_with_environment(cli_no_color: bool, no_color: Option<std::ffi::OsSt
 
 #[cfg(test)]
 mod terminal_mode_tests {
-    use super::no_color_with_environment;
+    use super::{TeamChoice, no_color_with_environment};
 
     #[test]
     fn no_color_flag_and_nonempty_environment_disable_color() {
@@ -1525,6 +1576,33 @@ mod terminal_mode_tests {
         assert!(no_color_with_environment(false, Some("1".into())));
         assert!(!no_color_with_environment(false, Some("".into())));
         assert!(!no_color_with_environment(false, None));
+    }
+
+    #[test]
+    fn team_policy_defaults_to_solo_and_preserves_explicit_modes() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let app = crate::app::App::open(Some(data.path().join("state"))).unwrap();
+
+        let mut options = app.options(workspace.path().to_owned());
+        TeamChoice::Auto.configure(&mut options);
+        assert_eq!(
+            options.delegation_mode,
+            crate::agent::DelegationMode::SoloFirst
+        );
+
+        TeamChoice::Default.configure(&mut options);
+        assert_eq!(options.delegation_mode, crate::agent::DelegationMode::Team);
+
+        TeamChoice::Single.configure(&mut options);
+        assert_eq!(
+            options.delegation_mode,
+            crate::agent::DelegationMode::Single
+        );
+
+        options.strict_delegation = true;
+        TeamChoice::Auto.configure(&mut options);
+        assert_eq!(options.delegation_mode, crate::agent::DelegationMode::Team);
     }
 }
 
@@ -1747,6 +1825,9 @@ async fn headless(
                 match event {
                 Event::Text(text) if format == Format::StreamJson => {
                     let _ = output(format, &json!({"schemaVersion":1,"type":"text_delta","text":text}));
+                }
+                Event::Metrics(metrics) if format == Format::StreamJson => {
+                    let _ = output(format, &json!({"schemaVersion":1,"type":"turn_metrics","metrics":metrics}));
                 }
                 Event::Plan(steps) if format == Format::StreamJson => {
                     let _ = output(format, &json!({"schemaVersion":1,"type":"plan","steps":steps}));

@@ -161,6 +161,9 @@ mod tests {
 
     fn sample<'a>(plain: bool) -> View<'a> {
         View {
+            metrics: None,
+            context_window: None,
+            sidebar: None,
             workspace: Path::new("/tmp/rydex"),
             registered: false,
             session: "session-1",

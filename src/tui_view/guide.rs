@@ -14,6 +14,8 @@ pub(super) fn help(width: u16, plain: bool) -> Vec<Line<'static>> {
         &[
             ("Ctrl+O", "Browse saved sessions"),
             ("Ctrl+T", "Open the agent team"),
+            ("Ctrl+B", "Show or hide the task sidebar"),
+            ("Shift+Tab", "Focus the sidebar or return to the composer"),
             ("Ctrl+L", "Inspect recent activity"),
             ("F1", "Open keyboard help"),
             ("Esc", "Close the panel"),

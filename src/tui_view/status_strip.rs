@@ -1,0 +1,220 @@
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+
+use super::{MUTED, View, accent, fit_label, foreground, oneline, strong, workspace_label};
+
+/// Build the compact model, effort, workspace, and optional session/team context.
+pub(super) fn identity(view: &View<'_>, width: usize, plain: bool) -> Line<'static> {
+    if width == 0 {
+        return Line::default();
+    }
+    let separator = if width < 46 {
+        " "
+    } else if plain {
+        " | "
+    } else {
+        " · "
+    };
+    let separator_width = Span::raw(separator).width();
+    let effort = oneline(view.effort);
+    let effort_width = Span::raw(effort.as_str()).width();
+    let path_floor = if effort.is_empty() { 0 } else { 3 };
+    let model_budget = width.saturating_sub(
+        effort_width
+            + if effort.is_empty() {
+                0
+            } else {
+                separator_width
+            }
+            + if path_floor == 0 {
+                0
+            } else {
+                separator_width + path_floor
+            },
+    );
+    let model = fit_label(&oneline(view.model), model_budget, plain);
+    let mut spans = Vec::with_capacity(7);
+    let mut used = 0;
+    push_piece(
+        &mut spans,
+        &mut used,
+        &model,
+        width,
+        separator,
+        strong(accent(), plain),
+        plain,
+    );
+    push_piece(
+        &mut spans,
+        &mut used,
+        &effort,
+        width,
+        separator,
+        foreground(super::TEXT, plain),
+        plain,
+    );
+
+    let path_width = width.saturating_sub(used + if used == 0 { 0 } else { separator_width });
+    let path = fit_label(
+        &workspace_label(
+            view.workspace,
+            path_width.min(usize::from(u16::MAX)) as u16,
+            plain,
+        ),
+        path_width,
+        plain,
+    );
+    push_piece(
+        &mut spans,
+        &mut used,
+        &path,
+        width,
+        separator,
+        foreground(MUTED, plain),
+        plain,
+    );
+
+    if let Some(attempt) = view.attempt {
+        push_piece(
+            &mut spans,
+            &mut used,
+            &format!("A{attempt}"),
+            width,
+            separator,
+            foreground(MUTED, plain),
+            plain,
+        );
+    } else if !view.session.is_empty() {
+        let room = width.saturating_sub(used + if used == 0 { 0 } else { separator_width });
+        let session = fit_label(&oneline(view.session), room, plain);
+        push_piece(
+            &mut spans,
+            &mut used,
+            &session,
+            width,
+            separator,
+            foreground(MUTED, plain),
+            plain,
+        );
+    }
+    if view.configured_roles.len() > 1 {
+        push_piece(
+            &mut spans,
+            &mut used,
+            &format!("Team {}", view.configured_roles.len()),
+            width,
+            separator,
+            foreground(MUTED, plain),
+            plain,
+        );
+    }
+    Line::from(spans)
+}
+
+fn push_piece(
+    spans: &mut Vec<Span<'static>>,
+    used: &mut usize,
+    text: &str,
+    width: usize,
+    separator: &'static str,
+    style: Style,
+    plain: bool,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let gap = if *used == 0 {
+        0
+    } else {
+        Span::raw(separator).width()
+    };
+    let text_width = Span::raw(text).width();
+    if used.saturating_add(gap).saturating_add(text_width) > width {
+        return;
+    }
+    if gap > 0 {
+        spans.push(Span::styled(separator, foreground(MUTED, plain)));
+        *used += gap;
+    }
+    spans.push(Span::styled(text.to_owned(), style));
+    *used += text_width;
+}
+
+fn compact_tokens(value: u64) -> String {
+    if value < 1_000 {
+        return value.to_string();
+    }
+    let (scale, suffix) = if value >= 1_000_000_000 {
+        (1_000_000_000, "b")
+    } else if value >= 1_000_000 {
+        (1_000_000, "m")
+    } else {
+        (1_000, "k")
+    };
+    let tenths = u128::from(value) * 10 / scale;
+    if tenths.is_multiple_of(10) {
+        format!("{}{suffix}", tenths / 10)
+    } else {
+        format!("{}.{}{suffix}", tenths / 10, tenths % 10)
+    }
+}
+
+/// Reserve the trailing edge for measurements so optional shortcut hints drop out first.
+pub(super) fn draw_metrics(
+    frame: &mut ratatui::Frame<'_>,
+    area: ratatui::layout::Rect,
+    view: &View<'_>,
+) -> ratatui::layout::Rect {
+    use ratatui::layout::Rect;
+    use ratatui::style::Color;
+    if area.width < 46 || (view.metrics.is_none() && area.width < 96) {
+        return area;
+    }
+    let missing = if view.plain { "-" } else { "—" };
+    let count = view.metrics.and_then(|m| m.context_tokens);
+    let mut ctx = count.map_or_else(|| missing.into(), compact_tokens);
+    if area.width >= 78
+        && let (Some(count), Some(capacity)) = (count, view.context_window.filter(|v| *v > 0))
+    {
+        let percent = (u128::from(count) * 100 + u128::from(capacity) / 2) / u128::from(capacity);
+        let percent = if count > 0 && percent == 0 {
+            "<1%".into()
+        } else {
+            format!("{percent}%")
+        };
+        ctx = format!("{ctx}/{} {percent}", compact_tokens(capacity));
+    }
+    let rate = view
+        .metrics
+        .and_then(|m| {
+            let v = m
+                .generation_tokens_per_second
+                .filter(|v| v.is_finite() && *v > 0.0)?;
+            let prefix = if m.generation_speed_approximate {
+                "~"
+            } else {
+                ""
+            };
+            Some(format!("{prefix}{v:.1}"))
+        })
+        .unwrap_or_else(|| missing.to_owned());
+    let line = Line::from(vec![
+        Span::styled("ctx ", foreground(MUTED, view.plain)),
+        Span::styled(ctx, foreground(super::TEXT, view.plain)),
+        Span::styled(
+            if view.plain { " | " } else { " · " },
+            foreground(MUTED, view.plain),
+        ),
+        Span::styled(rate, foreground(Color::Rgb(145, 217, 195), view.plain)),
+        Span::styled(" tok/s", foreground(MUTED, view.plain)),
+    ]);
+    let width = line.width().min(usize::from(area.width)) as u16;
+    if area.width.saturating_sub(width) < 21 {
+        return area;
+    }
+    frame.render_widget(line, Rect::new(area.right() - width, area.y, width, 1));
+    Rect {
+        width: area.width - width - 2,
+        ..area
+    }
+}

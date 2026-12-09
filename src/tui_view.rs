@@ -3,6 +3,9 @@
 mod activity;
 mod composer;
 mod guide;
+mod ignition;
+mod sidebar;
+mod status_strip;
 mod transcript;
 
 use std::path::Path;
@@ -30,6 +33,33 @@ pub struct TeamView<'a> {
     pub delegated: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SidebarTaskStatus {
+    Active,
+    Done,
+    Paused,
+    Stopped,
+    Interrupted,
+    Blocked,
+    Failed,
+}
+
+pub struct SidebarTask<'a> {
+    pub role: &'a str,
+    pub summary: &'a str,
+    pub status: SidebarTaskStatus,
+    pub depth: usize,
+}
+
+pub struct SidebarView<'a> {
+    pub active_role: Option<&'a str>,
+    pub tasks: &'a [SidebarTask<'a>],
+    pub focused: bool,
+    pub focused_task: Option<usize>,
+    pub focused_plan_step: Option<usize>,
+    pub scroll: u16,
+}
+
 pub enum InfoContent<'a> {
     Help,
     Plan,
@@ -49,6 +79,7 @@ pub enum PanelView<'a> {
 pub enum ScrollLimit {
     Hidden,
     Transcript(u16),
+    TranscriptAndSidebar(u16, u16),
     Details(u16),
 }
 
@@ -58,6 +89,8 @@ pub struct View<'a> {
     pub session: &'a str,
     pub attempt: Option<u64>,
     pub model: &'a str,
+    pub metrics: Option<&'a crate::model::TurnMetrics>,
+    pub context_window: Option<u64>,
     pub effort: &'a str,
     pub status: &'a str,
     pub busy: bool,
@@ -70,6 +103,7 @@ pub struct View<'a> {
     pub notice: Option<&'a Entry<'a>>,
     pub configured_roles: &'a [crate::team::Role],
     pub plan: &'a [PlanStep],
+    pub sidebar: Option<SidebarView<'a>>,
     pub commands: &'a [Entry<'a>],
     pub command_selection: usize,
     pub command_palette_open: bool,
@@ -97,11 +131,6 @@ pub fn sanitize_terminal(text: &str) -> String {
 const TEXT: Color = Color::Reset;
 pub(crate) const MUTED: Color = Color::Indexed(246);
 pub(crate) const BORDER: Color = Color::Indexed(240);
-// Frames 0..=15 cross the square half-block logo; the last five cross the wordmark.
-const LOGO_SWEEP_LAST_FRAME: u8 = 15;
-const WORDMARK_FIRST_FRAME: u8 = LOGO_SWEEP_LAST_FRAME + 1;
-const STARTUP_LAST_FRAME: u8 = crate::brand::STARTUP_FRAMES - 1;
-const GLINT_RADIUS: f32 = 2.5;
 pub(crate) fn accent() -> Color {
     use crate::theme::Theme;
     match Theme::current() {
@@ -115,9 +144,10 @@ pub(crate) fn accent() -> Color {
 pub(crate) const WARNING: Color = Color::Rgb(255, 118, 108);
 const PANEL_MIN_HEIGHT: u16 = 10;
 
-pub(crate) const WORKSPACE_SHORTCUTS: [(&str, &str, &str); 4] = [
+pub(crate) const WORKSPACE_SHORTCUTS: [(&str, &str, &str); 5] = [
     ("Saved sessions", "Ctrl+O", "/sessions"),
     ("Agent team", "Ctrl+T", "/team"),
+    ("Task sidebar", "Ctrl+B", "/sidebar"),
     ("Recent activity", "Ctrl+L", "/activity"),
     ("Keyboard help", "F1", "/help"),
 ];
@@ -166,7 +196,7 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
         }
         return ScrollLimit::Hidden;
     }
-    let welcome = area.width >= 76
+    let welcome = area.width >= 42
         && area.height >= 14
         && view.transcript.is_empty()
         && view.attempt.is_none()
@@ -176,6 +206,8 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
         && notice.is_none();
     let header = if welcome {
         0
+    } else if !view.plain {
+        1
     } else if area.height >= 14 {
         3 + u16::from(!view.configured_roles.is_empty())
     } else if area.height >= 8 {
@@ -185,7 +217,9 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
     };
     let show_activity = active && notice.is_none() && area.height >= 8;
     let activity_height = u16::from(show_activity);
-    let plan_height = u16::from(!view.plan.is_empty() && area.height >= 11 && notice.is_none());
+    let plan_height = u16::from(
+        !view.plan.is_empty() && view.sidebar.is_none() && area.height >= 11 && notice.is_none(),
+    );
     let fixed = header + notice_height + activity_height + plan_height + 1;
     let body_min = u16::from(!view.transcript.is_empty() || !view.command_palette_open);
     let available = area.height.saturating_sub(fixed + body_min);
@@ -200,10 +234,14 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
         } else {
             0
         });
-    let transcript = (!view.transcript.is_empty()).then(|| {
-        Paragraph::new(transcript::lines(view.transcript, view.plain)).wrap(Wrap { trim: false })
+    let opening = view.startup_frame.filter(|&tick| {
+        !view.plain
+            && tick < ignition::LANDING
+            && !active
+            && notice.is_none()
+            && area.width >= 36
+            && area.height >= 13
     });
-    let wrapped_lines = transcript.as_ref().map(|text| text.line_count(area.width));
     let rows = Layout::vertical([
         Constraint::Length(header),
         Constraint::Min(body_min),
@@ -216,20 +254,54 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
     ])
     .split(area);
 
+    if let Some(tick) = opening {
+        let stage = Rect::new(area.x, area.y, area.width, rows[6].y - area.y);
+        let badge = welcome.then(|| Rect::new(area.x + 1, area.y + 1, 12, 6));
+        ignition::draw(frame, stage, tick, badge);
+        composer.draw(frame, rows[6]);
+        draw_footer(frame, view, rows[7], None, 0);
+        return ScrollLimit::Hidden;
+    }
     if !welcome {
         draw_header(frame, view, rows[0], !show_activity);
     }
-    let limit = if let (Some(text), Some(count)) = (transcript, wrapped_lines) {
-        let limit = scroll_limit(count, rows[1].height);
-        let top = view.scroll.map_or(limit, |top| top.min(limit));
-        frame.render_widget(text.scroll((top, 0)), rows[1]);
-        limit
+    let (transcript_area, sidebar_area, sidebar_stacked) = if view.sidebar.is_some() {
+        sidebar::split_body(rows[1])
+    } else {
+        (rows[1], None, false)
+    };
+    let transcript_limit = if !view.transcript.is_empty() {
+        transcript::draw_history(
+            frame,
+            transcript_area,
+            view.transcript,
+            view.plain,
+            view.scroll,
+        )
     } else {
         if !view.command_palette_open {
-            draw_workspace(frame, view, rows[1], welcome);
+            draw_workspace(frame, view, transcript_area, welcome);
         }
         0
     };
+    let sidebar_limit =
+        if let (Some(area), Some(sidebar_view)) = (sidebar_area, view.sidebar.as_ref()) {
+            let lead_role = view
+                .configured_roles
+                .first()
+                .map_or("Assistant", |role| role.name.as_str());
+            Some(sidebar::draw(
+                frame,
+                area,
+                sidebar_view,
+                view.plan,
+                lead_role,
+                view.plain,
+                sidebar_stacked,
+            ))
+        } else {
+            None
+        };
     if let Some(item) = notice {
         draw_notice(frame, view.plain, item, rows[2]);
     }
@@ -241,7 +313,9 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
         frame.render_widget(Paragraph::new(status_line(view, rows[5].width)), rows[5]);
     }
     composer.draw(frame, rows[6]);
-    let lines_below = view.scroll.map_or(0, |top| limit.saturating_sub(top));
+    let lines_below = view
+        .scroll
+        .map_or(0, |top| transcript_limit.saturating_sub(top));
     draw_footer(
         frame,
         view,
@@ -249,7 +323,10 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
         notice.map(|item| item.label),
         lines_below,
     );
-    ScrollLimit::Transcript(limit)
+    match sidebar_limit {
+        Some(sidebar_limit) => ScrollLimit::TranscriptAndSidebar(transcript_limit, sidebar_limit),
+        None => ScrollLimit::Transcript(transcript_limit),
+    }
 }
 
 fn draw_overlay(
@@ -430,10 +507,10 @@ fn draw_header(frame: &mut Frame<'_>, view: &View<'_>, area: Rect, show_status: 
         .unwrap_or("workspace");
     let mut heading = Vec::with_capacity(6);
     if !plain {
-        append_badge(&mut heading, view.startup_frame);
+        append_badge(&mut heading);
         heading.push(Span::raw("  "));
     }
-    append_wordmark(&mut heading, view.startup_frame, plain);
+    heading.push(Span::styled(crate::brand::NAME, strong(TEXT, plain)));
     // State belongs near the brand so terminal window controls cannot cover it.
     if show_status && area.width >= 24 {
         let gap = if area.width < 60 { "  " } else { "   " };
@@ -662,7 +739,7 @@ fn draw_workspace(frame: &mut Frame<'_>, view: &View<'_>, area: Rect, welcome: b
     }
     let plain = view.plain;
     let wide = area.width >= 76;
-    let content = if welcome && area.height >= 6 {
+    let content = if welcome && area.height >= (if wide { 7 } else { 10 }) {
         area.inner(Margin {
             horizontal: 1,
             vertical: 1,
@@ -673,7 +750,19 @@ fn draw_workspace(frame: &mut Frame<'_>, view: &View<'_>, area: Rect, welcome: b
     let panes = if wide {
         Layout::horizontal([Constraint::Min(0), Constraint::Length(25)]).split(content)
     } else {
-        let info_height = if content.height >= 7 { 3 } else { 2 };
+        let info_height = if welcome && content.height >= 10 {
+            6
+        } else if content.height >= 7 {
+            3
+        } else {
+            2
+        };
+        let info_height = info_height.min(
+            content
+                .height
+                .saturating_sub(WORKSPACE_SHORTCUTS.len() as u16)
+                .max(2),
+        );
         Layout::vertical([Constraint::Length(info_height), Constraint::Min(0)]).split(content)
     };
     let title = match (view.attempt.is_some(), view.registered) {
@@ -688,11 +777,16 @@ fn draw_workspace(frame: &mut Frame<'_>, view: &View<'_>, area: Rect, welcome: b
         view.workspace.file_name().map_or(view.workspace, Path::new)
     };
     let mut info_area = panes[0];
-    if welcome && !plain && info_area.height >= crate::brand::LOGO.len() as u16 {
-        let parts =
-            Layout::horizontal([Constraint::Length(14), Constraint::Min(1)]).split(info_area);
-        frame.render_widget(Paragraph::new(logo_lines(view.startup_frame)), parts[0]);
-        info_area = parts[1];
+    let badge = (welcome && !plain && info_area.height >= 6)
+        .then(|| Rect::new(info_area.x, info_area.y, 12, 6));
+    if let Some(badge) = badge {
+        let ink: Vec<_> = crate::brand::LOGO
+            .iter()
+            .map(|row| Line::styled(*row, foreground(accent(), false)))
+            .collect();
+        frame.render_widget(Paragraph::new(ink), badge);
+        info_area.x += 14;
+        info_area.width = info_area.width.saturating_sub(14);
     }
     let mut info = Vec::with_capacity(4);
     if welcome {
@@ -700,7 +794,7 @@ fn draw_workspace(frame: &mut Frame<'_>, view: &View<'_>, area: Rect, welcome: b
             info.push(Line::default());
         }
         let mut heading = Vec::with_capacity(2);
-        append_wordmark(&mut heading, view.startup_frame, plain);
+        heading.push(Span::styled(crate::brand::NAME, strong(TEXT, plain)));
         heading.push(Span::styled(
             format!("   {title}"),
             foreground(MUTED, plain),
@@ -759,14 +853,17 @@ fn draw_plan_summary(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
         .filter(|step| step.status == StepStatus::Done)
         .count();
     let active = view.busy || view.observing;
+    let paused = view.status == "paused";
     let title = if done == total {
         "Plan complete"
     } else if active {
         "Plan"
+    } else if paused {
+        "Paused plan"
     } else {
         "Unfinished plan"
     };
-    let tone = if done == total || active {
+    let tone = if done == total || active || paused {
         accent()
     } else {
         WARNING
@@ -882,21 +979,17 @@ fn draw_footer(
     if area.is_empty() {
         return;
     }
-    if view.panel.is_none()
+    let usage = if view.panel.is_none()
         && notice.is_none()
         && !view.command_palette_open
         && !view.busy
         && !view.observing
         && lines_below == 0
-        && let Some(usage) = crate::tui::draft_command_usage(view.prompt)
     {
-        let line = Line::from(vec![
-            Span::styled("Usage  ", strong(accent(), view.plain)),
-            Span::styled(usage, foreground(TEXT, view.plain)),
-        ]);
-        frame.render_widget(Paragraph::new(line), area);
-        return;
-    }
+        crate::tui::draft_command_usage(view.prompt)
+    } else {
+        None
+    };
     let hints: &[(&str, &str)] = if notice == Some("Approval") {
         &[
             ("Ctrl+Y", "allow once"),
@@ -920,6 +1013,13 @@ fn draw_footer(
             ("Esc", "close"),
             ("↑/↓", "browse"),
         ]
+    } else if view.sidebar.as_ref().is_some_and(|rail| rail.focused) {
+        &[
+            ("↑/↓", "select"),
+            ("Enter", "details"),
+            ("Esc", "composer"),
+            ("PgUp/Dn", "scroll"),
+        ]
     } else if lines_below > 0 && view.busy {
         &[("Esc", "stop"), ("Ctrl+End", "latest"), ("PgDn", "down")]
     } else if lines_below > 0 {
@@ -927,9 +1027,9 @@ fn draw_footer(
     } else if view.busy {
         &[
             ("Esc", "stop"),
+            ("F1", "keys"),
             ("Ctrl+T", "team"),
             ("Ctrl+L", "activity"),
-            ("F1", "keys"),
         ]
     } else if view.observing {
         &[
@@ -960,41 +1060,111 @@ fn draw_footer(
             ("F1", "keys"),
         ]
     };
-    let mut spans = Vec::new();
-    let mut width = 0;
+
+    let area = if view.panel.is_none()
+        && notice.is_none()
+        && !view.command_palette_open
+        && usage.is_none()
+        && lines_below == 0
+    {
+        status_strip::draw_metrics(frame, area, view)
+    } else {
+        area
+    };
     let gap = if area.width < 64 { "  " } else { "  ·  " };
-    if lines_below > 0 && notice.is_none() && !view.command_palette_open && area.width >= 42 {
-        let position = format!(
-            "{lines_below} {} below",
-            if lines_below == 1 { "line" } else { "lines" }
-        );
-        width = position.len();
-        spans.push(Span::styled(position, foreground(MUTED, view.plain)));
-    }
-    for (index, (key, description)) in hints.iter().enumerate() {
-        let required = Line::from(*key).width()
-            + description.len()
-            + 1
-            + if width == 0 { 0 } else { gap.chars().count() };
-        if width + required > usize::from(area.width) {
-            break;
-        }
-        if width != 0 {
-            spans.push(Span::styled(gap, foreground(MUTED, view.plain)));
-        }
-        spans.push(Span::styled(
-            *key,
-            if index == 0 {
-                strong(accent(), view.plain)
+    let needed_hints = if usage.is_some() {
+        0
+    } else if notice == Some("Approval") || area.width < 64 {
+        2.min(hints.len())
+    } else {
+        usize::from(!hints.is_empty())
+    };
+    let hint_width = hints
+        .iter()
+        .take(needed_hints)
+        .map(|(key, label)| Line::from(*key).width() + label.len() + 1)
+        .sum::<usize>()
+        + gap.chars().count() * needed_hints.saturating_sub(1);
+    let usage_width = usage
+        .as_ref()
+        .map_or(0, |text| Line::from(format!("Usage  {text}")).width());
+    let reserve = if usage_width > 0 {
+        usage_width + gap.chars().count()
+    } else {
+        hint_width
+            + if needed_hints > 0 {
+                gap.chars().count()
             } else {
-                foreground(TEXT, view.plain)
-            },
-        ));
-        spans.push(Span::styled(
-            format!(" {description}"),
-            foreground(MUTED, view.plain),
-        ));
-        width += required;
+                0
+            }
+    };
+    let controls_have_focus = view.panel.is_some()
+        || notice.is_some()
+        || view.command_palette_open
+        || view.sidebar.as_ref().is_some_and(|rail| rail.focused);
+    let identity = if controls_have_focus {
+        Line::default()
+    } else {
+        status_strip::identity(
+            view,
+            usize::from(area.width).saturating_sub(reserve),
+            view.plain,
+        )
+    };
+    let mut spans = identity.spans;
+    let mut width = spans.iter().map(Span::width).sum::<usize>();
+    if width > 0 && usage.is_some() {
+        spans.push(Span::styled(gap, foreground(MUTED, view.plain)));
+        width += gap.chars().count();
+    }
+
+    if let Some(usage) = usage {
+        let room = usize::from(area.width).saturating_sub(width);
+        if room >= "Usage  ".len() {
+            spans.push(Span::styled("Usage  ", strong(accent(), view.plain)));
+            let usage = fit_label(usage, room - "Usage  ".len(), view.plain);
+            spans.push(Span::styled(usage, foreground(TEXT, view.plain)));
+        }
+    } else {
+        for (index, (key, description)) in hints.iter().enumerate() {
+            let required = Line::from(*key).width()
+                + description.len()
+                + 1
+                + if width == 0 { 0 } else { gap.chars().count() };
+            if width + required > usize::from(area.width) {
+                break;
+            }
+            if width != 0 {
+                spans.push(Span::styled(gap, foreground(MUTED, view.plain)));
+            }
+            spans.push(Span::styled(
+                *key,
+                if index == 0 {
+                    strong(accent(), view.plain)
+                } else {
+                    foreground(TEXT, view.plain)
+                },
+            ));
+            spans.push(Span::styled(
+                format!(" {description}"),
+                foreground(MUTED, view.plain),
+            ));
+            width += required;
+        }
+        if lines_below > 0 && notice.is_none() && !view.command_palette_open && area.width >= 42 {
+            let position = format!(
+                "{lines_below} {} below",
+                if lines_below == 1 { "line" } else { "lines" }
+            );
+            let required = Line::from(position.as_str()).width()
+                + if width == 0 { 0 } else { gap.chars().count() };
+            if width + required <= usize::from(area.width) {
+                if width != 0 {
+                    spans.push(Span::styled(gap, foreground(MUTED, view.plain)));
+                }
+                spans.push(Span::styled(position, foreground(MUTED, view.plain)));
+            }
+        }
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -1011,101 +1181,14 @@ fn strong(color: Color, plain: bool) -> Style {
     foreground(color, plain).add_modifier(Modifier::BOLD)
 }
 
-fn glint_amount(position: f32, center: f32, radius: f32) -> f32 {
-    ((radius - (position - center).abs()) / radius).clamp(0.0, 1.0)
-}
-
-fn highlighted_accent(amount: f32) -> Color {
-    let base = accent();
-    let Color::Rgb(red, green, blue) = base else {
-        return base;
-    };
-    let mix = amount.clamp(0.0, 1.0) * 0.88;
-    let lift =
-        |channel: u8| (f32::from(channel) + (255.0 - f32::from(channel)) * mix).round() as u8;
-    Color::Rgb(lift(red), lift(green), lift(blue))
-}
-
-fn logo_lines(startup_frame: Option<u8>) -> Vec<Line<'static>> {
-    let accent = accent();
-    let Some(frame @ 0..=LOGO_SWEEP_LAST_FRAME) = startup_frame else {
-        return crate::brand::LOGO
-            .iter()
-            .map(|row| Line::styled(*row, foreground(accent, false)))
-            .collect();
-    };
-
-    // Each terminal cell is two vertical pixels; x + pixel_y sweeps a diagonal across 12x12.
-    let center = 22.0 * f32::from(frame) / f32::from(LOGO_SWEEP_LAST_FRAME);
-    crate::brand::LOGO
-        .iter()
-        .enumerate()
-        .map(|(row_index, row)| {
-            let spans = row
-                .chars()
-                .enumerate()
-                .map(|(column, symbol)| {
-                    let upper =
-                        (symbol == '▀' || symbol == '█').then_some((column + row_index * 2) as f32);
-                    let lower = (symbol == '▄' || symbol == '█')
-                        .then_some((column + row_index * 2 + 1) as f32);
-                    let amount = [upper, lower]
-                        .into_iter()
-                        .flatten()
-                        .map(|position| glint_amount(position, center, GLINT_RADIUS))
-                        .fold(0.0_f32, f32::max);
-                    Span::styled(
-                        symbol.to_string(),
-                        foreground(highlighted_accent(amount), false),
-                    )
-                })
-                .collect::<Vec<_>>();
-            Line::from(spans)
-        })
-        .collect()
-}
-
-fn append_wordmark(spans: &mut Vec<Span<'static>>, startup_frame: Option<u8>, plain: bool) {
-    if !plain && let Some(frame @ WORDMARK_FIRST_FRAME..=STARTUP_LAST_FRAME) = startup_frame {
-        let center = f32::from(frame - WORDMARK_FIRST_FRAME);
-        spans.extend(
-            crate::brand::NAME
-                .chars()
-                .enumerate()
-                .map(|(column, letter)| {
-                    let amount = glint_amount(column as f32, center, 1.4);
-                    Span::styled(
-                        letter.to_string(),
-                        strong(highlighted_accent(amount), false),
-                    )
-                }),
-        );
-    } else {
-        spans.push(Span::styled(crate::brand::NAME, strong(TEXT, plain)));
-    }
-}
-
-fn append_badge(spans: &mut Vec<Span<'static>>, startup_frame: Option<u8>) {
-    if let Some(frame @ 0..=LOGO_SWEEP_LAST_FRAME) = startup_frame {
-        let center = 2.0 * f32::from(frame) / f32::from(LOGO_SWEEP_LAST_FRAME);
-        spans.extend(" R ".chars().enumerate().map(|(column, symbol)| {
-            Span::styled(
-                symbol.to_string(),
-                Style::new()
-                    .fg(Color::Rgb(23, 28, 33))
-                    .bg(highlighted_accent(glint_amount(column as f32, center, 1.1)))
-                    .add_modifier(Modifier::BOLD),
-            )
-        }));
-    } else {
-        spans.push(Span::styled(
-            format!(" {} ", crate::brand::MARK),
-            Style::new()
-                .fg(Color::Rgb(23, 28, 33))
-                .bg(accent())
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
+fn append_badge(spans: &mut Vec<Span<'static>>) {
+    spans.push(Span::styled(
+        format!(" {} ", crate::brand::MARK),
+        Style::new()
+            .fg(Color::Rgb(23, 28, 33))
+            .bg(accent())
+            .add_modifier(Modifier::BOLD),
+    ));
 }
 
 #[cfg(test)]
@@ -1130,6 +1213,8 @@ mod tests {
             },
         ];
         View {
+            metrics: None,
+            context_window: None,
             workspace: Path::new("/projects/orchard"),
             registered: false,
             session: "session-7",
@@ -1151,10 +1236,37 @@ mod tests {
             notice: None,
             configured_roles: &[],
             plan: &[],
+            sidebar: None,
             scroll: None,
             plain,
             startup_frame: None,
         }
+    }
+
+    #[test]
+    fn footer_shows_last_context_and_rate_using_available_width() {
+        let numbers = crate::model::TurnMetrics {
+            input_tokens: Some(3_000),
+            output_tokens: Some(200),
+            context_tokens: Some(3_200),
+            generation_tokens_per_second: Some(42.25),
+            generation_speed_approximate: true,
+            ..Default::default()
+        };
+        let mut view = sample(false);
+        view.metrics = Some(&numbers);
+        view.context_window = Some(128_000);
+        let wide = render(130, 25, &view);
+        let footer = wide.lines().last().unwrap();
+        assert!(footer.contains("ctx 3.2k/128k 3%"), "{footer}");
+        assert!(footer.contains("~42.2 tok/s"), "{footer}");
+        let narrow = render(60, 15, &view);
+        let footer = narrow.lines().last().unwrap();
+        assert!(
+            footer.contains("ctx 3.2k") && footer.contains("tok/s"),
+            "{footer}"
+        );
+        assert!(!footer.contains("128k"));
     }
 
     fn buffer_text(backend: &TestBackend) -> String {
@@ -1214,10 +1326,33 @@ mod tests {
         assert!(text.contains(crate::brand::NAME));
         assert!(text.contains("orchard"));
         assert!(text.contains("A7"));
-        assert!(text.contains("low effort"));
+        assert!(text.lines().last().unwrap().contains("low"));
         assert!(text.contains("Enter"));
-        assert!(text.contains("Ctrl+O sessions"));
+        assert!(text.contains("qwen4"));
         assert!(text.contains("fix the failing test"));
+    }
+
+    #[test]
+    fn user_turn_background_extends_through_wrapped_rows_and_stops_before_the_reply() {
+        let entries = [
+            Entry {
+                label: "you",
+                text: "Inspect the rendered results for this request and report the outcome.",
+            },
+            Entry {
+                label: "assistant",
+                text: "Ready.",
+            },
+        ];
+        let mut view = sample(false);
+        view.transcript = &entries;
+        let terminal = render_terminal(42, 16, &view);
+        let buf = terminal.backend().buffer();
+        let (_, y) = locate(terminal.backend(), "Inspect").unwrap();
+        assert_eq!(buf[(41, y)].bg, transcript::USER_BAND);
+        assert_eq!(buf[(41, y + 1)].bg, transcript::USER_BAND);
+        let (_, reply_y) = locate(terminal.backend(), "Ready.").unwrap();
+        assert_ne!(buf[(41, reply_y)].bg, transcript::USER_BAND);
     }
 
     #[test]
@@ -1241,14 +1376,18 @@ mod tests {
         welcome.cursor = 0;
 
         for view in [&welcome, &active] {
-            let screen = render(width, height, view);
-            let rows: Vec<_> = screen.lines().collect();
-            let border = rows[usize::from(height) - 4];
+            let terminal = render_terminal(width, height, view);
+            let buffer = terminal.backend().buffer();
+            let left = buffer[(0, height - 4)].bg;
+            assert_ne!(left, Color::Reset);
+            assert_eq!(left, buffer[(width - 1, height - 4)].bg);
             assert!(
-                border.starts_with('╭') && border.ends_with('╮'),
-                "composer should span the terminal: {border:?}"
+                buffer_text(terminal.backend())
+                    .lines()
+                    .last()
+                    .unwrap()
+                    .contains("qwen4")
             );
-            assert!(rows.last().unwrap().contains("Enter"));
         }
         let welcome_screen = render(width, height, &welcome);
         assert!(
@@ -1272,7 +1411,7 @@ mod tests {
         assert!(wide.contains(crate::brand::LOGO[2]));
         assert_eq!(wide.matches(crate::brand::NAME).count(), 1);
         assert!(wide.contains("qwen4  ·  low effort"));
-        assert!(wide.contains('╭'));
+        assert!(!wide.contains('╭'));
         assert!(wide.contains("/projects/orchard"));
         let compact = render(42, 12, &view);
         assert!(compact.contains("orchard"));
@@ -1285,7 +1424,10 @@ mod tests {
             assert!(screen.contains("New session"));
             assert!(screen.contains("Ask about this folder"));
             for (label, key, _) in WORKSPACE_SHORTCUTS {
-                assert!(screen.contains(&format!("{key:8}{label}")));
+                assert!(
+                    screen.contains(&format!("{key:8}{label}")),
+                    "missing {label} in {screen}"
+                );
             }
         }
     }
@@ -1354,78 +1496,34 @@ mod tests {
     }
 
     #[test]
-    fn welcome_shimmer_sweeps_the_badge_then_wordmark_and_settles() {
+    fn opening_writes_across_the_workspace_then_docks_in_the_real_badge() {
         let mut view = sample(false);
         view.transcript = &[];
         view.attempt = None;
         view.status = "ready";
         view.prompt = "";
         view.cursor = 0;
-        view.startup_frame = Some(7);
-        let intermediate = render_terminal(100, 24, &view);
-        let buffer = intermediate.backend().buffer();
-        let (logo_x, logo_y) =
-            locate(intermediate.backend(), crate::brand::LOGO[0]).expect("welcome R mark");
-        assert_ne!(buffer[(logo_x + 9, logo_y)].fg, accent());
-        let (name_x, name_y) =
-            locate(intermediate.backend(), crate::brand::NAME).expect("welcome wordmark");
-        assert_eq!(buffer[(name_x, name_y)].fg, TEXT);
-
-        view.startup_frame = Some(20);
-        let ending = render_terminal(100, 24, &view);
-        let buffer = ending.backend().buffer();
-        let (logo_x, logo_y) =
-            locate(ending.backend(), crate::brand::LOGO[0]).expect("settled welcome R mark");
-        assert_eq!(buffer[(logo_x + 9, logo_y)].fg, accent());
-        let (name_x, name_y) =
-            locate(ending.backend(), crate::brand::NAME).expect("shimmering wordmark");
-        assert_eq!(buffer[(name_x, name_y)].fg, accent());
-        assert_eq!(buffer[(name_x + 4, name_y)].fg, highlighted_accent(1.0));
-
-        view.startup_frame = None;
-        let settled = render_terminal(100, 24, &view);
-        let buffer = settled.backend().buffer();
-        let (name_x, name_y) =
-            locate(settled.backend(), crate::brand::NAME).expect("settled wordmark");
-        assert_eq!(buffer[(name_x + 4, name_y)].fg, TEXT);
-        assert_eq!(
-            render(100, 24, &view),
-            buffer_text(settled.backend()),
-            "settled output is the static brand rendering"
-        );
-    }
-
-    #[test]
-    fn compact_badge_shimmers_and_plain_mode_stays_unchanged() {
-        let mut view = sample(false);
-        view.startup_frame = Some(7);
-        let intermediate = render_terminal(60, 12, &view);
-        let (name_x, name_y) =
-            locate(intermediate.backend(), crate::brand::NAME).expect("header wordmark");
-        let badge_r_x = name_x - 4;
-        assert_ne!(
-            intermediate.backend().buffer()[(badge_r_x, name_y)].bg,
-            accent()
-        );
-
-        view.startup_frame = None;
-        let settled = render_terminal(60, 12, &view);
-        assert_eq!(settled.backend().buffer()[(badge_r_x, name_y)].bg, accent());
-
+        let settled = render(100, 24, &view);
+        let composer_rows: Vec<_> = settled.lines().rev().take(4).collect();
+        let mut frames = Vec::new();
+        for tick in [0, 29, 47, 69] {
+            view.startup_frame = Some(tick);
+            let scene = render(100, 24, &view);
+            assert!(scene.chars().any(|c| ('⠁'..='⣿').contains(&c)));
+            assert_eq!(
+                scene.lines().rev().take(4).collect::<Vec<_>>(),
+                composer_rows
+            );
+            assert!(!frames.contains(&scene));
+            frames.push(scene);
+        }
+        view.startup_frame = Some(ignition::LANDING);
+        assert_eq!(render(100, 24, &view), settled);
         view.plain = true;
-        let plain_static = render(60, 12, &view);
-        view.startup_frame = Some(20);
-        assert_eq!(plain_static, render(60, 12, &view));
-    }
-
-    #[test]
-    fn shimmer_highlight_uses_the_selected_accent_hue() {
-        let previous = crate::theme::Theme::current();
-        crate::theme::Theme::Glacier.select();
-        let highlight = highlighted_accent(1.0);
-        assert_eq!(highlighted_accent(0.0), accent());
-        assert!(matches!(highlight, Color::Rgb(red, green, blue) if red < green && green < blue));
-        previous.select();
+        view.startup_frame = None;
+        let plain = render(66, 18, &view);
+        view.startup_frame = Some(29);
+        assert_eq!(render(66, 18, &view), plain);
     }
 
     #[test]
@@ -1669,6 +1767,28 @@ mod tests {
     }
 
     #[test]
+    fn paused_plan_summary_is_explicit() {
+        let mut view = sample(false);
+        let plan = [
+            PlanStep {
+                task: "Check the prerequisite".into(),
+                status: StepStatus::Done,
+            },
+            PlanStep {
+                task: "Wait for approval".into(),
+                status: StepStatus::InProgress,
+            },
+        ];
+        view.status = "paused";
+        view.plan = &plan;
+
+        let screen = render(100, 24, &view);
+        assert!(screen.contains("Paused plan"));
+        assert!(screen.contains("1/2"));
+        assert!(!screen.contains("Unfinished plan"));
+    }
+
+    #[test]
     fn slash_suggestions_and_long_drafts_keep_the_composer_visible() {
         let mut view = sample(false);
         let commands = [Entry {
@@ -1682,8 +1802,7 @@ mod tests {
         let text = render(44, 10, &view);
         assert!(text.contains("/sessions"));
         assert!(text.contains("Tab complete"));
-        assert!(text.contains("/sess▏"));
-        assert!(text.find("/sessions").unwrap() < text.find("/sess▏").unwrap());
+        assert!(text.rfind("/sess").unwrap() > text.find("/sessions").unwrap());
 
         view.commands = &[];
         view.command_palette_open = false;
@@ -1693,9 +1812,9 @@ mod tests {
             .join("\n");
         view.prompt = &draft;
         view.cursor = draft.len();
-        assert!(render(44, 10, &view).contains("draft-9▏"));
+        assert!(render(44, 10, &view).contains("draft-9"));
         view.cursor = 0;
-        assert!(render(44, 10, &view).contains("▏draft-0"));
+        assert!(render(44, 10, &view).contains("draft-0"));
     }
 
     #[test]
@@ -1707,9 +1826,10 @@ mod tests {
         view.prompt = "";
         view.cursor = 0;
         let cursor_row = |v: &View<'_>| {
-            render(96, 26, v)
-                .lines()
-                .position(|line| line.contains('▏'))
+            let terminal = render_terminal(96, 26, v);
+            let buffer = terminal.backend().buffer();
+            (0..26)
+                .find(|&y| (0..96).any(|x| buffer[(x, y)].bg == Color::Rgb(255, 255, 255)))
                 .unwrap()
         };
         let initial_row = cursor_row(&view);
@@ -1743,7 +1863,11 @@ mod tests {
             crate::team::Role::new("implement", "Implementer"),
         ];
         view.configured_roles = &roles;
-        assert!(render(96, 26, &view).contains("Team of 3  Lead, Reviewer, Implementer"));
+        assert!(render(96, 26, &view).contains("Team 3"));
+        assert_eq!(
+            team_summary(&view, 64).to_string(),
+            "Team of 3  Lead, Reviewer, Implementer"
+        );
         assert_eq!(team_summary(&view, 20).to_string(), "Team of 3  Lead +2");
         view.configured_roles = &[];
         assert!(!render(96, 26, &view).contains("Team of"));
@@ -1760,7 +1884,7 @@ mod tests {
         view.command_palette_open = true;
         for (width, height) in [(90, 24), (42, 12)] {
             let screen = render(width, height, &view);
-            assert!(screen.contains("/nowhere▏"));
+            assert!(screen.contains("/nowhere"));
             assert!(screen.contains("No matching commands"));
             assert!(screen.contains("Esc close"));
             assert!(!screen.contains("Saved sessions"));

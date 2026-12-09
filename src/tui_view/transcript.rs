@@ -7,6 +7,80 @@ use ratatui::text::{Line, Span};
 
 use super::{Entry, MUTED, TEXT, WARNING, accent, foreground, sanitize_terminal, strong};
 
+pub(super) const USER_BAND: Color = Color::Rgb(55, 58, 67);
+const USER_TEXT: Color = Color::Rgb(232, 233, 237);
+
+/// Let the terminal wrap the message body in its own column. The speaker marker
+/// stays in the gutter even when the first visible row is halfway through a turn.
+pub(super) fn draw_history(
+    frame: &mut ratatui::Frame<'_>,
+    area: ratatui::layout::Rect,
+    entries: &[Entry<'_>],
+    plain: bool,
+    scroll: Option<u16>,
+) -> u16 {
+    use ratatui::{
+        layout::Rect,
+        widgets::{Paragraph, Wrap},
+    };
+    if area.is_empty() {
+        return 0;
+    }
+    let mut total = 0usize;
+    let rows: Vec<_> = lines(entries, plain)
+        .into_iter()
+        .map(|mut line| {
+            let band = line.style.bg == Some(USER_BAND);
+            let has_marker = !plain
+                && area.width > 3
+                && line
+                    .spans
+                    .first()
+                    .is_some_and(|s| matches!(s.content.as_ref(), "› " | "• " | "  "));
+            let marker = has_marker.then(|| line.spans.remove(0));
+            let inset = if has_marker { 2 } else { 0 };
+            let text = Paragraph::new(line).wrap(Wrap { trim: false });
+            let count = text.line_count(area.width - inset).max(1);
+            let start = total;
+            total += count;
+            (start, count, inset, band, marker, text)
+        })
+        .collect();
+    let limit = super::scroll_limit(total, area.height);
+    let top = usize::from(scroll.unwrap_or(limit).min(limit));
+    let gap = if plain {
+        0
+    } else {
+        usize::from(area.height).saturating_sub(total + 1)
+    };
+    let bottom = top + usize::from(area.height) - gap;
+    for (start, count, inset, band, marker, text) in rows {
+        let first = start.max(top);
+        let end = (start + count).min(bottom);
+        if first >= end {
+            continue;
+        }
+        let y = area.y + (gap + first - top) as u16;
+        let height = (end - first) as u16;
+        if band {
+            frame.buffer_mut().set_style(
+                Rect::new(area.x, y, area.width, height),
+                Style::new().bg(USER_BAND),
+            );
+        }
+        if first == start
+            && let Some(marker) = marker
+        {
+            frame.render_widget(marker, Rect::new(area.x, y, inset, 1));
+        }
+        frame.render_widget(
+            text.scroll(((first - start).min(usize::from(u16::MAX)) as u16, 0)),
+            Rect::new(area.x + inset, y, area.width - inset, height),
+        );
+    }
+    limit
+}
+
 /// Format transcript entries as owned lines suitable for rendering and scrolling.
 pub(super) fn lines(entries: &[Entry<'_>], plain: bool) -> Vec<Line<'static>> {
     let mut visible = entries
@@ -42,104 +116,52 @@ pub(super) fn lines(entries: &[Entry<'_>], plain: bool) -> Vec<Line<'static>> {
         }
 
         if let Some(name) = successful_tool_completion(entry.label, &safe_text)
-            && is_exploration_tool(name)
+            && !is_change_tool(name)
         {
-            let mut file_reads = usize::from(name == "read_file");
-            let mut directory_listings = usize::from(name == "list_dir");
+            let mut actions = vec![(name.to_owned(), 1usize)];
             while let Some((next_entry, _, next_text)) = visible.peek() {
                 let Some(next_name) = successful_tool_completion(next_entry.label, next_text)
                 else {
                     break;
                 };
-                if !is_exploration_tool(next_name) {
+                if is_change_tool(next_name) {
                     break;
                 }
-                match next_name {
-                    "read_file" => file_reads += 1,
-                    "list_dir" => directory_listings += 1,
-                    _ => unreachable!("only exploration tools reach this branch"),
+                if let Some((_, count)) = actions.iter_mut().find(|(action, _)| action == next_name)
+                {
+                    *count += 1;
+                } else {
+                    actions.push((next_name.to_owned(), 1));
                 }
                 visible.next();
             }
-            output.push(explored_line(file_reads, directory_listings, plain));
-            previous_was_tool = true;
-            continue;
-        }
-
-        if successful_tool_completion(entry.label, &safe_text) == Some("update_plan") {
-            output.push(Line::from(vec![
-                Span::styled("Plan  ", foreground(MUTED, plain)),
-                Span::styled("updated", foreground(MUTED, plain)),
-            ]));
+            output.push(action_summary_line(&actions, plain));
             previous_was_tool = true;
             continue;
         }
 
         if let Some((name, tone)) = speaker {
-            if name == "You" && is_short_plain_prompt(&safe_text) {
+            if plain && name == "You" && is_short_plain_prompt(&safe_text) {
                 output.push(Line::from(vec![
-                    Span::styled(if plain { "You  " } else { "› " }, strong(tone, plain)),
+                    Span::styled("You  ", strong(tone, plain)),
                     Span::styled(safe_text, foreground(TEXT, plain)),
                 ]));
-            } else {
-                let marker = match (plain, name) {
-                    (true, _) => "",
-                    (false, "You") => "› ",
-                    _ => "◆ ",
-                };
+            } else if plain {
                 let label_tone = if name == "You" { tone } else { TEXT };
-                output.push(Line::from(vec![
-                    Span::styled(marker, strong(tone, plain)),
-                    Span::styled(name, strong(label_tone, plain)),
-                ]));
-                let mut fence = None;
-                let mut active_diff = false;
-                let mut diff_rows = DiffRows::default();
-                let mut content_end = output.len();
-                for text in safe_text
-                    .split('\n')
-                    .skip_while(|line| line.trim().is_empty())
-                {
-                    if let Some(active) = fence {
-                        if closes_fence(text, active) {
-                            let end = if plain { text } else { "╰─" };
-                            output.push(Line::styled(end.to_owned(), foreground(MUTED, plain)));
-                            fence = None;
-                            active_diff = false;
-                            diff_rows = DiffRows::default();
-                        } else {
-                            let indent = if plain { "" } else { "│  " };
-                            output.push(Line::from(vec![
-                                Span::styled(indent, foreground(MUTED, plain)),
-                                Span::styled(
-                                    text.to_owned(),
-                                    if active_diff {
-                                        diff_rows.row_style(text, plain)
-                                    } else {
-                                        foreground(TEXT, plain)
-                                    },
-                                ),
-                            ]));
-                        }
-                    } else if let Some(open) = opens_fence(text) {
-                        let info = text.trim_start()[open.length..].trim();
-                        let title = if plain {
-                            text.to_owned()
-                        } else {
-                            format!("╭─ {}", if info.is_empty() { "Code" } else { info })
-                        };
-                        output.push(Line::styled(title, foreground(MUTED, plain)));
-                        active_diff = is_diff_fence(info);
-                        diff_rows = DiffRows::default();
-                        fence = Some(open);
-                    } else {
-                        output.push(markdown_line(text, plain, TEXT));
-                    }
-                    if fence.is_some() || !text.trim().is_empty() {
-                        content_end = output.len();
-                    }
-                }
-                output.truncate(content_end);
+                output.push(Line::from(vec![Span::styled(
+                    name,
+                    strong(label_tone, plain),
+                )]));
+                append_message_body(&mut output, &safe_text, plain, TEXT, accent(), name);
+            } else {
+                append_message_body(
+                    &mut output,
+                    &safe_text,
+                    false,
+                    if name == "You" { USER_TEXT } else { TEXT },
+                    if name == "You" { USER_TEXT } else { accent() },
+                    name,
+                );
             }
         } else {
             if entry.label.eq_ignore_ascii_case("diff")
@@ -511,6 +533,121 @@ fn speaker(label: &str) -> Option<(&'static str, Color)> {
     }
 }
 
+fn append_message_body(
+    output: &mut Vec<Line<'static>>,
+    text: &str,
+    plain: bool,
+    content_tone: Color,
+    markup_tone: Color,
+    name: &str,
+) {
+    let mut fence = None;
+    let mut active_diff = false;
+    let mut diff_rows = DiffRows::default();
+    let mut marked = false;
+    let mut content_end = output.len();
+
+    for text in text.split('\n').skip_while(|line| line.trim().is_empty()) {
+        if let Some(active) = fence {
+            if closes_fence(text, active) {
+                let end = if plain { text } else { "╰─" };
+                output.push(message_line(
+                    Line::styled(end.to_owned(), foreground(MUTED, plain)),
+                    name,
+                    plain,
+                ));
+                fence = None;
+                active_diff = false;
+                diff_rows = DiffRows::default();
+            } else {
+                let indent = if plain { "" } else { "│  " };
+                output.push(message_line(
+                    Line::from(vec![
+                        Span::styled(indent, foreground(MUTED, plain)),
+                        Span::styled(
+                            text.to_owned(),
+                            if active_diff {
+                                diff_rows.row_style(text, plain)
+                            } else {
+                                foreground(if name == "You" { USER_TEXT } else { TEXT }, plain)
+                            },
+                        ),
+                    ]),
+                    name,
+                    plain,
+                ));
+            }
+        } else if let Some(open) = opens_fence(text) {
+            let info = text.trim_start()[open.length..].trim();
+            let title = if plain {
+                text.to_owned()
+            } else {
+                format!("╭─ {}", if info.is_empty() { "Code" } else { info })
+            };
+            output.push(message_line(
+                Line::styled(title, foreground(MUTED, plain)),
+                name,
+                plain,
+            ));
+            active_diff = is_diff_fence(info);
+            diff_rows = DiffRows::default();
+            fence = Some(open);
+        } else if text.trim().is_empty() {
+            output.push(message_line(Line::default(), name, plain));
+        } else {
+            let mut line = markdown_line(text, plain, content_tone, markup_tone);
+            if !plain {
+                let prefix = if name == "You" {
+                    if marked { "  " } else { "› " }
+                } else if marked || is_structural_markdown(text) {
+                    if marked { "  " } else { "" }
+                } else if !marked {
+                    "• "
+                } else {
+                    "  "
+                };
+                if !marked && (name == "You" || !is_structural_markdown(text)) {
+                    marked = true;
+                }
+                if !prefix.is_empty() {
+                    let marker = if name == "You" {
+                        strong(accent(), false)
+                    } else {
+                        foreground(accent(), false)
+                    };
+                    let mut spans = vec![Span::styled(prefix, marker)];
+                    spans.append(&mut line.spans);
+                    line = Line::from(spans);
+                }
+            }
+            output.push(message_line(line, name, plain));
+        }
+
+        if fence.is_some() || !text.trim().is_empty() {
+            content_end = output.len();
+        }
+    }
+    output.truncate(content_end);
+}
+
+fn message_line(line: Line<'static>, name: &str, plain: bool) -> Line<'static> {
+    if plain || name != "You" {
+        return line;
+    }
+    let mut line = line.style(Style::default().fg(USER_TEXT).bg(USER_BAND));
+    if line.spans.is_empty() {
+        line.spans.push(Span::styled(
+            " ",
+            Style::default().fg(USER_TEXT).bg(USER_BAND),
+        ));
+    }
+    line
+}
+
+fn is_structural_markdown(text: &str) -> bool {
+    heading_prefix(text).is_some() || list_prefix(text).is_some() || quote_prefix(text).is_some()
+}
+
 fn tool_completion<'a>(label: &'a str, text: &'a str) -> Option<(&'a str, &'static str)> {
     if label == "tool" {
         for (suffix, status) in [(" completed", "completed"), (" failed", "failed")] {
@@ -553,8 +690,11 @@ fn tool_label(name: &str) -> String {
     .into()
 }
 
-fn is_exploration_tool(name: &str) -> bool {
-    matches!(name, "read_file" | "list_dir")
+fn is_change_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "edit_file" | "write_file" | "apply_patch" | "edit" | "write"
+    )
 }
 
 fn is_short_plain_prompt(text: &str) -> bool {
@@ -567,28 +707,38 @@ fn is_short_plain_prompt(text: &str) -> bool {
         && quote_prefix(text).is_none()
 }
 
-fn explored_line(file_reads: usize, directory_listings: usize, plain: bool) -> Line<'static> {
-    let mut details = Vec::new();
-    if file_reads > 0 {
-        details.push(format!(
-            "{file_reads} file {}",
-            if file_reads == 1 { "read" } else { "reads" }
-        ));
-    }
-    if directory_listings > 0 {
-        details.push(format!(
-            "{directory_listings} directory {}",
-            if directory_listings == 1 {
-                "listing"
-            } else {
-                "listings"
-            }
-        ));
-    }
+fn action_summary_line(actions: &[(String, usize)], plain: bool) -> Line<'static> {
+    let explored = actions
+        .iter()
+        .all(|(name, _)| matches!(name.as_str(), "read_file" | "list_dir"));
+    let details = actions
+        .iter()
+        .map(|(name, count)| action_phrase(name, *count))
+        .collect::<Vec<_>>()
+        .join(" · ");
     Line::from(vec![
-        Span::styled("Explored  ", foreground(MUTED, plain)),
-        Span::styled(details.join(" · "), foreground(MUTED, plain)),
+        Span::styled(
+            if explored { "Explored  " } else { "Actions  " },
+            foreground(MUTED, plain),
+        ),
+        Span::styled(details, foreground(MUTED, plain)),
     ])
+}
+
+fn action_phrase(name: &str, count: usize) -> String {
+    let (singular, plural) = match name {
+        "read_file" => ("file read", "file reads"),
+        "list_dir" => ("directory listing", "directory listings"),
+        "run_check" => ("project check", "project checks"),
+        "update_plan" => ("plan update", "plan updates"),
+        "knowledge_search" => ("knowledge search", "knowledge searches"),
+        "knowledge_recall" => ("knowledge recall", "knowledge recalls"),
+        _ => {
+            let noun = tool_label(name).to_lowercase();
+            return format!("{count} {noun}{}", if count == 1 { "" } else { "s" });
+        }
+    };
+    format!("{count} {}", if count == 1 { singular } else { plural })
 }
 
 #[derive(Clone, Copy)]
@@ -638,7 +788,12 @@ fn concise_label(label: &str) -> String {
     label
 }
 
-fn markdown_line(text: &str, plain: bool, content_tone: Color) -> Line<'static> {
+fn markdown_line(
+    text: &str,
+    plain: bool,
+    content_tone: Color,
+    markup_tone: Color,
+) -> Line<'static> {
     let mut spans = Vec::new();
 
     if let Some((indent_end, marker_end)) = heading_prefix(text) {
@@ -650,7 +805,8 @@ fn markdown_line(text: &str, plain: bool, content_tone: Color) -> Line<'static> 
         }
         spans.extend(inline_spans(
             &text[marker_end..],
-            strong(accent(), plain),
+            strong(markup_tone, plain),
+            markup_tone,
             plain,
         ));
     } else if let Some((indent_end, marker_end)) = list_prefix(text) {
@@ -667,6 +823,7 @@ fn markdown_line(text: &str, plain: bool, content_tone: Color) -> Line<'static> 
         spans.extend(inline_spans(
             &text[marker_end..],
             foreground(content_tone, plain),
+            markup_tone,
             plain,
         ));
     } else if let Some((indent_end, marker_end)) = quote_prefix(text) {
@@ -683,10 +840,16 @@ fn markdown_line(text: &str, plain: bool, content_tone: Color) -> Line<'static> 
         spans.extend(inline_spans(
             &text[marker_end..],
             foreground(content_tone, plain),
+            markup_tone,
             plain,
         ));
     } else {
-        spans.extend(inline_spans(text, foreground(content_tone, plain), plain));
+        spans.extend(inline_spans(
+            text,
+            foreground(content_tone, plain),
+            markup_tone,
+            plain,
+        ));
     }
 
     Line::from(spans)
@@ -765,7 +928,7 @@ struct InlineMarker {
     partner: Option<usize>,
 }
 
-fn inline_spans(text: &str, base: Style, plain: bool) -> Vec<Span<'static>> {
+fn inline_spans(text: &str, base: Style, markup_tone: Color, plain: bool) -> Vec<Span<'static>> {
     let mut markers = inline_markers(text);
     pair_code(&mut markers);
     pair_emphasis(text, &mut markers);
@@ -787,7 +950,7 @@ fn inline_spans(text: &str, base: Style, plain: bool) -> Vec<Span<'static>> {
             );
             let end = markers[close].start;
             let code_style =
-                foreground(accent(), plain).add_modifier(base.add_modifier | Modifier::BOLD);
+                foreground(markup_tone, plain).add_modifier(base.add_modifier | Modifier::BOLD);
             push_styled(&mut spans, &text[marker.end..end], code_style);
             raw_start = markers[close].end;
             marker_index = close + 1;
@@ -1077,20 +1240,23 @@ mod tests {
             text: "# Summary\n- Use **bold**, *emphasis*, and `code`.\nUnsupported ~~markup~~ stays literal.",
         }];
         let lines = lines(&entries, false);
-        assert_eq!(content(&lines[1]), "Summary");
-        assert_eq!(content(&lines[2]), "- Use bold, emphasis, and code.");
-        assert_eq!(content(&lines[3]), "Unsupported ~~markup~~ stays literal.");
+        assert_eq!(content(&lines[0]), "Summary");
+        assert_eq!(content(&lines[1]), "- Use bold, emphasis, and code.");
+        assert_eq!(
+            content(&lines[2]),
+            "• Unsupported ~~markup~~ stays literal."
+        );
         assert!(
-            lines[1].spans[0]
+            lines[0].spans[0]
                 .style
                 .add_modifier
                 .contains(Modifier::BOLD)
         );
-        assert!(lines[2].spans.iter().any(|span| span.content == "code"
+        assert!(lines[1].spans.iter().any(|span| span.content == "code"
             && span.style.fg == Some(accent())
             && span.style.add_modifier.contains(Modifier::BOLD)));
         assert!(
-            lines[2]
+            lines[1]
                 .spans
                 .iter()
                 .any(|span| span.content == "- " && span.style.fg == Some(MUTED))
@@ -1149,10 +1315,9 @@ mod tests {
                 "!  File read failed",
                 "Explored  1 file read",
                 "",
-                "◆ Rydex",
-                "First paragraph.",
+                "• First paragraph.",
                 "",
-                "Second paragraph.",
+                "  Second paragraph.",
             ]
         );
     }
@@ -1206,8 +1371,7 @@ mod tests {
         assert_eq!(
             rendered,
             [
-                "Explored  2 file reads · 1 directory listing",
-                "Plan  updated",
+                "Actions  2 file reads · 1 directory listing · 1 plan update",
                 "Patch  completed",
                 "Patch  completed",
                 "!  File read failed",
@@ -1228,7 +1392,7 @@ mod tests {
                 .all(|span| span.style.fg == Some(MUTED))
         );
         assert!(
-            rendered_lines[1]
+            rendered_lines[9]
                 .spans
                 .iter()
                 .all(|span| span.style.fg == Some(MUTED))
@@ -1236,7 +1400,7 @@ mod tests {
     }
 
     #[test]
-    fn short_plain_prompts_share_a_line_and_rich_prompts_keep_the_speaker() {
+    fn rich_prompts_start_with_the_prompt_and_plain_mode_keeps_the_speaker() {
         let short = [Entry {
             label: "user",
             text: "test",
@@ -1245,7 +1409,8 @@ mod tests {
         assert_eq!(content(&rendered[0]), "› test");
         assert_eq!(rendered[0].spans[0].content, "› ");
         assert_eq!(rendered[0].spans[0].style.fg, Some(accent()));
-        assert_eq!(rendered[0].spans[1].style.fg, Some(TEXT));
+        assert_eq!(rendered[0].spans[1].style.fg, Some(USER_TEXT));
+        assert_eq!(rendered[0].style.bg, Some(USER_BAND));
         let plain = lines(&short, true);
         assert_eq!(content(&plain[0]), "You  test");
         assert_eq!(plain[0].spans[0].content, "You  ");
@@ -1256,32 +1421,44 @@ mod tests {
             text: "This prompt is intentionally longer than the compact one line limit so it stays readable.",
         }];
         let rendered = lines(&long, false);
-        assert_eq!(content(&rendered[0]), "› You");
-        assert_eq!(content(&rendered[1]), long[0].text);
+        assert_eq!(content(&rendered[0]), format!("› {}", long[0].text));
+        assert_eq!(rendered.len(), 1);
 
         let markdown = [Entry {
             label: "you",
             text: "Run `cargo test` please.",
         }];
         let rendered = lines(&markdown, false);
-        assert_eq!(content(&rendered[0]), "› You");
-        assert_eq!(content(&rendered[1]), "Run cargo test please.");
-        let code = rendered[1]
+        assert_eq!(content(&rendered[0]), "› Run cargo test please.");
+        let code = rendered[0]
             .spans
             .iter()
             .find(|span| span.content == "cargo test")
             .unwrap();
-        assert_eq!(code.style.fg, Some(accent()));
+        assert_eq!(code.style.fg, Some(USER_TEXT));
         assert!(code.style.add_modifier.contains(Modifier::BOLD));
 
         let multiline = [Entry {
             label: "you",
-            text: "first line\nsecond line",
+            text: "first line\n\nsecond line",
         }];
         let rendered = lines(&multiline, false);
-        assert_eq!(content(&rendered[0]), "› You");
-        assert_eq!(content(&rendered[1]), "first line");
-        assert_eq!(content(&rendered[2]), "second line");
+        assert_eq!(content(&rendered[0]), "› first line");
+        assert_eq!(content(&rendered[1]), " ");
+        assert_eq!(rendered[1].style.bg, Some(USER_BAND));
+        assert_eq!(content(&rendered[2]), "  second line");
+
+        let rich = [Entry {
+            label: "user",
+            text: "# Request\n- Keep **the list** and `code`.\n```rust\n    fn main() {}\n```",
+        }];
+        let rendered = lines(&rich, false);
+        assert_eq!(content(&rendered[0]), "› Request");
+        assert_eq!(content(&rendered[1]), "  - Keep the list and code.");
+        assert_eq!(content(&rendered[2]), "╭─ rust");
+        assert_eq!(content(&rendered[3]), "│      fn main() {}");
+        assert_eq!(content(&rendered[4]), "╰─");
+        assert!(rendered.iter().all(|line| line.style.bg == Some(USER_BAND)));
     }
 
     #[test]
@@ -1297,21 +1474,18 @@ mod tests {
             },
         ];
         let rendered = lines(&entries, false);
-        assert_eq!(content(&rendered[1]), "Check status.");
-        assert_eq!(content(&rendered[0]), "› You");
+        assert_eq!(content(&rendered[0]), "› Check status.");
         assert_eq!(rendered[0].spans[0].style.fg, Some(accent()));
-        let prompt_emphasis = rendered[1]
+        let prompt_emphasis = rendered[0]
             .spans
             .iter()
             .find(|span| span.content == "status")
             .unwrap();
-        assert_eq!(prompt_emphasis.style.fg, Some(TEXT));
+        assert_eq!(prompt_emphasis.style.fg, Some(USER_TEXT));
         assert!(prompt_emphasis.style.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(content(&rendered[4]), "Status is ready.");
-        assert_eq!(content(&rendered[3]), format!("◆ {}", crate::brand::NAME));
-        assert_eq!(rendered[3].spans[0].style.fg, Some(accent()));
-        assert_eq!(rendered[3].spans[1].style.fg, Some(TEXT));
-        let response_emphasis = rendered[4]
+        assert_eq!(content(&rendered[2]), "• Status is ready.");
+        assert_eq!(rendered[2].spans[0].style.fg, Some(accent()));
+        let response_emphasis = rendered[2]
             .spans
             .iter()
             .find(|span| span.content == "ready")
@@ -1340,10 +1514,10 @@ mod tests {
             text: "```rust\n    println!(\"still streaming\");",
         }];
         let lines = lines(&entries, false);
-        assert_eq!(content(&lines[1]), "╭─ rust");
-        assert_eq!(lines[1].style.fg, Some(MUTED));
-        assert!(!lines[1].style.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(content(&lines[2]), "│      println!(\"still streaming\");");
+        assert_eq!(content(&lines[0]), "╭─ rust");
+        assert_eq!(lines[0].style.fg, Some(MUTED));
+        assert!(!lines[0].style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(content(&lines[1]), "│      println!(\"still streaming\");");
         let plain = super::lines(&entries, true);
         assert_eq!(content(&plain[1]), "```rust");
         assert_eq!(content(&plain[2]), "    println!(\"still streaming\");");
@@ -1356,12 +1530,12 @@ mod tests {
             text: "```rust\nlet count = 2;\n```",
         }];
         let rendered = lines(&entries, false);
-        assert_eq!(content(&rendered[1]), "╭─ rust");
-        assert_eq!(rendered[1].style.fg, Some(MUTED));
-        assert_eq!(content(&rendered[2]), "│  let count = 2;");
-        assert_eq!(rendered[2].spans[1].style.fg, Some(TEXT));
-        assert_eq!(content(&rendered[3]), "╰─");
-        assert_eq!(rendered[3].style.fg, Some(MUTED));
+        assert_eq!(content(&rendered[0]), "╭─ rust");
+        assert_eq!(rendered[0].style.fg, Some(MUTED));
+        assert_eq!(content(&rendered[1]), "│  let count = 2;");
+        assert_eq!(rendered[1].spans[1].style.fg, Some(TEXT));
+        assert_eq!(content(&rendered[2]), "╰─");
+        assert_eq!(rendered[2].style.fg, Some(MUTED));
     }
 
     #[test]
@@ -1371,24 +1545,24 @@ mod tests {
             text: "```diff\ndiff --git a/src/lib.rs b/src/lib.rs\nindex 123..456 100644\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old value\n+new value\n+++ counter\n same value\n```",
         }];
         let rendered = lines(&entries, false);
-        assert_eq!(content(&rendered[1]), "╭─ diff");
+        assert_eq!(content(&rendered[0]), "╭─ diff");
         assert_eq!(
-            content(&rendered[2]),
+            content(&rendered[1]),
             "│  diff --git a/src/lib.rs b/src/lib.rs"
         );
-        assert_eq!(content(&rendered[5]), "│  +++ b/src/lib.rs");
-        assert_eq!(content(&rendered[6]), "│  @@ -1,2 +1,2 @@");
-        assert_eq!(content(&rendered[7]), "│  -old value");
-        assert_eq!(content(&rendered[8]), "│  +new value");
-        assert_eq!(content(&rendered[9]), "│  +++ counter");
-        assert_eq!(content(&rendered[10]), "│   same value");
-        assert_eq!(rendered[2].spans[1].style.fg, Some(DIFF_BLUE));
+        assert_eq!(content(&rendered[4]), "│  +++ b/src/lib.rs");
+        assert_eq!(content(&rendered[5]), "│  @@ -1,2 +1,2 @@");
+        assert_eq!(content(&rendered[6]), "│  -old value");
+        assert_eq!(content(&rendered[7]), "│  +new value");
+        assert_eq!(content(&rendered[8]), "│  +++ counter");
+        assert_eq!(content(&rendered[9]), "│   same value");
+        assert_eq!(rendered[1].spans[1].style.fg, Some(DIFF_BLUE));
+        assert_eq!(rendered[4].spans[1].style.fg, Some(DIFF_BLUE));
         assert_eq!(rendered[5].spans[1].style.fg, Some(DIFF_BLUE));
         assert_eq!(rendered[6].spans[1].style.fg, Some(DIFF_BLUE));
-        assert_eq!(rendered[7].spans[1].style.fg, Some(DIFF_BLUE));
+        assert_eq!(rendered[7].spans[1].style.fg, Some(DIFF_GREEN));
         assert_eq!(rendered[8].spans[1].style.fg, Some(DIFF_GREEN));
-        assert_eq!(rendered[9].spans[1].style.fg, Some(DIFF_GREEN));
-        assert_eq!(rendered[10].spans[1].style.fg, Some(MUTED));
+        assert_eq!(rendered[9].spans[1].style.fg, Some(MUTED));
 
         let plain = lines(&entries, true);
         assert_eq!(content(&plain[7]), "-old value");
@@ -1405,8 +1579,8 @@ mod tests {
             text: "```PATCH\n@@ -1 +1 @@\n-old\n+new\n```",
         }];
         let rendered = lines(&patch_fence, false);
-        assert_eq!(rendered[3].spans[1].style.fg, Some(DIFF_BLUE));
-        assert_eq!(rendered[4].spans[1].style.fg, Some(DIFF_GREEN));
+        assert_eq!(rendered[2].spans[1].style.fg, Some(DIFF_BLUE));
+        assert_eq!(rendered[3].spans[1].style.fg, Some(DIFF_GREEN));
     }
 
     #[test]
@@ -1472,10 +1646,10 @@ mod tests {
             text: "```rust\n+increment\n-remove\n```",
         }];
         let rendered = lines(&source, false);
-        assert_eq!(content(&rendered[2]), "│  +increment");
-        assert_eq!(content(&rendered[3]), "│  -remove");
+        assert_eq!(content(&rendered[1]), "│  +increment");
+        assert_eq!(content(&rendered[2]), "│  -remove");
+        assert_eq!(rendered[1].spans[1].style.fg, Some(TEXT));
         assert_eq!(rendered[2].spans[1].style.fg, Some(TEXT));
-        assert_eq!(rendered[3].spans[1].style.fg, Some(TEXT));
     }
 
     #[test]
@@ -1596,6 +1770,24 @@ mod tests {
             rendered
                 .iter()
                 .any(|line| content(line) == "File edit  completed")
+        );
+
+        let patch_completion = [
+            Entry {
+                label: "tool",
+                text: "apply_patch completed",
+            },
+            Entry {
+                label: "diff",
+                text: patch_text,
+            },
+        ];
+        let rendered = lines(&patch_completion, false);
+        assert_eq!(content(&rendered[0]), "Patch  completed");
+        assert!(
+            rendered
+                .iter()
+                .any(|line| content(line) == "Edited  src/main.rs")
         );
     }
 

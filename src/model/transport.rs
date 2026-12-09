@@ -10,6 +10,7 @@ use super::MAX_TOOL_CALLS;
 pub(super) struct MappedEvent {
     pub chunks: Vec<Value>,
     pub terminal: bool,
+    pub generation_delta: bool,
 }
 
 impl MappedEvent {
@@ -17,6 +18,7 @@ impl MappedEvent {
         Self {
             chunks: Vec::new(),
             terminal: false,
+            generation_delta: false,
         }
     }
 
@@ -24,6 +26,7 @@ impl MappedEvent {
         Self {
             chunks: vec![chunk],
             terminal: false,
+            generation_delta: false,
         }
     }
 
@@ -31,6 +34,7 @@ impl MappedEvent {
         Self {
             chunks,
             terminal: true,
+            generation_delta: false,
         }
     }
 }
@@ -66,11 +70,24 @@ impl StreamMapper {
     }
 
     pub fn map(&mut self, event: Value) -> Result<MappedEvent> {
-        match self.protocol {
+        let generation_delta = has_generation_delta(self.protocol, &event);
+        let metrics = if has_provider_metric_payload(&event) {
+            normalize_provider_metrics(&event)
+        } else {
+            Value::Null
+        };
+        let mut mapped = match self.protocol {
             super::Protocol::ChatCompletions => Ok(MappedEvent::chunk(event)),
             super::Protocol::OpenAiResponses => self.map_responses(event),
             super::Protocol::AnthropicMessages => self.map_anthropic(event),
+        }?;
+        mapped.generation_delta = generation_delta;
+        if metrics.as_object().is_some_and(|values| !values.is_empty()) {
+            for chunk in &mut mapped.chunks {
+                chunk["provider_metrics"] = metrics.clone();
+            }
         }
+        Ok(mapped)
     }
 
     pub fn provider_items(&self) -> Result<Option<Value>> {
@@ -497,6 +514,185 @@ impl StreamMapper {
         }
         MappedEvent::chunk(json!({"choices":[{"delta":{"tool_calls":[call]}}]}))
     }
+}
+
+fn has_generation_delta(protocol: super::Protocol, event: &Value) -> bool {
+    match protocol {
+        super::Protocol::ChatCompletions => {
+            let delta = &event["choices"][0]["delta"];
+            delta["content"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty())
+                || delta["reasoning_content"]
+                    .as_str()
+                    .is_some_and(|text| !text.is_empty())
+                || delta["reasoning"]
+                    .as_str()
+                    .is_some_and(|text| !text.is_empty())
+                || delta["tool_calls"]
+                    .as_array()
+                    .is_some_and(|calls| !calls.is_empty())
+        }
+        super::Protocol::OpenAiResponses => {
+            matches!(
+                event["type"].as_str(),
+                Some(
+                    "response.output_text.delta"
+                        | "response.refusal.delta"
+                        | "response.reasoning_summary_text.delta"
+                        | "response.reasoning_text.delta"
+                        | "response.function_call_arguments.delta"
+                )
+            ) && event["delta"]
+                .as_str()
+                .is_some_and(|delta| !delta.is_empty())
+        }
+        super::Protocol::AnthropicMessages => match event["type"].as_str() {
+            Some("content_block_delta") => [
+                event["delta"]["text"].as_str(),
+                event["delta"]["thinking"].as_str(),
+                event["delta"]["partial_json"].as_str(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|delta| !delta.is_empty()),
+            Some("content_block_start") => {
+                event["content_block"]["text"]
+                    .as_str()
+                    .is_some_and(|text| !text.is_empty())
+                    || event["content_block"]["input"]
+                        .as_object()
+                        .is_some_and(|input| !input.is_empty())
+            }
+            _ => false,
+        },
+    }
+}
+
+/// Normalize optional timing/rate extensions from common local and hosted providers.
+/// Token usage itself remains sourced from the protocol-specific usage normalizers.
+fn normalize_provider_metrics(event: &Value) -> Value {
+    let candidates = [
+        event,
+        &event["metrics"],
+        &event["timings"],
+        &event["usage"],
+        &event["response"],
+        &event["response"]["metrics"],
+        &event["response"]["timings"],
+        &event["response"]["usage"],
+        &event["message"],
+        &event["message"]["metrics"],
+        &event["message"]["timings"],
+        &event["message"]["usage"],
+    ];
+    let rate = candidates.iter().find_map(|candidate| {
+        [
+            "generation_tokens_per_second",
+            "completion_tokens_per_second",
+            "eval_tokens_per_second",
+            "tokens_per_second",
+            "predicted_per_second",
+            "eval_rate",
+        ]
+        .iter()
+        .find_map(|key| positive_number(&candidate[key]))
+    });
+    let timing = candidates.iter().find_map(|candidate| {
+        let tokens = [
+            "predicted_n",
+            "eval_count",
+            "eval_tokens",
+            "generated_tokens",
+            "output_tokens",
+            "completion_tokens",
+        ]
+        .iter()
+        .find_map(|key| candidate[key].as_u64())
+        .filter(|tokens| *tokens > 0)?;
+        let milliseconds = positive_number(&candidate["generation_duration_ms"])
+            .or_else(|| positive_number(&candidate["eval_duration_ms"]))
+            .or_else(|| positive_number(&candidate["predicted_ms"]))
+            .or_else(|| positive_number(&candidate["eval_time_ms"]))
+            .or_else(|| {
+                positive_number(&candidate["generation_duration_seconds"])
+                    .map(|seconds| seconds * 1_000.0)
+            })
+            .or_else(|| {
+                positive_number(&candidate["eval_duration_seconds"])
+                    .map(|seconds| seconds * 1_000.0)
+            })
+            .or_else(|| {
+                candidate["eval_duration_ns"]
+                    .as_u64()
+                    .map(|nanos| nanos as f64 / 1_000_000.0)
+                    .filter(|milliseconds| milliseconds.is_finite() && *milliseconds > 0.0)
+            })
+            // Ollama-compatible local servers report eval_duration in nanoseconds.
+            .or_else(|| {
+                candidate["eval_duration"]
+                    .as_u64()
+                    .map(|nanos| nanos as f64 / 1_000_000.0)
+                    .filter(|milliseconds| milliseconds.is_finite() && *milliseconds > 0.0)
+            })?;
+        Some((tokens, milliseconds))
+    });
+    let mut normalized = json!({});
+    if let Some(rate) = rate {
+        normalized["tokens_per_second"] = json!(rate);
+    }
+    if let Some((tokens, milliseconds)) = timing {
+        normalized["eval_tokens"] = json!(tokens);
+        normalized["eval_duration_ms"] = json!(milliseconds);
+    }
+    normalized
+}
+
+fn has_provider_metric_payload(event: &Value) -> bool {
+    const RATE_KEYS: &[&str] = &[
+        "generation_tokens_per_second",
+        "completion_tokens_per_second",
+        "tokens_per_second",
+        "eval_tokens_per_second",
+        "predicted_per_second",
+        "eval_rate",
+        "eval_count",
+        "eval_tokens",
+        "predicted_n",
+        "eval_duration",
+        "eval_duration_ns",
+        "eval_duration_ms",
+        "eval_duration_seconds",
+        "eval_time_ms",
+        "generation_duration_seconds",
+        "predicted_ms",
+        "generation_duration_ms",
+    ];
+    let root_fields = [
+        event,
+        &event["timings"],
+        &event["metrics"],
+        &event["response"]["timings"],
+        &event["response"]["metrics"],
+        &event["message"]["timings"],
+        &event["message"]["metrics"],
+    ];
+    root_fields
+        .iter()
+        .any(|candidate| RATE_KEYS.iter().any(|key| candidate.get(key).is_some()))
+        || [
+            &event["usage"],
+            &event["response"]["usage"],
+            &event["message"]["usage"],
+        ]
+        .iter()
+        .any(|usage| RATE_KEYS.iter().any(|key| usage.get(key).is_some()))
+}
+
+fn positive_number(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .filter(|number| number.is_finite() && *number > 0.0)
 }
 
 pub(super) fn request_payload(
@@ -1275,6 +1471,7 @@ mod tests {
             terminal |= mapped.terminal;
         }
         turn.validate(terminal).unwrap();
+        turn.finalize_metrics(super::super::Protocol::OpenAiResponses, None, 0);
         assert_eq!(turn.text, "read");
         assert_eq!(
             turn.calls[&0].function.arguments,
@@ -1283,6 +1480,7 @@ mod tests {
         assert_eq!(turn.usage["prompt_tokens"], 8);
         assert_eq!(turn.usage["completion_tokens"], 5);
         assert_eq!(turn.usage["prompt_tokens_details"]["cached_tokens"], 2);
+        assert_eq!(turn.metrics.context_tokens, Some(13));
     }
 
     #[test]
@@ -1343,7 +1541,7 @@ mod tests {
         let mut mapper = StreamMapper::new(super::super::Protocol::AnthropicMessages);
         let mut turn = super::super::Turn::default();
         let events = [
-            json!({"type":"message_start","message":{"model":"model","usage":{"input_tokens":10,"output_tokens":1}}}),
+            json!({"type":"message_start","message":{"model":"model","usage":{"input_tokens":10,"output_tokens":1,"cache_read_input_tokens":7,"cache_creation_input_tokens":3}}}),
             json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
             json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"consider "}}),
             json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"signed"}}),
@@ -1379,6 +1577,7 @@ mod tests {
             }
         }
         turn.validate(terminal).unwrap();
+        turn.finalize_metrics(super::super::Protocol::AnthropicMessages, None, 0);
         assert_eq!(turn.text, "need file");
         assert_eq!(
             turn.calls[&0].function.arguments,
@@ -1387,6 +1586,13 @@ mod tests {
         assert_eq!(turn.usage["prompt_tokens"], 10);
         assert_eq!(turn.usage["completion_tokens"], 4);
         assert_eq!(turn.usage["total_tokens"], 14);
+        assert_eq!(turn.usage["prompt_tokens_details"]["cached_tokens"], 7);
+        assert_eq!(
+            turn.usage["prompt_tokens_details"]["cache_creation_tokens"],
+            3
+        );
+        assert_eq!(turn.metrics.input_tokens, Some(20));
+        assert_eq!(turn.metrics.context_tokens, Some(24));
         let history = mapper.provider_items().unwrap().unwrap();
         assert_eq!(history[0]["type"], "thinking");
         assert_eq!(history[0]["thinking"], "consider ");
@@ -1494,6 +1700,106 @@ mod tests {
         server.join().unwrap();
     }
 
+    #[test]
+    fn provider_timings_normalize_native_local_rates_and_nanosecond_eval_durations() {
+        let llamacpp = normalize_provider_metrics(&json!({
+            "timings":{
+                "predicted_n":12,
+                "predicted_ms":300.0,
+                "predicted_per_second":40.0
+            }
+        }));
+        assert_eq!(llamacpp["tokens_per_second"], 40.0);
+        assert_eq!(llamacpp["eval_tokens"], 12);
+        assert_eq!(llamacpp["eval_duration_ms"], 300.0);
+
+        let ollama = normalize_provider_metrics(&json!({
+            "eval_count":6,
+            "eval_duration":300_000_000_u64
+        }));
+        assert_eq!(ollama["eval_tokens"], 6);
+        assert_eq!(ollama["eval_duration_ms"], 300.0);
+        let mut turn = super::super::Turn::default();
+        turn.accept(json!({
+            "usage":{"prompt_tokens":9,"completion_tokens":6,"total_tokens":15},
+            "provider_metrics":ollama,
+            "choices":[]
+        }))
+        .unwrap();
+        turn.finalize_metrics(super::super::Protocol::ChatCompletions, None, 0);
+        assert_eq!(turn.metrics.generation_tokens_per_second, Some(20.0));
+        assert_eq!(
+            turn.metrics.generation_speed_source,
+            Some(super::super::GenerationSpeedSource::ProviderEvalTiming)
+        );
+    }
+
+    #[test]
+    fn chat_responses_and_anthropic_keep_native_timing_on_the_normalized_turn() {
+        let mut chat = StreamMapper::new(super::super::Protocol::ChatCompletions);
+        let mapped = chat
+            .map(json!({
+                "choices":[{"delta":{"content":"hello"}}],
+                "timings":{"predicted_n":5,"predicted_ms":250.0,"predicted_per_second":20.0}
+            }))
+            .unwrap();
+        assert!(mapped.generation_delta);
+        assert_eq!(
+            mapped.chunks[0]["provider_metrics"]["tokens_per_second"],
+            20.0
+        );
+
+        let mut responses = StreamMapper::new(super::super::Protocol::OpenAiResponses);
+        let mapped = responses
+            .map(json!({
+                "type":"response.completed",
+                "response":{
+                    "model":"model",
+                    "usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10},
+                    "timings":{"predicted_n":3,"predicted_ms":150.0,"predicted_per_second":20.0},
+                    "output":[]
+                }
+            }))
+            .unwrap();
+        assert!(!mapped.generation_delta);
+        let mut turn = super::super::Turn::default();
+        for chunk in mapped.chunks {
+            turn.accept(chunk).unwrap();
+        }
+        turn.finalize_metrics(super::super::Protocol::OpenAiResponses, None, 0);
+        assert_eq!(turn.metrics.context_tokens, Some(10));
+        assert_eq!(turn.metrics.generation_tokens_per_second, Some(20.0));
+        assert_eq!(
+            turn.metrics.generation_speed_source,
+            Some(super::super::GenerationSpeedSource::ProviderNative)
+        );
+
+        let mut anthropic = StreamMapper::new(super::super::Protocol::AnthropicMessages);
+        let mapped = anthropic
+            .map(json!({
+                "type":"message_start",
+                "message":{
+                    "model":"model",
+                    "usage":{"input_tokens":11,"output_tokens":1,"cache_read_input_tokens":5,"cache_creation_input_tokens":4},
+                    "timings":{"predicted_n":4,"predicted_ms":200.0,"predicted_per_second":20.0}
+                }
+            }))
+            .unwrap();
+        let mut turn = super::super::Turn::default();
+        for chunk in mapped.chunks {
+            turn.accept(chunk).unwrap();
+        }
+        turn.accept(json!({
+            "usage":{"completion_tokens":4,"total_tokens":15},
+            "choices":[]
+        }))
+        .unwrap();
+        turn.finalize_metrics(super::super::Protocol::AnthropicMessages, None, 0);
+        assert_eq!(turn.metrics.input_tokens, Some(20));
+        assert_eq!(turn.metrics.context_tokens, Some(24));
+        assert_eq!(turn.metrics.generation_tokens_per_second, Some(20.0));
+    }
+
     #[tokio::test]
     async fn responses_http_stream_attaches_bounded_route_scoped_continuation_state() {
         use std::io::{Read, Write};
@@ -1570,6 +1876,18 @@ mod tests {
         assert!(request.starts_with("POST /v1/responses HTTP/1.1"));
         assert!(request.contains("\"max_output_tokens\":64"));
         assert_eq!(turn.text, "ready");
+        assert_eq!(turn.metrics.context_tokens, Some(5));
+        assert_eq!(turn.metrics.generation_tokens_per_second, None);
+        let rows = crate::trace::read(&directory.path().join("trace.jsonl")).unwrap();
+        let persisted = rows
+            .iter()
+            .find(|row| row["event"] == "turn_metrics")
+            .and_then(|row| {
+                crate::trace::turn_metrics(row, super::super::Protocol::OpenAiResponses)
+            })
+            .unwrap();
+        assert_eq!(persisted.context_tokens, Some(5));
+        assert_eq!(persisted.generation_tokens_per_second, None);
         let assistant = turn.assistant();
         assert_eq!(assistant["_provider_state"]["protocol"], "openai_responses");
         assert_eq!(
