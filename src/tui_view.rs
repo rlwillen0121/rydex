@@ -98,7 +98,6 @@ pub(crate) const ACCENT: Color = Color::Rgb(239, 152, 111);
 pub(crate) const WARNING: Color = Color::Rgb(255, 118, 108);
 const SPINNER: [char; 8] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'];
 const PANEL_MIN_HEIGHT: u16 = 10;
-const PANEL_MAX_HEIGHT: u16 = 26;
 
 pub(crate) const WORKSPACE_SHORTCUTS: [(&str, &str, &str); 4] = [
     ("Saved sessions", "Ctrl+O", "/sessions"),
@@ -112,15 +111,6 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
     if area.width < 2 || area.height < 2 {
         return ScrollLimit::Hidden;
     }
-    let area = area.inner(Margin {
-        horizontal: if area.width >= 48 { 2 } else { 0 },
-        vertical: u16::from(area.height >= 18),
-    });
-    let area = Rect {
-        x: area.x + area.width.saturating_sub(116) / 2,
-        width: area.width.min(116),
-        ..area
-    };
     let notice = view.notice;
     let notice_height = u16::from(notice.is_some());
 
@@ -253,7 +243,7 @@ fn draw_overlay(
     panel: &PanelView<'_>,
     notice: Option<&Entry<'_>>,
 ) -> ScrollLimit {
-    let max_height = area.height.min(PANEL_MAX_HEIGHT);
+    let max_height = area.height;
     let header = if area.height >= 8 { 2 } else { 1 };
     let fixed = header + u16::from(notice.is_some()) + 1;
     let available = Rect {
@@ -663,7 +653,7 @@ fn team_panel_height(plain: bool, team: &TeamView<'_>, width: u16) -> u16 {
         .line_count(room.width.max(1))
         .min(usize::from(u16::MAX)) as u16;
     let role_rows = if wide {
-        team.roles.len().min(usize::from(PANEL_MAX_HEIGHT)) as u16
+        team.roles.len().min(usize::from(u16::MAX)) as u16
     } else {
         team.roles.len().min(4) as u16
     };
@@ -709,18 +699,6 @@ fn draw_workspace(frame: &mut Frame<'_>, view: &View<'_>, area: Rect, welcome: b
     } else {
         area
     };
-    // Give the opening mark a little room above it on a tall terminal.
-    let inset = if welcome {
-        content.height.saturating_sub(6) / 3
-    } else {
-        0
-    };
-    let content = Rect::new(
-        content.x,
-        content.y + inset,
-        content.width,
-        content.height - inset,
-    );
     let panes = if wide {
         Layout::horizontal([Constraint::Min(0), Constraint::Length(25)]).split(content)
     } else {
@@ -1153,6 +1131,37 @@ mod tests {
     }
 
     #[test]
+    fn wide_workspace_anchors_to_the_terminal_edges() {
+        let width = 150;
+        let height = 48;
+        let active = sample(false);
+        let mut welcome = sample(false);
+        welcome.transcript = &[];
+        welcome.attempt = None;
+        welcome.status = "ready";
+        welcome.prompt = "";
+        welcome.cursor = 0;
+
+        for view in [&welcome, &active] {
+            let screen = render(width, height, view);
+            let rows: Vec<_> = screen.lines().collect();
+            let border = rows[usize::from(height) - 4];
+            assert!(
+                border.starts_with('╭') && border.ends_with('╮'),
+                "composer should span the terminal: {border:?}"
+            );
+            assert!(rows.last().unwrap().contains("Enter"));
+        }
+        let welcome_screen = render(width, height, &welcome);
+        assert!(
+            welcome_screen
+                .lines()
+                .take(3)
+                .any(|row| row.contains("New session"))
+        );
+    }
+
+    #[test]
     fn fresh_workspace_surfaces_the_session_controls_before_the_first_prompt() {
         let mut view = sample(false);
         view.transcript = &[];
@@ -1196,9 +1205,9 @@ mod tests {
             })
             .expect("draw rich header");
         let buffer = terminal.backend().buffer();
-        assert_eq!(buffer[(2, 1)].bg, ACCENT);
-        assert_eq!(buffer[(3, 1)].symbol(), "R");
-        assert_eq!(buffer[(3, 1)].bg, ACCENT);
+        assert_eq!(buffer[(0, 0)].bg, ACCENT);
+        assert_eq!(buffer[(1, 0)].symbol(), "R");
+        assert_eq!(buffer[(1, 0)].bg, ACCENT);
 
         let mut plain = view;
         plain.plain = true;
@@ -1611,5 +1620,8 @@ mod tests {
         let bottom = render(42, 12, &view);
         assert!(bottom.contains("event 49"));
         assert!(!bottom.contains("event 0"));
+        let tall = render(150, 48, &view);
+        assert!(tall.contains("event 10"));
+        assert!(tall.lines().last().unwrap().contains("Esc back"));
     }
 }

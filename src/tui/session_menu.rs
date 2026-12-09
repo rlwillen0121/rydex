@@ -14,7 +14,6 @@ use crate::tui_view::{ACCENT, MUTED, WARNING, panel_block, sanitize_terminal, se
 
 const MAX_SESSIONS: usize = 500;
 const MAX_FILTER_CHARS: usize = 160;
-const MAX_VISIBLE_SESSIONS: usize = 8;
 const PAGE_STEP: usize = 8;
 
 pub(crate) struct SessionMenu {
@@ -204,8 +203,7 @@ impl SessionMenu {
         let framed = uses_frame(area, plain);
         let result_width = area.width.saturating_sub(if framed { 4 } else { 0 });
         let compact = result_width < 76;
-        let visible_rows =
-            self.sessions.len().clamp(1, MAX_VISIBLE_SESSIONS) as u16 * if compact { 2 } else { 1 };
+        let visible_rows = self.sessions.len().max(1) as u16 * if compact { 2 } else { 1 };
         let unframed = 2 + visible_rows; // title, filter, and results
         let framed_height = 3 + visible_rows; // filter, results, and top/bottom borders
         if framed {
@@ -661,10 +659,13 @@ mod tests {
     fn preferred_height_is_stable_while_filtering_and_capped_to_viewport() {
         let (_root, app, workspace, _other_workspace) = app();
         add_attempt(&app, &workspace, "find this session", None, false);
-        add_attempt(&app, &workspace, "another session", None, false);
+        for index in 0..12 {
+            add_attempt(&app, &workspace, &format!("Session {index}"), None, false);
+        }
         let mut menu = SessionMenu::load(&app, &workspace, None).unwrap();
         let viewport = Rect::new(0, 0, 100, 20);
         let preferred = menu.preferred_height(viewport, false);
+        assert_eq!(preferred, 16); // Filter, 13 results, and both borders.
 
         for ch in "find".chars() {
             menu.key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));

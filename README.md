@@ -20,7 +20,7 @@ cd /path/to/your/project
 rydex
 ```
 
-The welcome screen shows a copper R mark. If your shell sets `NO_COLOR`, launch with `env -u NO_COLOR rydex` to see the color theme. Press F1 to check the version of the running TUI.
+Rydex fills the terminal pane and resizes with it. The copper R sits at the top left and the prompt spans the bottom. If your shell sets `NO_COLOR`, launch with `env -u NO_COLOR rydex` to see the color theme. Press F1 to check the version of the running TUI.
 
 Rydex uses local Qwen4 at `http://127.0.0.1:8296/v1` by default. If you use a different model server, follow the provider setup below. Register a folder with `rydex init .` for project settings and a saved team.
 
