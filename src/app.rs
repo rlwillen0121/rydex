@@ -140,6 +140,8 @@ impl App {
             staffing_goal: Default::default(),
             instructions: String::new(),
             permissions: None,
+            permission_mode_explicit: false,
+            approval_session_id: None,
             decision_policy: None,
             approval: None,
             mcp: Vec::new(),
@@ -230,9 +232,11 @@ impl App {
         options.explicit_model = true;
         options.explicit_effort = true;
         options.protocol = run.protocol;
+        options.project_scope.clone_from(&run.project_id);
         options.role_slug.clone_from(&run.role);
         options.team_run_id.clone_from(&run.team_run_id);
         options.resumed_from = Some(run.id.clone());
+        options.approval_session_id = Some(run.session_id.as_deref().unwrap_or(&run.id).to_owned());
         options.write_scope.clone_from(&run.write_scope);
         if restore_check {
             let (check, explicit) = self.runs.load_check(&run.id)?;
@@ -308,6 +312,15 @@ impl App {
         project: Option<&Project>,
         mode: Option<crate::permissions::Mode>,
     ) -> Result<()> {
+        let selected_mode = options
+            .permission_mode_explicit
+            .then(|| {
+                options
+                    .permissions
+                    .as_ref()
+                    .map(|permissions| permissions.mode)
+            })
+            .flatten();
         let mut permissions = if let Some(project) = project {
             crate::permissions::Permissions::load(&self.data_dir, &project.id)?
         } else {
@@ -315,9 +328,47 @@ impl App {
         };
         if let Some(mode) = mode {
             permissions.mode = mode;
+            options.permission_mode_explicit = true;
+        } else if let Some(mode) = selected_mode {
+            // A current explicit choice (for example `/mode read-only`) takes
+            // precedence over a saved session or the project's current policy.
+            permissions.mode = mode;
+        } else if let Some(parent) = options.resumed_from.as_deref()
+            && let Some(saved) = self.runs.load_permission_mode(parent)?
+        {
+            permissions.mode = saved.mode;
+            options.permission_mode_explicit = saved.explicit;
+        } else {
+            permissions.mode = safe_project_mode(permissions.mode);
         }
         options.permissions = Some(permissions);
         Ok(())
+    }
+
+    /// Change the active mode without discarding project rules or roots.
+    pub fn set_permission_mode(&self, options: &mut Options, mode: crate::permissions::Mode) {
+        options
+            .permissions
+            .get_or_insert_with(crate::permissions::Permissions::default)
+            .mode = mode;
+        options.permission_mode_explicit = true;
+    }
+
+    /// Apply a saved attempt's mode unless a current explicit operator choice
+    /// must remain in force. Returns whether a saved mode was applied.
+    pub fn apply_run_permission_mode(&self, options: &mut Options, run_id: &str) -> Result<bool> {
+        if options.permission_mode_explicit && options.permissions.is_some() {
+            return Ok(false);
+        }
+        let Some(saved) = self.runs.load_permission_mode(run_id)? else {
+            return Ok(false);
+        };
+        options
+            .permissions
+            .get_or_insert_with(crate::permissions::Permissions::default)
+            .mode = saved.mode;
+        options.permission_mode_explicit = saved.explicit;
+        Ok(true)
     }
 
     pub fn use_project_tools(
@@ -333,8 +384,10 @@ impl App {
             && options
                 .permissions
                 .as_ref()
-                .is_none_or(|policy| policy.mode != crate::permissions::Mode::Plan)
+                .is_some_and(|policy| !policy.mode.native_sandbox())
         {
+            // Native confined modes intentionally leave MCP connectors
+            // unavailable: current stdio discovery can execute unsandboxed.
             let role = options.role_slug.as_deref().unwrap_or("assistant");
             options.mcp = crate::mcp::Registry::load(&self.data_dir, Some(&project.id))?
                 .entries
@@ -406,6 +459,7 @@ impl App {
     ) -> Result<RunRecord> {
         ensure!(!prompt.trim().is_empty(), "prompt is empty");
         let mut saved_project_id = None;
+        let mut pending_approval: Option<(String, crate::decisions::Approval)> = None;
         if let Some(parent) = &options.resumed_from {
             let previous = self.runs.load(parent)?;
             saved_project_id.clone_from(&previous.project_id);
@@ -430,7 +484,7 @@ impl App {
                             && previous.connection_id == options.connection_id,
                         "resume a one-time approval in its original session with the same workspace and model route"
                     );
-                    options.approval = Some(approval);
+                    pending_approval = Some((parent.clone(), approval));
                 }
                 apply_decision(&mut history, card, reply);
             }
@@ -450,6 +504,19 @@ impl App {
             };
             options.permissions = Some(permissions);
         }
+        if !options.permission_mode_explicit
+            && let Some(parent) = options.resumed_from.clone()
+        {
+            self.apply_run_permission_mode(&mut options, &parent)?;
+        }
+        if options.permissions.is_none() {
+            options.permissions = Some(crate::permissions::Permissions::default());
+        }
+        if !options.permission_mode_explicit
+            && let Some(policy) = options.permissions.as_mut()
+        {
+            policy.mode = safe_project_mode(policy.mode);
+        }
         if options.check.is_empty()
             && let Some(parent) = &options.resumed_from
         {
@@ -458,7 +525,22 @@ impl App {
             options.check_is_explicit = explicit;
         }
         options.configure_default_check();
-        let agent = Agent::new(options.clone())?;
+        if let Some((parent, approval)) = pending_approval {
+            ensure!(
+                approval.matches(
+                    &approval.tool,
+                    &approval.arguments,
+                    &options.workspace,
+                    &options.check,
+                ),
+                "the saved approval no longer matches this workspace or configured check"
+            );
+            // Route, workspace, and exact configured-check receipt are now
+            // validated. Claim atomically before dispatch can begin.
+            self.runs.claim_approved_decision(&parent)?;
+            options.approval = Some(approval);
+        }
+        let mut agent = Agent::new(options.clone())?;
         ensure!(
             !self.data_dir.starts_with(agent.workspace()),
             "data directory must be outside the workspace"
@@ -514,6 +596,25 @@ impl App {
             && options.team_run_id.is_none()
             && options.project_scope.is_some();
         let (mut record, _owner) = self.runs.start(record)?;
+        agent.set_approval_session_id(
+            record
+                .session_id
+                .as_deref()
+                .unwrap_or(&record.id)
+                .to_owned(),
+        );
+        let effective_mode = options
+            .permissions
+            .as_ref()
+            .expect("effective permissions were initialized")
+            .mode;
+        self.runs.save_permission_mode(
+            &record.id,
+            crate::run_store::PermissionModeState {
+                mode: effective_mode,
+                explicit: options.permission_mode_explicit,
+            },
+        )?;
         if !options.check.is_empty() {
             self.runs
                 .save_check(&record.id, &options.check, options.check_is_explicit)?;
@@ -625,6 +726,17 @@ pub(crate) fn env_preferred(primary: &str, legacy: &str) -> Option<String> {
     std::env::var(primary)
         .ok()
         .or_else(|| std::env::var(legacy).ok())
+}
+
+/// Old project files are readable, but their full-access defaults must not be
+/// silently promoted into a fresh native session.
+fn safe_project_mode(mode: crate::permissions::Mode) -> crate::permissions::Mode {
+    use crate::permissions::Mode;
+    match mode {
+        Mode::Yolo | Mode::BypassPermissions | Mode::Default | Mode::AcceptEdits => Mode::Ask,
+        Mode::Plan | Mode::DontAsk => Mode::ReadOnly,
+        mode => mode,
+    }
 }
 
 fn default_data_dir(base: &Path) -> PathBuf {
@@ -757,6 +869,115 @@ mod brand_tests {
         assert_eq!(resumed.key_env.as_deref(), Some("REVIEW_PROVIDER_KEY"));
         assert_eq!(resumed.role_slug.as_deref(), Some("reviewer"));
         assert_eq!(resumed.team_run_id.as_deref(), Some("root-session"));
+    }
+
+    #[test]
+    fn permission_modes_are_restored_without_importing_yolo_or_losing_rules() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let app = App::open(Some(data.path().join("state"))).unwrap();
+        let project = app.projects.add(workspace.path(), None).unwrap();
+        let mut configured = crate::permissions::Permissions::default();
+        configured.rules.push(crate::permissions::Rule::new(
+            crate::permissions::Effect::Deny,
+            "edit_file",
+            Some("private"),
+        ));
+        configured.folders.push(workspace.path().join("src"));
+        configured.references.push(workspace.path().join("docs"));
+        for (persisted_mode, expected_mode) in [
+            (
+                crate::permissions::Mode::Yolo,
+                crate::permissions::Mode::Ask,
+            ),
+            (
+                crate::permissions::Mode::BypassPermissions,
+                crate::permissions::Mode::Ask,
+            ),
+            (
+                crate::permissions::Mode::AcceptEdits,
+                crate::permissions::Mode::Ask,
+            ),
+            (
+                crate::permissions::Mode::Default,
+                crate::permissions::Mode::Ask,
+            ),
+            (
+                crate::permissions::Mode::Plan,
+                crate::permissions::Mode::ReadOnly,
+            ),
+            (
+                crate::permissions::Mode::DontAsk,
+                crate::permissions::Mode::ReadOnly,
+            ),
+        ] {
+            configured.mode = persisted_mode;
+            configured.save(&app.data_dir, &project.id).unwrap();
+            let mut fresh = app.options(workspace.path().to_owned());
+            app.use_permissions(&mut fresh, Some(&project), None)
+                .unwrap();
+            let fresh_policy = fresh.permissions.as_ref().unwrap();
+            assert_eq!(fresh_policy.mode, expected_mode);
+            assert_eq!(fresh_policy.rules, configured.rules);
+            assert_eq!(fresh_policy.folders, configured.folders);
+            assert_eq!(fresh_policy.references, configured.references);
+        }
+        let mut explicit_legacy = app.options(workspace.path().to_owned());
+        app.use_permissions(
+            &mut explicit_legacy,
+            Some(&project),
+            Some(crate::permissions::Mode::BypassPermissions),
+        )
+        .unwrap();
+        assert_eq!(
+            explicit_legacy.permissions.as_ref().unwrap().mode,
+            crate::permissions::Mode::BypassPermissions
+        );
+        assert!(explicit_legacy.permission_mode_explicit);
+
+        let pending = RunRecord::pending(
+            workspace.path(),
+            "continue the work",
+            "test-model",
+            "http://localhost:1234",
+            "low",
+        );
+        let (saved, _owner) = app.runs.start(pending).unwrap();
+        app.runs
+            .save_permission_mode(
+                &saved.id,
+                crate::run_store::PermissionModeState {
+                    mode: crate::permissions::Mode::Yolo,
+                    explicit: true,
+                },
+            )
+            .unwrap();
+
+        let mut resumed = app.options(workspace.path().to_owned());
+        resumed.resumed_from = Some(saved.id.clone());
+        app.use_permissions(&mut resumed, Some(&project), None)
+            .unwrap();
+        assert_eq!(
+            resumed.permissions.as_ref().unwrap().mode,
+            crate::permissions::Mode::Yolo
+        );
+        assert!(resumed.permission_mode_explicit);
+
+        let mut operator_read_only = app.options(workspace.path().to_owned());
+        app.use_permissions(&mut operator_read_only, Some(&project), None)
+            .unwrap();
+        app.set_permission_mode(&mut operator_read_only, crate::permissions::Mode::ReadOnly);
+        operator_read_only.resumed_from = Some(saved.id.clone());
+        assert!(
+            !app.apply_run_permission_mode(&mut operator_read_only, &saved.id)
+                .unwrap()
+        );
+        app.use_permissions(&mut operator_read_only, Some(&project), None)
+            .unwrap();
+        assert_eq!(
+            operator_read_only.permissions.as_ref().unwrap().mode,
+            crate::permissions::Mode::ReadOnly
+        );
     }
 
     #[test]

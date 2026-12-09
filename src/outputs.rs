@@ -8,7 +8,7 @@
 
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -510,6 +510,10 @@ impl Store {
                     )
                     .with_context(|| format!("open {}", part.to_string_lossy()))?,
                 );
+                ensure!(
+                    file.metadata()?.nlink() == 1,
+                    "artifact has multiple hard links"
+                );
                 return read_bounded_file(
                     file,
                     &relative.display().to_string(),
@@ -673,6 +677,20 @@ mod tests {
         let dir = root.join("ws");
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn artifact_requires_a_file_unique_to_the_checkout() {
+        let root = tempfile::tempdir().unwrap();
+        let ws = workspace(root.path());
+        let original = root.path().join("other.txt");
+        std::fs::write(&original, "fixture").unwrap();
+        std::fs::hard_link(original, ws.join("alias.txt")).unwrap();
+        let mut store = Store::open(root.path(), "proj1").unwrap();
+        let error = store
+            .register(&ws, Path::new("alias.txt"), "run-1")
+            .unwrap_err();
+        assert!(error.to_string().contains("multiple hard links"));
     }
 
     #[test]

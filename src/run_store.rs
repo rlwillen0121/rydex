@@ -37,6 +37,8 @@ use sha2::{Digest, Sha256};
 use crate::state;
 
 const META_FILE: &str = "meta.json";
+const PERMISSION_MODE_FILE: &str = "permission-mode.json";
+const DECISION_APPROVAL_CLAIM_FILE: &str = "decision-approval-claimed.json";
 const CHECK_FILE: &str = "check.json";
 const TRACE_FILE: &str = "trace.jsonl";
 const RUN_DIR_PREFIX: &str = "r-";
@@ -114,6 +116,15 @@ pub struct Continuation {
     pub key_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection_id: Option<String>,
+}
+
+/// The effective per-attempt mode is kept separate from the public run summary.
+/// Older runs have no sidecar and fall back to their project's current policy.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PermissionModeState {
+    pub mode: crate::permissions::Mode,
+    #[serde(default)]
+    pub explicit: bool,
 }
 
 /// One persisted run record. Serialized as JSON in `runs/<id>/meta.json`.
@@ -540,6 +551,30 @@ impl RunStore {
         }
     }
 
+    /// Consume a saved one-time approval receipt. The create-only private
+    /// marker makes repeated and concurrent resumes fail closed.
+    pub fn claim_approved_decision(&self, id: &str) -> Result<()> {
+        let run = self.load(id)?;
+        ensure!(run.status == RunStatus::Paused, "session is not paused");
+        let card = run
+            .decision
+            .as_ref()
+            .context("session has no saved decision")?;
+        ensure!(
+            self.decision_reply(id)? == Some(crate::decisions::Reply::Approve)
+                && card.approved_call().is_some(),
+            "session has no approved one-time action"
+        );
+        let path = self.directory(id)?.join(DECISION_APPROVAL_CLAIM_FILE);
+        match state::write(&path, &serde_json::json!({ "claimed": true }), true) {
+            Ok(()) => Ok(()),
+            Err(_error) if fs::symlink_metadata(&path).is_ok() => {
+                anyhow::bail!("this one-time approval was already used")
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub async fn await_control(&self, id: &str) -> Result<Control> {
         let path = self.directory(id)?.join("control.json");
         loop {
@@ -578,6 +613,33 @@ impl RunStore {
     pub fn directory(&self, id: &str) -> Result<PathBuf> {
         validate_id(id)?;
         Ok(self.runs_dir.join(id))
+    }
+
+    /// Save the effective permission mode selected for this attempt.
+    pub fn save_permission_mode(&self, id: &str, mode: PermissionModeState) -> Result<()> {
+        let dir = self.directory(id)?;
+        ensure!(
+            fs::symlink_metadata(&dir)?.is_dir(),
+            "attempt directory {} does not exist",
+            dir.display()
+        );
+        state::write(&dir.join(PERMISSION_MODE_FILE), &mode, true)
+    }
+
+    /// Load an attempt's effective mode, or `None` for legacy attempts.
+    pub fn load_permission_mode(&self, id: &str) -> Result<Option<PermissionModeState>> {
+        let dir = self.directory(id)?;
+        ensure!(
+            fs::symlink_metadata(&dir)?.is_dir(),
+            "attempt directory {} does not exist",
+            dir.display()
+        );
+        let file = dir.join(PERMISSION_MODE_FILE);
+        match fs::symlink_metadata(&file) {
+            Ok(_) => Ok(Some(state::read(&file)?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Store the fixed argv used for this attempt outside the public run record.
@@ -941,5 +1003,84 @@ mod tests {
 
         let runs_mode = fs::metadata(&store.runs_dir).unwrap().permissions().mode();
         assert_eq!(runs_mode & 0o777, 0o700);
+    }
+
+    #[test]
+    fn permission_mode_sidecar_round_trips_and_legacy_attempts_have_none() {
+        let (_tmp, store) = sample_store();
+        let project = Path::new("/tmp/project");
+        let (run, _owner) = store
+            .start(RunRecord::pending(
+                project,
+                "run",
+                "m",
+                "http://localhost",
+                "low",
+            ))
+            .unwrap();
+        assert_eq!(store.load_permission_mode(&run.id).unwrap(), None);
+
+        let mode = PermissionModeState {
+            mode: crate::permissions::Mode::ReadOnly,
+            explicit: true,
+        };
+        store.save_permission_mode(&run.id, mode).unwrap();
+        assert_eq!(store.load_permission_mode(&run.id).unwrap(), Some(mode));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let file = store.directory(&run.id).unwrap().join(PERMISSION_MODE_FILE);
+            fs::remove_file(&file).unwrap();
+            symlink("missing-sidecar", &file).unwrap();
+            assert!(store.load_permission_mode(&run.id).is_err());
+        }
+    }
+
+    #[test]
+    fn approved_decision_receipt_can_be_claimed_only_once_concurrently() {
+        let (tmp, store) = sample_store();
+        let run = RunRecord::pending(
+            Path::new("/tmp/project"),
+            "write one file",
+            "m",
+            "http://localhost",
+            "low",
+        );
+        let (mut run, owner) = store.start(run).unwrap();
+        run.status = RunStatus::Paused;
+        run.decision = Some(crate::decisions::Card {
+            kind: crate::decisions::Kind::Permission,
+            request: serde_json::json!({
+                "tool":"write_file",
+                "arguments":{"path":"new.txt","content":"approved"}
+            }),
+            tool_call_id: Some("call-1".into()),
+        });
+        store.save(&run).unwrap();
+        store
+            .resolve_decision(&run.id, crate::decisions::Reply::Approve)
+            .unwrap();
+        drop(owner);
+
+        let data_dir = tmp.path().join("data");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let claim = |barrier: std::sync::Arc<std::sync::Barrier>| {
+            let data_dir = data_dir.clone();
+            let id = run.id.clone();
+            std::thread::spawn(move || {
+                let store = RunStore::open(&data_dir).unwrap();
+                barrier.wait();
+                store.claim_approved_decision(&id).is_ok()
+            })
+        };
+        let a = claim(barrier.clone());
+        let b = claim(barrier);
+        let successes = [a.join().unwrap(), b.join().unwrap()]
+            .into_iter()
+            .filter(|claimed| *claimed)
+            .count();
+        assert_eq!(successes, 1);
+        assert!(store.claim_approved_decision(&run.id).is_err());
     }
 }

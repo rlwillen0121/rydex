@@ -1732,9 +1732,10 @@ fn load_templates(data: &Path) -> Result<Vec<(String, Team)>> {
 
 fn private_kit_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    let base = lower.rsplit('/').next().unwrap_or("");
-    lower.split('/').any(|part| part.starts_with('.'))
+    let base = lower.rsplit(['/', '\\']).next().unwrap_or("");
+    lower.split(['/', '\\']).any(|part| part.starts_with('.'))
         || base.starts_with(".env")
+        || base.ends_with(".env")
         || base.ends_with(".pem")
         || base.ends_with(".key")
 }
@@ -3163,6 +3164,10 @@ mod kit_tests {
                 SkillFile {
                     path: ".env".into(),
                     text: "SECRET=not-exported".into(),
+                },
+                SkillFile {
+                    path: "config.env".into(),
+                    text: "DATABASE_URL=${DATABASE_URL}".into(),
                 },
                 SkillFile {
                     path: "private/key.pem".into(),

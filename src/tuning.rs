@@ -1022,7 +1022,7 @@ async fn benchmark_loop(
         let started = std::time::Instant::now();
         let mut observer = |event| {
             if let Event::Approval { reply, .. } = event {
-                let _ = reply.send(false);
+                let _ = reply.send(crate::decisions::ApprovalChoice::Deny);
             }
         };
         let result = tokio::select! {

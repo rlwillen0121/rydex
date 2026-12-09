@@ -142,6 +142,33 @@ fn checked_response(response: Response) -> Result<Response> {
     .into())
 }
 
+fn check_model_list_length(length: Option<u64>) -> Result<()> {
+    ensure!(
+        length.is_none_or(|length| length <= MAX_MODEL_LIST_BYTES as u64),
+        "provider model list exceeds the size limit"
+    );
+    Ok(())
+}
+
+fn append_model_list_chunk(body: &mut Vec<u8>, chunk: &[u8]) -> Result<()> {
+    ensure!(
+        body.len().saturating_add(chunk.len()) <= MAX_MODEL_LIST_BYTES,
+        "provider model list exceeds the size limit"
+    );
+    body.extend_from_slice(chunk);
+    Ok(())
+}
+
+async fn read_model_list_body(response: Response) -> Result<Vec<u8>> {
+    check_model_list_length(response.content_length())?;
+    let mut body = Vec::new();
+    let mut chunks = response.bytes_stream();
+    while let Some(chunk) = chunks.next().await {
+        append_model_list_chunk(&mut body, &chunk.context("read provider model list")?)?;
+    }
+    Ok(body)
+}
+
 #[derive(Default, Serialize)]
 pub struct ToolCall {
     pub id: String,
@@ -491,7 +518,8 @@ impl Model {
         let url = self.models_url()?;
         let request = self.auth(self.client.get(url).timeout(Duration::from_secs(8)));
         let response = checked_response(request.send().await.context("request model list")?)?;
-        let body: Value = response.json().await?;
+        let body = read_model_list_body(response).await?;
+        let body: Value = serde_json::from_slice(&body).context("decode provider model list")?;
         let models = body["data"]
             .as_array()
             .context("response has no model list")?;
@@ -509,22 +537,7 @@ impl Model {
                 .timeout(MODEL_DISCOVERY_TIMEOUT),
         );
         let response = checked_response(request.send().await.context("request model capacity")?)?;
-        ensure!(
-            response
-                .content_length()
-                .is_none_or(|length| length <= MAX_MODEL_LIST_BYTES as u64),
-            "provider model list exceeds the size limit"
-        );
-        let mut body = Vec::new();
-        let mut chunks = response.bytes_stream();
-        while let Some(chunk) = chunks.next().await {
-            let chunk = chunk?;
-            ensure!(
-                body.len().saturating_add(chunk.len()) <= MAX_MODEL_LIST_BYTES,
-                "provider model list exceeds the size limit"
-            );
-            body.extend_from_slice(&chunk);
-        }
+        let body = read_model_list_body(response).await?;
         Ok(parse_context_capacity(&body, &self.name))
     }
 
@@ -676,6 +689,19 @@ fn parse_context_capacity(body: &[u8], model: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_list_body_limit_accepts_the_boundary_and_rejects_overflow() {
+        assert!(check_model_list_length(None).is_ok());
+        assert!(check_model_list_length(Some(MAX_MODEL_LIST_BYTES as u64)).is_ok());
+        assert!(check_model_list_length(Some(MAX_MODEL_LIST_BYTES as u64 + 1)).is_err());
+
+        let mut body = vec![0; MAX_MODEL_LIST_BYTES - 1];
+        assert!(append_model_list_chunk(&mut body, &[0]).is_ok());
+        assert_eq!(body.len(), MAX_MODEL_LIST_BYTES);
+        assert!(append_model_list_chunk(&mut body, &[0]).is_err());
+        assert_eq!(body.len(), MAX_MODEL_LIST_BYTES);
+    }
 
     fn usage_turn(input: Option<u64>, output: Option<u64>) -> Turn {
         let mut turn = Turn::default();

@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 pub struct Trace {
     file: File,
     start: Instant,
+    reviewer: bool,
 }
 
 impl Trace {
@@ -23,10 +24,34 @@ impl Trace {
         Ok(Self {
             file,
             start: Instant::now(),
+            reviewer: false,
+        })
+    }
+
+    /// Reviewer requests share the session audit file but never contribute model history or turn metrics.
+    pub fn reviewer(&self) -> Result<Self> {
+        Ok(Self {
+            file: self.file.try_clone()?,
+            start: self.start,
+            reviewer: true,
         })
     }
 
     pub fn record(&mut self, event: &str, data: Value) -> Result<()> {
+        let (event, data) = if self.reviewer {
+            if event != "request_end" {
+                return Ok(());
+            }
+            (
+                "review_usage",
+                json!({
+                    "input_tokens": data["usage"]["prompt_tokens"].as_u64(),
+                    "output_tokens": data["usage"]["completion_tokens"].as_u64()
+                }),
+            )
+        } else {
+            (event, data)
+        };
         let mut bytes = serde_json::to_vec(&json!({
             "schema": 1,
             "elapsed_ms": self.start.elapsed().as_secs_f64() * 1000.0,
@@ -116,6 +141,33 @@ fn read_rows<T>(
 #[cfg(test)]
 mod metrics_tests {
     use super::*;
+
+    #[test]
+    fn reviewer_usage_is_separate_from_the_conversation_and_main_turn_metrics() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace");
+        let mut main = Trace::create(&path).unwrap();
+        let mut reviewer = main.reviewer().unwrap();
+        reviewer
+            .record("provider_state", json!({"text":"private reviewer output"}))
+            .unwrap();
+        reviewer
+            .record("turn_metrics", json!({"context_tokens":40}))
+            .unwrap();
+        reviewer
+            .record(
+                "request_end",
+                json!({"usage":{"prompt_tokens":37,"completion_tokens":3}}),
+            )
+            .unwrap();
+        main.record("message", json!({"role":"user","content":"inspect"}))
+            .unwrap();
+        let rows = read(&path).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["event"], "review_usage");
+        assert_eq!(rows[0]["data"]["output_tokens"], 3);
+        assert_eq!(rows[1]["event"], "message");
+    }
 
     #[test]
     fn resume_uses_the_latest_turn_and_prefers_its_measured_rate() {

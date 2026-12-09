@@ -1,6 +1,7 @@
 //! Render the terminal workspace from an immutable view of the session.
 
 mod activity;
+mod approval;
 mod composer;
 mod guide;
 mod ignition;
@@ -92,6 +93,7 @@ pub struct View<'a> {
     pub metrics: Option<&'a crate::model::TurnMetrics>,
     pub context_window: Option<u64>,
     pub effort: &'a str,
+    pub permission_mode: crate::permissions::Mode,
     pub status: &'a str,
     pub busy: bool,
     pub observing: bool,
@@ -100,6 +102,9 @@ pub struct View<'a> {
     pub prompt: &'a str,
     pub cursor: usize,
     pub transcript: &'a [Entry<'a>],
+    pub approval: Option<&'a crate::agent::ApprovalPrompt>,
+    pub approval_choice: Option<crate::decisions::ApprovalChoice>,
+    pub approval_scroll: u16,
     pub notice: Option<&'a Entry<'a>>,
     pub configured_roles: &'a [crate::team::Role],
     pub plan: &'a [PlanStep],
@@ -144,6 +149,17 @@ pub(crate) fn accent() -> Color {
 pub(crate) const WARNING: Color = Color::Rgb(255, 118, 108);
 const PANEL_MIN_HEIGHT: u16 = 10;
 
+pub(crate) fn approval_can_confirm(
+    prompt: &crate::agent::ApprovalPrompt,
+    choice: Option<crate::decisions::ApprovalChoice>,
+    width: u16,
+    height: u16,
+    plain: bool,
+    notice_height: u16,
+) -> bool {
+    approval::can_confirm(prompt, choice, width, height, plain, notice_height)
+}
+
 pub(crate) const WORKSPACE_SHORTCUTS: [(&str, &str, &str); 5] = [
     ("Saved sessions", "Ctrl+O", "/sessions"),
     ("Agent team", "Ctrl+T", "/team"),
@@ -159,8 +175,21 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
     }
     let notice = view.notice;
     let notice_height = u16::from(notice.is_some());
+    let approval_height = view.approval.map_or(0, |prompt| {
+        let max_height = area.height.saturating_sub(notice_height);
+        approval::height(
+            prompt,
+            view.approval_choice,
+            area.width,
+            max_height,
+            view.plain,
+        )
+    });
+    let footer_height = u16::from(view.approval.is_none());
 
-    if let Some(panel) = &view.panel {
+    if view.approval.is_none()
+        && let Some(panel) = &view.panel
+    {
         return draw_overlay(frame, view, area, panel, notice);
     }
 
@@ -181,7 +210,7 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
             "Ask about this folder"
         },
     };
-    if area.height < 5 {
+    if area.height < 5 && view.approval.is_none() {
         draw_header(frame, view, Rect { height: 1, ..area }, true);
         if let Some(item) = notice {
             draw_notice(
@@ -196,7 +225,8 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
         }
         return ScrollLimit::Hidden;
     }
-    let welcome = area.width >= 42
+    let welcome = view.approval.is_none()
+        && area.width >= 42
         && area.height >= 14
         && view.transcript.is_empty()
         && view.attempt.is_none()
@@ -204,7 +234,7 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
         && !active
         && !view.command_palette_open
         && notice.is_none();
-    let header = if welcome {
+    let header = if view.approval.is_some() || welcome {
         0
     } else if !view.plain {
         1
@@ -215,18 +245,29 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
     } else {
         1
     };
-    let show_activity = active && notice.is_none() && area.height >= 8;
+    let show_activity = active && notice.is_none() && view.approval.is_none() && area.height >= 8;
     let activity_height = u16::from(show_activity);
     let plan_height = u16::from(
-        !view.plan.is_empty() && view.sidebar.is_none() && area.height >= 11 && notice.is_none(),
+        !view.plan.is_empty()
+            && view.sidebar.is_none()
+            && area.height >= 11
+            && notice.is_none()
+            && view.approval.is_none(),
     );
-    let fixed = header + notice_height + activity_height + plan_height + 1;
-    let body_min = u16::from(!view.transcript.is_empty() || !view.command_palette_open);
+    let fixed =
+        header + notice_height + activity_height + plan_height + approval_height + footer_height;
+    let body_min = u16::from(
+        view.approval.is_none() && (!view.transcript.is_empty() || !view.command_palette_open),
+    );
     let available = area.height.saturating_sub(fixed + body_min);
     let reserved_match = u16::from(view.command_palette_open && available >= 2);
-    let composer_height = composer
-        .height(area.width)
-        .min(available.saturating_sub(reserved_match).max(1));
+    let composer_height = if view.approval.is_some() {
+        0
+    } else {
+        composer
+            .height(area.width)
+            .min(available.saturating_sub(reserved_match).max(1))
+    };
     let palette = available
         .saturating_sub(composer_height)
         .min(if view.command_palette_open {
@@ -235,7 +276,8 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
             0
         });
     let opening = view.startup_frame.filter(|&tick| {
-        !view.plain
+        view.approval.is_none()
+            && !view.plain
             && tick < ignition::LANDING
             && !active
             && notice.is_none()
@@ -249,8 +291,9 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
         Constraint::Length(plan_height),
         Constraint::Length(palette),
         Constraint::Length(activity_height),
+        Constraint::Length(approval_height),
         Constraint::Length(composer_height),
-        Constraint::Length(1),
+        Constraint::Length(footer_height),
     ])
     .split(area);
 
@@ -258,8 +301,8 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
         let stage = Rect::new(area.x, area.y, area.width, rows[6].y - area.y);
         let badge = welcome.then(|| Rect::new(area.x + 1, area.y + 1, 12, 6));
         ignition::draw(frame, stage, tick, badge);
-        composer.draw(frame, rows[6]);
-        draw_footer(frame, view, rows[7], None, 0);
+        composer.draw(frame, rows[7]);
+        draw_footer(frame, view, rows[8], None, 0);
         return ScrollLimit::Hidden;
     }
     if !welcome {
@@ -279,7 +322,7 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
             view.scroll,
         )
     } else {
-        if !view.command_palette_open {
+        if !view.command_palette_open && view.approval.is_none() {
             draw_workspace(frame, view, transcript_area, welcome);
         }
         0
@@ -312,14 +355,26 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
     if show_activity {
         frame.render_widget(Paragraph::new(status_line(view, rows[5].width)), rows[5]);
     }
-    composer.draw(frame, rows[6]);
+    if let Some(approval) = view.approval {
+        approval::draw(
+            frame,
+            approval,
+            view.approval_choice,
+            view.approval_scroll,
+            rows[6],
+            view.plain,
+        );
+    }
+    if view.approval.is_none() {
+        composer.draw(frame, rows[7]);
+    }
     let lines_below = view
         .scroll
         .map_or(0, |top| transcript_limit.saturating_sub(top));
     draw_footer(
         frame,
         view,
-        rows[7],
+        rows[8],
         notice.map(|item| item.label),
         lines_below,
     );
@@ -511,6 +566,25 @@ fn draw_header(frame: &mut Frame<'_>, view: &View<'_>, area: Rect, show_status: 
         heading.push(Span::raw("  "));
     }
     heading.push(Span::styled(crate::brand::NAME, strong(TEXT, plain)));
+    if view.permission_mode.native()
+        || view.permission_mode == crate::permissions::Mode::BypassPermissions
+    {
+        let elevated = matches!(
+            view.permission_mode,
+            crate::permissions::Mode::Yolo | crate::permissions::Mode::BypassPermissions
+        );
+        if elevated || area.width >= 64 {
+            heading.push(Span::raw("  "));
+            heading.push(Span::styled(
+                view.permission_mode.label(),
+                if elevated {
+                    strong(WARNING, plain)
+                } else {
+                    foreground(MUTED, plain)
+                },
+            ));
+        }
+    }
     // State belongs near the brand so terminal window controls cannot cover it.
     if show_status && area.width >= 24 {
         let gap = if area.width < 60 { "  " } else { "   " };
@@ -980,6 +1054,7 @@ fn draw_footer(
         return;
     }
     let usage = if view.panel.is_none()
+        && view.approval.is_none()
         && notice.is_none()
         && !view.command_palette_open
         && !view.busy
@@ -990,12 +1065,8 @@ fn draw_footer(
     } else {
         None
     };
-    let hints: &[(&str, &str)] = if notice == Some("Approval") {
-        &[
-            ("Ctrl+Y", "allow once"),
-            ("Ctrl+N", "deny"),
-            ("Esc", "stop"),
-        ]
+    let hints: &[(&str, &str)] = if view.approval.is_some() {
+        &[]
     } else if let Some(panel) = &view.panel {
         match panel {
             PanelView::Team(_) => &[("Esc", "back"), ("↑/↓", "roles"), ("PgUp/Dn", "details")],
@@ -1020,6 +1091,8 @@ fn draw_footer(
             ("Esc", "composer"),
             ("PgUp/Dn", "scroll"),
         ]
+    } else if view.prompt.starts_with('!') && !view.busy && !view.observing {
+        &[("Enter", "open local shell"), ("Ctrl+U", "clear")]
     } else if lines_below > 0 && view.busy {
         &[("Esc", "stop"), ("Ctrl+End", "latest"), ("PgDn", "down")]
     } else if lines_below > 0 {
@@ -1099,6 +1172,7 @@ fn draw_footer(
             }
     };
     let controls_have_focus = view.panel.is_some()
+        || view.approval.is_some()
         || notice.is_some()
         || view.command_palette_open
         || view.sidebar.as_ref().is_some_and(|rail| rail.focused);
@@ -1196,6 +1270,7 @@ mod tests {
     use super::*;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use std::path::PathBuf;
 
     fn sample<'a>(plain: bool) -> View<'a> {
         const TRANSCRIPT: [Entry<'static>; 3] = [
@@ -1221,6 +1296,7 @@ mod tests {
             attempt: Some(7),
             model: "qwen4",
             effort: "low",
+            permission_mode: crate::permissions::Mode::Ask,
             status: "running",
             busy: false,
             observing: false,
@@ -1233,6 +1309,9 @@ mod tests {
             command_palette_open: false,
             panel: None,
             transcript: &TRANSCRIPT,
+            approval: None,
+            approval_choice: None,
+            approval_scroll: 0,
             notice: None,
             configured_roles: &[],
             plan: &[],
@@ -1620,17 +1699,44 @@ mod tests {
     }
 
     #[test]
-    fn approval_and_shortcuts_stay_visible_without_the_sidebar() {
+    fn approval_replaces_composer_and_shows_the_selected_menu_without_sidebar() {
         let mut view = sample(false);
-        let approval = Entry {
-            label: "Approval",
-            text: "Write notes.txt",
+        let approval = crate::agent::ApprovalPrompt {
+            title: "Allow this command?",
+            detail: "cargo test --workspace".into(),
+            workspace: PathBuf::from("/workspace/rydex"),
+            session_grant_available: true,
+            project_grant_available: true,
         };
-        view.notice = Some(&approval);
-        let text = render(42, 9, &view);
-        assert!(text.contains("Write notes.txt"));
-        assert!(text.contains("Ctrl+Y allow once"));
-        assert!(text.contains("Ctrl+N deny"));
+        view.approval = Some(&approval);
+        view.approval_choice = Some(crate::decisions::ApprovalChoice::Once);
+        let text = render(64, 12, &view);
+        assert!(text.contains("Allow this command?"), "{text}");
+        assert!(text.contains("cargo test --workspace"), "{text}");
+        assert!(text.contains("/workspace/rydex"), "{text}");
+        assert!(text.contains("› 1. Allow once"), "{text}");
+        assert!(text.contains("  2. Allow for this session"), "{text}");
+        assert!(text.contains("  3. Always allow in this project"), "{text}");
+        assert!(text.contains("  4. Deny"), "{text}");
+        assert!(text.contains("↑/↓ select"), "{text}");
+        assert!(text.contains("Enter confirm"), "{text}");
+        assert!(text.contains("Esc stop"), "{text}");
+        assert!(
+            !text.contains("Draft a follow-up"),
+            "approval replaces the composer: {text}"
+        );
+        assert!(
+            !text.contains("fix the failing test"),
+            "pending draft is hidden, not duplicated: {text}"
+        );
+        assert!(
+            !text.contains("Ctrl+Y") && !text.contains("Ctrl+N"),
+            "the choice menu replaces extra shortcut labels: {text}"
+        );
+        assert!(
+            !text.contains("Approval  "),
+            "no generic approval notice: {text}"
+        );
     }
 
     #[test]

@@ -6,7 +6,7 @@ use clap::{Args, Subcommand};
 use serde_json::json;
 
 use crate::app::App;
-use crate::cli::{Format, output};
+use crate::cli::{Format, output, stdout_text};
 use crate::connections::{self, Connection, Preset};
 use crate::knowledge::Store;
 use crate::model::{Model, Protocol};
@@ -488,10 +488,17 @@ impl Admin {
                     let rows = worktrees::preflight_run(root, &run_id)?;
                     if format == Format::Text {
                         if rows.is_empty() {
-                            println!("No changed worker branches found for attempt {run_id}.");
+                            println!(
+                                "No changed worker branches found for attempt {}.",
+                                stdout_text(&run_id)
+                            );
                         }
                         for row in rows {
-                            println!("{} ({})", row.branch, row.path.display());
+                            println!(
+                                "{} ({})",
+                                stdout_text(&row.branch),
+                                stdout_text(&row.path.display().to_string())
+                            );
                             if row.can_fast_forward {
                                 println!(
                                     "  Fast-forward is possible: {} commit(s) ahead of target HEAD.",
@@ -556,7 +563,7 @@ impl Admin {
                 Worktrees::Diff { branch } => {
                     let diff = worktrees::diff(root, &branch)?;
                     if format == Format::Text {
-                        println!("{diff}");
+                        println!("{}", stdout_text(&diff));
                     } else {
                         output(format, &json!({"diff":diff}))?;
                     }
@@ -1084,30 +1091,32 @@ async fn teams(
             let receipts = team::Mailbox::open(data, &project.id, &attempt.id)?.receipts()?;
             if format == Format::Text {
                 if receipts.staffing.is_empty() && receipts.reviews.is_empty() {
-                    println!("No team activity for attempt {run_id}.");
+                    println!("No team activity for attempt {}.", stdout_text(&run_id));
                 }
                 for receipt in &receipts.staffing {
                     println!(
                         "[{}] {} assigned to {}: {} / {} ({}) - {}",
                         receipt.sequence,
-                        receipt.role,
-                        receipt.report,
-                        receipt
-                            .tier
-                            .map_or("unmapped".to_string(), |tier| tier.as_str().to_string()),
-                        receipt.effort,
-                        receipt.source,
-                        receipt.note
+                        stdout_text(&receipt.role),
+                        stdout_text(&receipt.report),
+                        stdout_text(
+                            &receipt
+                                .tier
+                                .map_or("unmapped".to_string(), |tier| tier.as_str().to_string()),
+                        ),
+                        stdout_text(&receipt.effort),
+                        stdout_text(&receipt.source),
+                        stdout_text(&receipt.note)
                     );
                 }
                 for receipt in &receipts.reviews {
                     println!(
                         "[{}] {}: {:?} at {}: {}",
                         receipt.sequence,
-                        receipt.branch,
+                        stdout_text(&receipt.branch),
                         receipt.verdict,
-                        receipt.branch_head,
-                        receipt.summary
+                        stdout_text(&receipt.branch_head),
+                        stdout_text(&receipt.summary)
                     );
                 }
             } else {
@@ -1123,16 +1132,20 @@ async fn teams(
             let inbox = team::Mailbox::open(data, &project.id, &run_id)?.inbox(&role, after)?;
             if format == Format::Text {
                 if inbox.messages.is_empty() {
-                    println!("No messages for {role} after sequence {}.", after);
+                    println!(
+                        "No messages for {} after sequence {}.",
+                        stdout_text(&role),
+                        after
+                    );
                 }
                 for message in &inbox.messages {
                     println!(
                         "[{}] {} -> {} (#{})\n{}",
                         message.created_ms,
-                        message.from,
-                        message.to,
+                        stdout_text(&message.from),
+                        stdout_text(&message.to),
                         message.sequence,
-                        message.text
+                        stdout_text(&message.text)
                     );
                 }
                 println!("Next cursor: {}", inbox.cursor);
@@ -1286,9 +1299,13 @@ pub(crate) fn merge_charts(mut original: Team, incoming: Team, mode: &str) -> Re
 }
 
 fn print_worktree_review(review: &worktrees::BranchReview, receipt: Option<&team::ReviewReceipt>) {
-    println!("{} ({})", review.branch, review.path.display());
-    println!("Target HEAD: {}", review.target_head);
-    println!("Branch HEAD: {}", review.branch_head);
+    println!(
+        "{} ({})",
+        stdout_text(&review.branch),
+        stdout_text(&review.path.display().to_string())
+    );
+    println!("Target HEAD: {}", stdout_text(&review.target_head));
+    println!("Branch HEAD: {}", stdout_text(&review.branch_head));
     println!(
         "Commits: {} ahead, {} behind; fast-forward: {}",
         review.ahead_commits,
@@ -1304,21 +1321,26 @@ fn print_worktree_review(review: &worktrees::BranchReview, receipt: Option<&team
         }
     );
     if review.needs_review {
-        println!("Review flags: {}", review.risk_reasons.join("; "));
+        println!(
+            "Review flags: {}",
+            stdout_text(&review.risk_reasons.join("; "))
+        );
     } else {
         println!("Review flags: none detected by the local path and diff-size checks");
     }
-    println!("{}", review.patch);
+    println!("{}", stdout_text(&review.patch));
     if !review.untracked_files.is_empty() {
         println!("Untracked files (inspect directly in the isolated worktree):");
         for path in &review.untracked_files {
-            println!("  {path}");
+            println!("  {}", stdout_text(path));
         }
     }
     if let Some(receipt) = receipt {
         println!(
             "Recorded review #{}: {:?} at {}",
-            receipt.sequence, receipt.verdict, receipt.branch_head
+            receipt.sequence,
+            receipt.verdict,
+            stdout_text(&receipt.branch_head)
         );
     }
 }

@@ -21,10 +21,19 @@ const READ_ONLY_TOOLS: &[&str] = &[
 ];
 const WRITE_TOOLS: &[&str] = &["edit_file", "write_file", "edit", "write", "apply_patch"];
 const SHELL_TOOLS: &[&str] = &["run_check", "run_command", "bash", "shell", "run", "exec"];
+const PASSIVE_PLAN_TOOLS: &[&str] = &["update_plan", "mark_blocked"];
+const PASSIVE_READ_TOOLS: &[&str] = &["read_team_messages"];
 
 /// Permission mode names accepted by the CLI.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 pub enum Mode {
+    #[value(name = "read-only", alias = "readonly")]
+    #[serde(rename = "read_only", alias = "read-only", alias = "readonly")]
+    ReadOnly,
+    #[value(name = "ask")]
+    #[serde(rename = "ask")]
+    #[default]
+    Ask,
     #[value(name = "auto")]
     #[serde(rename = "auto")]
     Auto,
@@ -43,6 +52,49 @@ pub enum Mode {
     #[value(name = "bypassPermissions")]
     #[serde(rename = "bypassPermissions")]
     BypassPermissions,
+    #[value(name = "yolo")]
+    #[serde(rename = "yolo")]
+    Yolo,
+}
+
+impl Mode {
+    /// Stable human-readable label for status and configuration screens.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "Read Only",
+            Self::Ask => "Ask",
+            Self::Auto => "Auto",
+            Self::Yolo => "Yolo",
+            Self::Plan => "Plan",
+            Self::Default => "Default",
+            Self::AcceptEdits => "Accept Edits",
+            Self::DontAsk => "Don't Ask",
+            Self::BypassPermissions => "Bypass Permissions",
+        }
+    }
+
+    /// Whether this is one of the native permission modes understood by Rydex.
+    pub fn native(self) -> bool {
+        matches!(self, Self::ReadOnly | Self::Ask | Self::Auto | Self::Yolo)
+    }
+
+    /// Whether tools run inside the operating-system sandbox.
+    pub fn native_sandbox(self) -> bool {
+        matches!(self, Self::ReadOnly | Self::Ask | Self::Auto)
+    }
+
+    /// Whether this mode supports workspace edits after its approval policy runs.
+    pub fn grants_workspace_edits(self) -> bool {
+        matches!(
+            self,
+            Self::Ask | Self::Auto | Self::Yolo | Self::AcceptEdits | Self::BypassPermissions
+        )
+    }
+
+    /// Whether the mode is restricted to read-only work and passive plan tools.
+    pub fn is_read_only(self) -> bool {
+        matches!(self, Self::ReadOnly | Self::Plan)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,7 +243,7 @@ pub struct Permissions {
 impl Default for Permissions {
     fn default() -> Self {
         Self {
-            mode: Mode::Default,
+            mode: Mode::Ask,
             rules: Vec::new(),
             folders: Vec::new(),
             references: Vec::new(),
@@ -298,6 +350,36 @@ impl Permissions {
         self.evaluate_target(tool, &target, Some((&workspace, None)))
     }
 
+    /// Whether Auto may not proceed without a human, regardless of risk-review output.
+    /// Registered folders are explicit write grants; any other valid workspace write path
+    /// requires a human decision when at least one folder grant is configured.
+    pub fn auto_requires_human(&self, tool: &str, arguments: &Value, workspace: &Path) -> bool {
+        if self.mode != Mode::Auto || !is_tool(tool, WRITE_TOOLS) || self.folders.is_empty() {
+            return false;
+        }
+        let workspace = workspace
+            .canonicalize()
+            .unwrap_or_else(|_| workspace.to_path_buf());
+        let Some((_, absolute)) = arguments
+            .get("path")
+            .and_then(Value::as_str)
+            .and_then(|raw| self.action_path(raw, &workspace))
+        else {
+            return false;
+        };
+        if self
+            .references
+            .iter()
+            .any(|reference| path_in_registered_folder(&absolute, reference, Some(&workspace)))
+        {
+            return false;
+        }
+        !self
+            .folders
+            .iter()
+            .any(|folder| path_in_registered_folder(&absolute, folder, Some(&workspace)))
+    }
+
     fn action_path(&self, raw: &str, workspace: &Path) -> Option<(String, PathBuf)> {
         let requested = Path::new(raw);
         if !requested.is_absolute() {
@@ -334,10 +416,6 @@ impl Permissions {
         }) {
             return Decision::Deny;
         }
-        // 4. Plan mode blocks every write or shell action.
-        if self.mode == Mode::Plan && (is_tool(tool, WRITE_TOOLS) || is_tool(tool, SHELL_TOOLS)) {
-            return Decision::Deny;
-        }
         // Reference folders are readable but never writable, including in bypass mode and under an allow rule.
         if is_tool(tool, WRITE_TOOLS) {
             if let Some((_, Some(path))) = workspace {
@@ -354,6 +432,40 @@ impl Permissions {
                 return Decision::Deny;
             }
         }
+        // ReadOnly is a hard boundary, even when a legacy allow rule exists.
+        // Unknown tools include MCP side effects and are denied conservatively.
+        if self.mode == Mode::ReadOnly
+            && !(is_tool(tool, READ_ONLY_TOOLS)
+                || is_tool(tool, PASSIVE_READ_TOOLS)
+                || is_tool(tool, PASSIVE_PLAN_TOOLS))
+        {
+            return Decision::Deny;
+        }
+        // Legacy Plan mode blocks every write or shell action.
+        if self.mode == Mode::Plan && (is_tool(tool, WRITE_TOOLS) || is_tool(tool, SHELL_TOOLS)) {
+            return Decision::Deny;
+        }
+        // Ask is a per-action human-authorization mode. Persistent allows, implicit
+        // check consent, and edit capability flags cannot turn side effects into
+        // unconditional allows.
+        if self.mode == Mode::Ask
+            && !(is_tool(tool, READ_ONLY_TOOLS)
+                || is_tool(tool, PASSIVE_READ_TOOLS)
+                || is_tool(tool, PASSIVE_PLAN_TOOLS))
+        {
+            return Decision::Ask;
+        }
+        // Auto's configured write roots require human authorization outside those roots,
+        // even if an older rule or automated review would otherwise permit the path.
+        if self.mode == Mode::Auto && is_tool(tool, WRITE_TOOLS) && !self.folders.is_empty() {
+            let in_granted_folder = self.folders.iter().any(|folder| match workspace {
+                Some((root, Some(path))) => path_in_registered_folder(path, folder, Some(root)),
+                _ => !target.is_empty() && path_starts_with(target, folder),
+            });
+            if !in_granted_folder {
+                return Decision::Ask;
+            }
+        }
         // 2. Explicit allow rules next.
         if self.rules.iter().any(|r| {
             r.effect == Effect::Allow
@@ -362,12 +474,15 @@ impl Permissions {
         }) {
             return Decision::Allow;
         }
+        if is_tool(tool, PASSIVE_PLAN_TOOLS) || is_tool(tool, PASSIVE_READ_TOOLS) {
+            return Decision::Allow;
+        }
         // 3. Read-only tools are allowed (explicit denies above already ran).
         if is_tool(tool, READ_ONLY_TOOLS) {
             return Decision::Allow;
         }
-        // 5. Bypass mode explicitly authorizes tools.
-        if self.mode == Mode::BypassPermissions {
+        // Bypass and Yolo authorize tools after explicit denies and read-only-root checks.
+        if matches!(self.mode, Mode::BypassPermissions | Mode::Yolo) {
             return Decision::Allow;
         }
         // dontAsk never emits an approval request, including for a path outside the folder scope.
@@ -384,11 +499,11 @@ impl Permissions {
                 return Decision::Ask;
             }
         }
-        // 7. acceptEdits authorizes edit/write tools.
-        if self.mode == Mode::AcceptEdits && is_tool(tool, WRITE_TOOLS) {
+        // Legacy acceptEdits and native Auto authorize writes in the selected workspace scope.
+        if matches!(self.mode, Mode::AcceptEdits | Mode::Auto) && is_tool(tool, WRITE_TOOLS) {
             return Decision::Allow;
         }
-        // 9. default and auto ask.
+        // Ask and legacy Default ask for approval; unresolved Auto actions go through review.
         Decision::Ask
     }
 }
@@ -556,7 +671,7 @@ fn normalize_relative(path: &str) -> Option<PathBuf> {
     let mut normalized = PathBuf::new();
     for component in Path::new(path).components() {
         match component {
-            Component::Normal(part) if part != ".git" => normalized.push(part),
+            Component::Normal(part) if !is_git_component(part) => normalized.push(part),
             Component::CurDir => {}
             Component::Normal(_)
             | Component::ParentDir
@@ -577,12 +692,18 @@ fn normalize_absolute(path: &Path) -> Option<PathBuf> {
     for component in path.components() {
         match component {
             Component::RootDir => normalized.push(Path::new("/")),
-            Component::Normal(part) if part != ".git" => normalized.push(part),
+            Component::Normal(part) if !is_git_component(part) => normalized.push(part),
             Component::CurDir => {}
             Component::Normal(_) | Component::ParentDir | Component::Prefix(_) => return None,
         }
     }
     Some(normalized)
+}
+
+fn is_git_component(component: &std::ffi::OsStr) -> bool {
+    component
+        .to_str()
+        .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
 }
 
 fn registered_root(path: &Path, workspace: &Path) -> Option<PathBuf> {
@@ -682,6 +803,232 @@ mod tests {
             ],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn native_modes_are_defaulted_and_legacy_spellings_round_trip() {
+        assert_eq!(Permissions::default().mode, Mode::Ask);
+        for (encoded, mode) in [
+            ("\"read_only\"", Mode::ReadOnly),
+            ("\"ask\"", Mode::Ask),
+            ("\"auto\"", Mode::Auto),
+            ("\"yolo\"", Mode::Yolo),
+            ("\"default\"", Mode::Default),
+            ("\"plan\"", Mode::Plan),
+            ("\"acceptEdits\"", Mode::AcceptEdits),
+            ("\"dontAsk\"", Mode::DontAsk),
+            ("\"bypassPermissions\"", Mode::BypassPermissions),
+        ] {
+            assert_eq!(serde_json::from_str::<Mode>(encoded).unwrap(), mode);
+            assert_eq!(serde_json::to_string(&mode).unwrap(), encoded);
+        }
+        assert_eq!(
+            serde_json::from_str::<Mode>("\"read-only\"").unwrap(),
+            Mode::ReadOnly
+        );
+    }
+
+    #[test]
+    fn native_mode_helpers_preserve_legacy_capabilities() {
+        assert!(Mode::ReadOnly.native());
+        assert!(Mode::Ask.native());
+        assert!(Mode::Auto.native());
+        assert!(Mode::Yolo.native());
+        assert!(!Mode::Default.native());
+        assert!(!Mode::Plan.native());
+        assert!(!Mode::AcceptEdits.native());
+        assert!(!Mode::DontAsk.native());
+        assert!(!Mode::BypassPermissions.native());
+
+        for mode in [Mode::ReadOnly, Mode::Ask, Mode::Auto] {
+            assert!(mode.native_sandbox());
+        }
+        assert!(!Mode::Yolo.native_sandbox());
+        assert!(!Mode::Default.native_sandbox());
+        assert!(!Mode::Plan.native_sandbox());
+        assert!(!Mode::AcceptEdits.native_sandbox());
+        assert!(!Mode::DontAsk.native_sandbox());
+        assert!(!Mode::BypassPermissions.native_sandbox());
+
+        for mode in [
+            Mode::Ask,
+            Mode::Auto,
+            Mode::Yolo,
+            Mode::AcceptEdits,
+            Mode::BypassPermissions,
+        ] {
+            assert!(mode.grants_workspace_edits());
+        }
+        for mode in [Mode::ReadOnly, Mode::Default, Mode::Plan, Mode::DontAsk] {
+            assert!(!mode.grants_workspace_edits());
+        }
+        assert!(Mode::ReadOnly.is_read_only());
+        assert!(Mode::Plan.is_read_only());
+        assert!(!Mode::DontAsk.is_read_only());
+        assert_eq!(Mode::ReadOnly.label(), "Read Only");
+        assert_eq!(Mode::Yolo.label(), "Yolo");
+    }
+
+    #[test]
+    fn readonly_rules_and_yolo_never_override_hard_denies() {
+        let readonly = Permissions {
+            mode: Mode::ReadOnly,
+            rules: vec![
+                Rule::new(Effect::Allow, "edit_file", Some("src/")),
+                Rule::new(Effect::Allow, "mcp_update", None),
+                Rule::new(Effect::Deny, "read_file", Some("src/secrets.rs")),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            readonly.evaluate("read_file", "src/main.rs"),
+            Decision::Allow
+        );
+        assert_eq!(
+            readonly.evaluate("read_file", "src/secrets.rs"),
+            Decision::Deny
+        );
+        assert_eq!(
+            readonly.evaluate("edit_file", "src/main.rs"),
+            Decision::Deny
+        );
+        assert_eq!(readonly.evaluate("run_check", "cargo test"), Decision::Deny);
+        assert_eq!(readonly.evaluate("mcp_update", ""), Decision::Deny);
+        assert_eq!(readonly.evaluate("update_plan", ""), Decision::Allow);
+        assert_eq!(readonly.evaluate("mark_blocked", ""), Decision::Allow);
+        assert_eq!(readonly.evaluate("spawn_report", ""), Decision::Deny);
+
+        let yolo = Permissions {
+            mode: Mode::Yolo,
+            rules: vec![Rule::new(Effect::Deny, "run_check", Some("cargo fmt"))],
+            references: vec![PathBuf::from("docs")],
+            ..Default::default()
+        };
+        assert_eq!(yolo.evaluate("edit_file", "src/main.rs"), Decision::Allow);
+        assert_eq!(yolo.evaluate("run_check", "cargo test"), Decision::Allow);
+        assert_eq!(yolo.evaluate("run_check", "cargo fmt"), Decision::Deny);
+        assert_eq!(yolo.evaluate("edit_file", "docs/guide.md"), Decision::Deny);
+    }
+
+    #[test]
+    fn ask_and_auto_keep_distinct_write_and_check_decisions() {
+        let ask = Permissions {
+            mode: Mode::Ask,
+            rules: vec![
+                Rule::new(Effect::Allow, "edit_file", Some("src/")),
+                Rule::new(Effect::Allow, "run_check", Some("cargo test")),
+                Rule::new(Effect::Allow, "mcp_update", None),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(ask.evaluate("edit_file", "src/main.rs"), Decision::Ask);
+        assert_eq!(ask.evaluate("run_check", "cargo test"), Decision::Ask);
+        assert_eq!(ask.evaluate("mcp_update", ""), Decision::Ask);
+        assert_eq!(ask.evaluate("read_file", "src/main.rs"), Decision::Allow);
+
+        let auto = Permissions {
+            mode: Mode::Auto,
+            ..Default::default()
+        };
+        assert_eq!(auto.evaluate("edit_file", "src/main.rs"), Decision::Allow);
+        assert_eq!(auto.evaluate("run_check", "cargo test"), Decision::Ask);
+        let scoped_auto = Permissions {
+            mode: Mode::Auto,
+            folders: vec![PathBuf::from("src")],
+            ..Default::default()
+        };
+        assert_eq!(
+            scoped_auto.evaluate("edit_file", "src/main.rs"),
+            Decision::Allow
+        );
+        assert_eq!(
+            scoped_auto.evaluate("edit_file", "docs/readme.md"),
+            Decision::Ask
+        );
+    }
+
+    #[test]
+    fn auto_folder_grants_are_the_non_overridable_human_boundary() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let source = workspace.join("src");
+        let docs = workspace.join("docs");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&docs).unwrap();
+        let auto = Permissions {
+            mode: Mode::Auto,
+            folders: vec![source],
+            rules: vec![Rule::new(Effect::Allow, "edit_file", Some("docs/"))],
+            ..Default::default()
+        };
+        assert!(!auto.auto_requires_human("edit_file", &json!({"path":"src/main.rs"}), &workspace));
+        assert!(auto.auto_requires_human(
+            "edit_file",
+            &json!({"path":"docs/readme.md"}),
+            &workspace
+        ));
+        assert_eq!(
+            auto.evaluate_action(
+                "edit_file",
+                &json!({"path":"docs/readme.md"}),
+                &workspace,
+                &[]
+            ),
+            Decision::Ask
+        );
+        assert!(!auto.auto_requires_human(
+            "read_file",
+            &json!({"path":"docs/readme.md"}),
+            &workspace
+        ));
+        assert!(!auto.auto_requires_human(
+            "edit_file",
+            &json!({"path":"../outside.rs"}),
+            &workspace
+        ));
+        let ask = Permissions {
+            mode: Mode::Ask,
+            folders: auto.folders.clone(),
+            ..Default::default()
+        };
+        assert!(!ask.auto_requires_human(
+            "edit_file",
+            &json!({"path":"docs/readme.md"}),
+            &workspace
+        ));
+    }
+
+    #[test]
+    fn yolo_and_explicit_allows_cannot_write_git_internals() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let yolo = Permissions {
+            mode: Mode::Yolo,
+            rules: vec![Rule::new(Effect::Allow, "edit_file", Some(".git/"))],
+            ..Default::default()
+        };
+        for path in [
+            ".git/config",
+            "src/.git/objects/pack/index",
+            ".GIT/config",
+            "src/.GIT/objects/pack/index",
+        ] {
+            assert_eq!(
+                yolo.evaluate_action("edit_file", &json!({"path":path}), &workspace, &[]),
+                Decision::Deny,
+                "path {path:?} should be denied"
+            );
+        }
+        let absolute_git_config = workspace.join(".git/config");
+        assert_eq!(
+            yolo.evaluate_action(
+                "edit_file",
+                &json!({"path":absolute_git_config.to_string_lossy()}),
+                &workspace,
+                &[]
+            ),
+            Decision::Deny
+        );
     }
 
     #[test]
@@ -858,6 +1205,7 @@ mod tests {
         );
 
         let check = Permissions {
+            mode: Mode::Default,
             rules: vec![Rule::new(Effect::Allow, "run_check", Some("cargo test"))],
             ..Default::default()
         };

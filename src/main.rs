@@ -72,7 +72,7 @@ async fn main() -> Result<()> {
         .any(|arg| arg == "--trace" || arg.to_string_lossy().starts_with("--trace="));
     if !legacy {
         if let Err(error) = cli::main().await {
-            eprintln!("Error: {error:#}");
+            eprintln!("Error: {}", cli::stderr_text(&format!("{error:#}")));
             let code = if error.is::<tools::WorkspaceBusy>() {
                 6
             } else if let Some(outcome) = error.downcast_ref::<run_store::Outcome>() {
@@ -116,6 +116,8 @@ async fn main() -> Result<()> {
         staffing_goal: Default::default(),
         instructions: String::new(),
         permissions: None,
+        permission_mode_explicit: false,
+        approval_session_id: None,
         decision_policy: None,
         approval: None,
         mcp: Vec::new(),
@@ -146,12 +148,12 @@ async fn main() -> Result<()> {
             ..
         } = event
         {
-            eprintln!("tool {name}");
+            eprintln!("tool {}", cli::stderr_text(&name));
         }
     };
     tokio::select! {
         response = agent.run(&args.prompt, Vec::new(), &args.trace, &mut observer) => {
-            println!("{}", response?.answer);
+            println!("{}", cli::stdout_text(&response?.answer));
             Ok(())
         }
         _ = tokio::signal::ctrl_c() => bail!("task interrupted"),

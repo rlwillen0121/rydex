@@ -28,6 +28,8 @@ pub(super) fn help(width: u16, plain: bool) -> Vec<Line<'static>> {
         "Edit the draft",
         &[
             ("Enter", "Send a message or select a command"),
+            ("!command", "Execute in your terminal"),
+            ("!", "Open a shell in this checkout"),
             ("Tab", "Complete the selected command"),
             ("Alt+Enter / Shift+Enter / Ctrl+J", "Insert a line break"),
             ("Left / Right", "Move the cursor"),
@@ -62,6 +64,7 @@ pub(super) fn help(width: u16, plain: bool) -> Vec<Line<'static>> {
         "Live approvals",
         &[
             ("Ctrl+Y", "Allow this tool call once"),
+            ("1 / 2 / 3 / 4", "Choose once, session, project, or deny"),
             ("Ctrl+N", "Deny this tool call"),
             ("Esc", "Stop the active session"),
         ],

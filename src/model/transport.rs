@@ -1700,6 +1700,126 @@ mod tests {
         server.join().unwrap();
     }
 
+    #[tokio::test]
+    async fn generation_rejects_cross_origin_redirect_and_ignores_its_body() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        fn read_request(stream: &mut TcpStream) -> Vec<u8> {
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            let mut required = None;
+            loop {
+                let size = stream.read(&mut buffer).unwrap();
+                if size == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..size]);
+                if required.is_none()
+                    && let Some(headers_end) =
+                        request.windows(4).position(|bytes| bytes == b"\r\n\r\n")
+                {
+                    let headers = String::from_utf8_lossy(&request[..headers_end]);
+                    let body_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or_default();
+                    required = Some(headers_end + 4 + body_length);
+                }
+                if required.is_some_and(|required| request.len() >= required) {
+                    break;
+                }
+            }
+            request
+        }
+
+        let redirect_body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"redirect body\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let target_address = target.local_addr().unwrap();
+        let target_body = redirect_body.to_owned();
+        let target_server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                match target.accept() {
+                    Ok((mut stream, _)) => {
+                        let request = read_request(&mut stream);
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            target_body.len(),
+                            target_body
+                        );
+                        stream.write_all(response.as_bytes()).unwrap();
+                        return Some(String::from_utf8_lossy(&request).into_owned());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() >= deadline {
+                            return None;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("redirect target accept failed: {error}"),
+                }
+            }
+        });
+
+        let source = TcpListener::bind("127.0.0.1:0").unwrap();
+        let source_address = source.local_addr().unwrap();
+        let source_body = redirect_body.to_owned();
+        let source_server = std::thread::spawn(move || {
+            let (mut stream, _) = source.accept().unwrap();
+            let request = read_request(&mut stream);
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_address}/capture\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                source_body.len(),
+                source_body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            String::from_utf8_lossy(&request).into_owned()
+        });
+
+        let model = super::super::Model::with_protocol(
+            &format!("http://{source_address}/v1"),
+            "test-model".into(),
+            "low".into(),
+            Some("test-provider-key".into()),
+            super::super::Protocol::ChatCompletions,
+        )
+        .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let mut trace = crate::trace::Trace::create(&directory.path().join("trace.jsonl")).unwrap();
+        let error = model
+            .complete(
+                &[json!({"role":"user","content":"hello"})],
+                &[],
+                64,
+                1,
+                &mut trace,
+                &mut |_| {},
+            )
+            .await
+            .err()
+            .unwrap();
+        let provider = error.downcast_ref::<super::super::HttpError>().unwrap();
+        assert_eq!(provider.status, reqwest::StatusCode::FOUND);
+        let source_request = source_server.join().unwrap();
+        assert!(source_request.starts_with("POST /v1/chat/completions HTTP/1.1"));
+        assert!(
+            source_request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer test-provider-key")
+        );
+        assert!(target_server.join().unwrap().is_none());
+    }
+
     #[test]
     fn provider_timings_normalize_native_local_rates_and_nanosecond_eval_durations() {
         let llamacpp = normalize_provider_metrics(&json!({

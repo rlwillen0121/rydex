@@ -18,9 +18,9 @@ use ratatui::{Terminal, backend::CrosstermBackend};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::agent::{Event, Options, PlanStep};
+use crate::agent::{ApprovalPrompt, Event, Options, PlanStep};
 use crate::app::App;
-use crate::decisions::{Card, Reply};
+use crate::decisions::{ApprovalChoice, Card, Reply};
 use crate::run_store::{Control, Outcome, RunRecord, RunStatus};
 use crate::theme::Theme;
 use crate::tui_view::{
@@ -29,6 +29,7 @@ use crate::tui_view::{
 };
 
 mod context_capacity;
+mod local_shell;
 mod metrics;
 pub(crate) mod session_menu;
 mod sidebar;
@@ -147,8 +148,8 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         command: "/approvals",
-        usage: "/approvals [session-id]",
-        description: "Show tool approvals and saved requests",
+        usage: "/approvals [session-id | clear session | clear project]",
+        description: "Inspect approvals or clear remembered choices",
         aliases: &[],
     },
     CommandSpec {
@@ -183,8 +184,8 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         command: "/mode",
-        usage: "/mode",
-        description: "Show the active permission mode",
+        usage: "/mode [read-only|ask|auto|yolo]",
+        description: "Inspect or change session permissions",
         aliases: &[],
     },
     CommandSpec {
@@ -351,15 +352,50 @@ fn complete_command(
     Some(selected.command)
 }
 
-fn approval_reply(code: KeyCode, modifiers: KeyModifiers) -> Option<bool> {
-    if !modifiers.contains(KeyModifiers::CONTROL) {
+fn approval_reply(
+    code: KeyCode,
+    modifiers: KeyModifiers,
+    choice: Option<ApprovalChoice>,
+) -> Option<ApprovalChoice> {
+    if code == KeyCode::Enter && modifiers.is_empty() {
+        return choice;
+    }
+    if modifiers != KeyModifiers::CONTROL {
         return None;
     }
     match code {
-        KeyCode::Char('y' | 'Y') => Some(true),
-        KeyCode::Char('n' | 'N') => Some(false),
+        KeyCode::Char('y' | 'Y') => Some(ApprovalChoice::Once),
+        KeyCode::Char('n' | 'N') => Some(ApprovalChoice::Deny),
         _ => None,
     }
+}
+
+fn select_approval(
+    code: KeyCode,
+    current: Option<ApprovalChoice>,
+    offers: impl Fn(ApprovalChoice) -> bool,
+) -> Option<ApprovalChoice> {
+    let all = ApprovalChoice::ALL;
+    if let KeyCode::Char(digit @ '1'..='4') = code {
+        let selected = all[digit as usize - '1' as usize];
+        return if offers(selected) {
+            Some(selected)
+        } else {
+            current
+        };
+    }
+    let available: Vec<_> = all.into_iter().filter(|v| offers(*v)).collect();
+    if available.is_empty() {
+        return None;
+    }
+    let position = available.iter().position(|v| Some(*v) == current);
+    let n = available.len();
+    let position = match code {
+        KeyCode::Down => position.map_or(0, |i| (i + 1) % n),
+        KeyCode::Up => position.map_or(n - 1, |i| (i + n - 1) % n),
+        _ => return current,
+    };
+    Some(available[position])
 }
 
 enum Update {
@@ -676,7 +712,9 @@ struct Display {
     prompt_history: Vec<String>,
     history_index: Option<usize>,
     history_draft: String,
-    pending_approval: Option<String>,
+    pending_approval: Option<ApprovalPrompt>,
+    approval_choice: Option<ApprovalChoice>,
+    approval_scroll: u16,
     pending_decision: Option<(String, Card)>,
     history_unavailable: bool,
     command_selection: usize,
@@ -732,6 +770,8 @@ impl Display {
             history_index: None,
             history_draft: String::new(),
             pending_approval: None,
+            approval_choice: None,
+            approval_scroll: 0,
             pending_decision: None,
             history_unavailable: false,
             command_selection: 0,
@@ -1419,6 +1459,65 @@ impl Display {
                     }
                 }
             }
+            Event::Review(message) => {
+                self.current_answer = None;
+                self.status = message.to_lowercase();
+                self.push("Review", message);
+            }
+            Event::CheckResult {
+                diagnostic,
+                started,
+                exit_code,
+                operator_output,
+            } => {
+                self.current_answer = None;
+                self.status = if diagnostic == crate::tools::CheckDiagnostic::CheckPassed {
+                    "check passed"
+                } else if started {
+                    "check failed"
+                } else {
+                    "check did not start"
+                }
+                .into();
+                let mut detail = crate::agent::check_summary(diagnostic, started, exit_code);
+                if let Some(output) = operator_output.filter(|output| !output.is_empty()) {
+                    const DISPLAY_LIMIT: usize = 8 * 1024;
+                    let mut clean = sanitize_terminal(&output)
+                        .chars()
+                        .filter(|character| {
+                            !matches!(
+                                *character,
+                                '\u{061c}'
+                                    | '\u{200e}'
+                                    | '\u{200f}'
+                                    | '\u{202a}'
+                                    | '\u{202b}'
+                                    | '\u{202c}'
+                                    | '\u{202d}'
+                                    | '\u{202e}'
+                                    | '\u{2066}'
+                                    | '\u{2067}'
+                                    | '\u{2068}'
+                                    | '\u{2069}'
+                            )
+                        })
+                        .collect::<String>();
+                    let truncated = clean.len() > DISPLAY_LIMIT;
+                    if truncated {
+                        let mut end = DISPLAY_LIMIT;
+                        while !clean.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        clean.truncate(end);
+                    }
+                    detail.push_str("\n\nOutput:\n");
+                    detail.push_str(&clean);
+                    if truncated {
+                        detail.push_str("\n[output truncated]");
+                    }
+                }
+                self.push("check", detail);
+            }
             Event::FilePatch(patch) => self.push("diff", patch),
             Event::Plan(steps) => {
                 self.sidebar.auto_open_for_plan(&steps);
@@ -1560,7 +1659,9 @@ pub(crate) fn plan_step_label(step: &PlanStep, attempt_status: &str) -> &'static
     }
 }
 
-struct AlternateScreen;
+struct AlternateScreen {
+    active: bool,
+}
 
 fn startup_frame(elapsed: Duration) -> Option<u8> {
     let frame = elapsed.as_millis() / u128::from(crate::brand::STARTUP_FRAME_MS);
@@ -1575,20 +1676,95 @@ impl AlternateScreen {
             let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen);
             return Err(error.into());
         }
-        Ok(Self)
+        Ok(Self { active: true })
+    }
+
+    fn leave(&mut self) -> Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        disable_raw_mode()?;
+        execute!(
+            io::stdout(),
+            DisableBracketedPaste,
+            LeaveAlternateScreen,
+            crossterm::cursor::Show
+        )?;
+        self.active = false;
+        Ok(())
+    }
+
+    fn resume(&mut self) -> Result<()> {
+        if self.active {
+            return Ok(());
+        }
+        enable_raw_mode()?;
+        if let Err(error) = execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste) {
+            let _ = disable_raw_mode();
+            let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen);
+            return Err(error.into());
+        }
+        self.active = true;
+        Ok(())
+    }
+
+    fn suspend(&mut self) -> Result<TerminalSuspension<'_>> {
+        self.leave()?;
+        Ok(TerminalSuspension {
+            screen: self,
+            resumed: false,
+        })
     }
 }
 
 impl Drop for AlternateScreen {
     fn drop(&mut self) {
-        let _ = disable_raw_mode();
-        let _ = execute!(
-            io::stdout(),
-            DisableBracketedPaste,
-            LeaveAlternateScreen,
-            crossterm::cursor::Show
-        );
+        let _ = self.leave();
     }
+}
+
+struct TerminalSuspension<'a> {
+    screen: &'a mut AlternateScreen,
+    resumed: bool,
+}
+
+impl TerminalSuspension<'_> {
+    fn resume(mut self) -> Result<()> {
+        self.screen.resume()?;
+        self.resumed = true;
+        Ok(())
+    }
+}
+
+impl Drop for TerminalSuspension<'_> {
+    fn drop(&mut self) {
+        if !self.resumed {
+            let _ = self.screen.resume();
+        }
+    }
+}
+
+async fn open_local_shell(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    screen: &mut AlternateScreen,
+    invocation: local_shell::Invocation,
+    workspace: &std::path::Path,
+) -> Result<std::process::ExitStatus> {
+    let wait_for_return = matches!(&invocation, local_shell::Invocation::Command(_));
+    let suspension = screen.suspend()?;
+    let shell_result = local_shell::run(invocation, workspace).await;
+    let pause_result = if wait_for_return && shell_result.is_ok() {
+        local_shell::wait_for_return()
+    } else {
+        Ok(())
+    };
+    suspension.resume()?;
+    terminal.hide_cursor()?;
+    // The shell could have resized the pane. Reset the fullscreen buffers
+    // without requesting a cursor-position reply from the user's terminal.
+    terminal.resize(terminal.size()?.into())?;
+    pause_result?;
+    shell_result
 }
 
 pub async fn open(
@@ -1639,7 +1815,7 @@ pub async fn open_with_prompt(
         display.composer = prompt;
         display.cursor = display.composer.len();
     }
-    let _screen = AlternateScreen::enter()?;
+    let mut screen = AlternateScreen::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     terminal.hide_cursor()?;
     let mut inputs = EventStream::new();
@@ -1661,7 +1837,8 @@ pub async fn open_with_prompt(
     team_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let (updates, mut events) = mpsc::unbounded_channel();
     let mut cancel = None;
-    let mut approval: Option<oneshot::Sender<bool>> = None;
+    let mut approval: Option<oneshot::Sender<ApprovalChoice>> = None;
+    let mut approval_visible = false;
     let mut busy = false;
     let mut quit = false;
     let mut dirty = true;
@@ -1726,9 +1903,7 @@ pub async fn open_with_prompt(
                         decision_request(card)
                     )
                 });
-                let notice = display.pending_approval.as_deref()
-                    .map(|text| Entry { label: "Approval", text })
-                    .or_else(|| decision_summary.as_deref().map(|text| Entry { label: "Request", text }));
+                let notice = decision_summary.as_deref().map(|text| Entry { label: "Request", text });
                 let palette_open = command_palette_open(
                     &display.composer,
                     display.cursor,
@@ -1790,11 +1965,11 @@ pub async fn open_with_prompt(
                     limit = draw(frame, &View {
                         workspace: &options.workspace, registered: options.project_scope.is_some(),
                         session: &session_label, attempt: display.active_run_number,
-                        model: &options.model, effort: &options.effort,
+                        model: &options.model, effort: &options.effort, permission_mode: options.permissions.as_ref().map_or(crate::permissions::Mode::Ask, |p| p.mode),
                         status: &display.status, busy, observing: display.observing_run,
                         spinner, startup_frame, elapsed_seconds,
                         prompt: &display.composer, cursor: display.cursor,
-                        transcript: &transcript, notice: notice.as_ref(), plan: &display.plan, commands: &commands,
+                        transcript: &transcript, approval: display.pending_approval.as_ref(), approval_choice: display.approval_choice, approval_scroll: display.approval_scroll, notice: notice.as_ref(), plan: &display.plan, commands: &commands,
                         sidebar,
                         metrics: display.metrics.as_ref(), context_window: context_window.tokens,
                         configured_roles: &configured_roles,
@@ -1803,6 +1978,17 @@ pub async fn open_with_prompt(
                         scroll: display.transcript_scroll(), plain,
                     });
                 })?;
+                let size = terminal.size()?;
+                approval_visible = display.pending_approval.as_ref().is_some_and(|prompt| {
+                    crate::tui_view::approval_can_confirm(
+                        prompt,
+                        display.approval_choice,
+                        size.width,
+                        size.height,
+                        plain,
+                        u16::from(notice.is_some()),
+                    )
+                });
                 match limit {
                     ScrollLimit::Transcript(max) => display.remember_transcript_scroll_limit(max),
                     ScrollLimit::TranscriptAndSidebar(history, sidebar) => {
@@ -1864,7 +2050,7 @@ pub async fn open_with_prompt(
                         }
                         dirty = true;
                     }
-                    Input::Paste(text) if display.panel.is_none() => {
+                    Input::Paste(text) if display.panel.is_none() && approval.is_none() => {
                         startup_started = None;
                         display.command_selection = 0;
                         display.sidebar.leave_focus();
@@ -1876,6 +2062,43 @@ pub async fn open_with_prompt(
                         dirty = true;
                         if !matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::Enter) {
                             display.command_selection = 0;
+                        }
+                        if approval.is_some() {
+                            match key.code {
+                                KeyCode::Esc => {
+                                    stop(&mut cancel);
+                                    display.status = "stopping".into();
+                                    // A canceled request must never accept a subsequent confirm key.
+                                    approval.take();
+                                    display.pending_approval = None;
+                                }
+                                KeyCode::Char('c' | 'd') if key.modifiers == KeyModifiers::CONTROL => {
+                                    quit = true;
+                                    stop(&mut cancel);
+                                    approval.take();
+                                    display.pending_approval = None;
+                                }
+                                _ if !approval_visible
+                                    && approval_reply(key.code, key.modifiers, display.approval_choice) != Some(ApprovalChoice::Deny) => {}
+                                KeyCode::PageDown => display.approval_scroll = display.approval_scroll.saturating_add(1),
+                                KeyCode::PageUp => display.approval_scroll = display.approval_scroll.saturating_sub(1),
+                                KeyCode::Up | KeyCode::Down | KeyCode::Char('1'..='4') if key.modifiers.is_empty() => {
+                                    display.approval_choice = select_approval(key.code, display.approval_choice, |v| display.pending_approval.as_ref().is_some_and(|p| p.offers(v)));
+                                }
+                                _ => {
+                                    if let Some(allow) = approval_reply(key.code, key.modifiers, display.approval_choice)
+                                        && let Some(reply) = approval.take()
+                                    {
+                                        let _ = reply.send(allow);
+                                        if let Some(prompt) = display.pending_approval.take() {
+                                            let decision = match allow { ApprovalChoice::Once => "Allowed once", ApprovalChoice::Session => "Allowed for this session", ApprovalChoice::Project => "Allowed in this project", ApprovalChoice::Deny => "Denied" };
+                                            display.push("approval", format!("{decision}  {}", prompt.detail));
+                                        }
+                                        display.status = "working".into();
+                                    }
+                                }
+                            }
+                            continue;
                         }
                         match key.code {
                             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) && display.panel.is_some() => {
@@ -1891,10 +2114,6 @@ pub async fn open_with_prompt(
                                 quit = true;
                                 stop(&mut cancel);
                             }
-                            KeyCode::Esc if approval.is_some() => {
-                                stop(&mut cancel);
-                                display.status = "stopping".into();
-                            }
                             KeyCode::Esc if display.panel.is_some() => display.panel = None,
                             KeyCode::Esc if display.sidebar.focused() => display.sidebar.leave_focus(),
                             KeyCode::Esc if command_palette_open(&display.composer, display.cursor, false) => {
@@ -1903,20 +2122,6 @@ pub async fn open_with_prompt(
                             }
                             KeyCode::Esc if busy => { stop(&mut cancel); display.status = "stopping".into(); }
                             KeyCode::Esc => { display.composer.clear(); display.cursor = 0; }
-                            KeyCode::Char(_) if approval.is_some()
-                                && approval_reply(key.code, key.modifiers).is_some() =>
-                            {
-                                if let Some(reply) = approval.take() {
-                                    let allow = approval_reply(key.code, key.modifiers)
-                                        .expect("approval key was checked above");
-                                    let _ = reply.send(allow);
-                                    if let Some(detail) = display.pending_approval.take() {
-                                        let decision = if allow { "Allowed once" } else { "Denied" };
-                                        display.push("approval", format!("{decision}  {detail}"));
-                                    }
-                                }
-                                display.status = "working".into();
-                            }
                             KeyCode::Char('t') if key.modifiers == KeyModifiers::CONTROL && approval.is_none() => {
                                 if display.team_menu().is_some() {
                                     display.panel = None;
@@ -2034,6 +2239,25 @@ pub async fn open_with_prompt(
                             KeyCode::End => display.cursor = display.composer.len(),
                             KeyCode::Enter if key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
                                 display.insert("\n"),
+                            KeyCode::Enter if display.composer.starts_with('!') => {
+                                if busy || display.observing_run {
+                                    display.replace("terminal", "Finish or stop the active task before opening a local shell.");
+                                    continue;
+                                }
+                                let input = std::mem::take(&mut display.composer);
+                                display.cursor = 0;
+                                if let Some(invocation) = local_shell::parse(&input) {
+                                    drop(inputs);
+                                    let result = open_local_shell(&mut terminal, &mut screen, invocation, &options.workspace).await;
+                                    inputs = EventStream::new();
+                                    let summary = match result {
+                                        Ok(status) => format!("Local shell · {status}"),
+                                        Err(error) => format!("Local shell could not complete: {error:#}"),
+                                    };
+                                    display.push("terminal", summary);
+                                }
+                                dirty = true;
+                            }
                             KeyCode::Enter if approval.is_none() && !display.prepare_submission() => {}
                             KeyCode::Enter if display.composer.trim() == "/intro" && !plain
                                 && !reduced_motion && !busy && approval.is_none() && !display.observing_run
@@ -2146,9 +2370,12 @@ pub async fn open_with_prompt(
                         display.active_run_id = Some(id);
                         display.attempt_started();
                     }
-                    Update::Part(Event::Approval { tool, target, reply }) => {
+                    Update::Part(Event::Approval { prompt, reply }) => {
                         display.panel = None;
-                        display.pending_approval = Some(format!("{tool} {target}"));
+                        approval_visible = false;
+                        display.pending_approval = Some(prompt);
+                        display.approval_choice = display.composer.is_empty().then_some(ApprovalChoice::Once);
+                        display.approval_scroll = 0;
                         display.status = "needs approval".into();
                         approval = Some(reply);
                     }
@@ -2237,6 +2464,7 @@ pub async fn open_with_prompt(
                         }
                         if !history_available {
                             options.resumed_from = None;
+                            options.approval_session_id = None;
                             display.history_unavailable = true;
                             display.status = "history unavailable".into();
                         }
@@ -2312,6 +2540,13 @@ fn command(
         "/new" => {
             history.clear();
             options.resumed_from = None;
+            options.approval_session_id = None;
+            options.permission_mode_explicit = false;
+            options.approval = None;
+            options.check_approved_for_attempt = false;
+            let project = registered_project(app, options)?;
+            app.use_permissions(options, project.as_ref(), None)?;
+            app.use_project_tools(options, project.as_ref())?;
             options.write_scope.clone_from(&display.launcher_scope);
             display.switch_to(Display::new(None));
         }
@@ -2647,6 +2882,27 @@ fn command(
                 text,
             );
         }
+        "/approvals" if argument.starts_with("clear ") => {
+            use crate::decisions::grants::{GrantStore, Scope};
+            let scope = match argument.trim_start_matches("clear ").trim() {
+                "session" => Scope::Session(
+                    display
+                        .active_session_id
+                        .as_deref()
+                        .context("No active session")?,
+                ),
+                "project" => Scope::Project,
+                _ => anyhow::bail!("Use /approvals clear session or /approvals clear project"),
+            };
+            let removed =
+                GrantStore::open(&app.data_dir)?.clear(scope, &options.grant_context())?;
+            let noun = if removed == 1 {
+                "approval"
+            } else {
+                "approvals"
+            };
+            display.push("approvals", format!("Cleared {removed} remembered {noun}."));
+        }
         "/approvals" => {
             let saved = unresolved_decisions(app, &options.workspace, argument)?
                 .into_iter()
@@ -2663,7 +2919,7 @@ fn command(
             let saved_request = (!saved.is_empty()).then(|| saved.join("\n\n"));
             display.push(
                 "approvals",
-                match (display.pending_approval.as_deref(), saved_request) {
+                match (display.pending_approval.as_ref().map(|p| &p.detail), saved_request) {
                     (Some(pending), Some(saved)) => format!(
                         "Waiting for tool approval: {pending}\nCtrl+Y allow once, Ctrl+N deny\n\n{saved}"
                     ),
@@ -2873,24 +3129,30 @@ fn command(
             );
         }
         "/mode" => {
-            let permissions = options.permissions.as_ref();
-            let mode = permissions.map_or("default", |permissions| match permissions.mode {
-                crate::permissions::Mode::Auto => "auto",
-                crate::permissions::Mode::AcceptEdits => "acceptEdits",
-                crate::permissions::Mode::Default => "default",
-                crate::permissions::Mode::DontAsk => "dontAsk",
-                crate::permissions::Mode::Plan => "plan",
-                crate::permissions::Mode::BypassPermissions => "bypassPermissions",
-            });
-            display.push(
-                "mode",
-                format!(
-                    "{mode}  {} rules  {} folders  {} references",
-                    permissions.map_or(0, |permissions| permissions.rules.len()),
-                    permissions.map_or(0, |permissions| permissions.folders.len()),
-                    permissions.map_or(0, |permissions| permissions.references.len())
-                ),
-            );
+            use crate::permissions::Mode;
+            if !argument.is_empty() {
+                ensure!(
+                    !display.observing_run && options.team_run_id.is_none(),
+                    "change modes in an idle lead session"
+                );
+                let selected = match argument {
+                    "read-only" => Mode::ReadOnly,
+                    "ask" => Mode::Ask,
+                    "auto" => Mode::Auto,
+                    "yolo" => Mode::Yolo,
+                    _ => anyhow::bail!("choose read-only, ask, auto, or yolo"),
+                };
+                app.set_permission_mode(options, selected);
+                options.approval = None;
+                options.check_approved_for_attempt = false;
+                let project = registered_project(app, options)?;
+                app.use_project_tools(options, project.as_ref())?;
+            }
+            let mode = options.permissions.as_ref().map_or(Mode::Ask, |p| p.mode);
+            display.replace("Permissions", format!(
+                "Active  {}\n\nread-only   Inspect files and plan\nask         Confirm actions before they change files or execute code\nauto        Review risky actions before execution\nyolo        Skip approval and process isolation\n\n/mode <name> changes the next turn.",
+                mode.label()
+            ));
         }
         "/effort" => {
             display.push(
@@ -2999,11 +3261,29 @@ fn set_options_for_run(app: &App, options: &mut Options, run: &RunRecord) -> Res
     } else {
         app.options_for_run(run)?
     };
+    let different_session = options
+        .resumed_from
+        .as_deref()
+        .map(|id| app.runs.load(id))
+        .transpose()?
+        .is_none_or(|previous| session_key(&previous) != session_key(run));
+    let leaves_full_access = different_session
+        && options.permissions.as_ref().is_some_and(|p| {
+            matches!(
+                p.mode,
+                crate::permissions::Mode::Yolo | crate::permissions::Mode::BypassPermissions
+            )
+        });
+    if !options.permission_mode_explicit || leaves_full_access {
+        options.permissions = route.permissions.clone();
+        options.permission_mode_explicit = route.permission_mode_explicit;
+    }
     options.model = route.model;
     options.base_url = route.base_url;
     options.effort = route.effort;
     options.protocol = route.protocol;
     options.resumed_from = route.resumed_from;
+    options.approval_session_id = route.approval_session_id;
     options.key_env = route.key_env;
     options.connection_id = route.connection_id;
     options.write_scope = route.write_scope;
@@ -3017,6 +3297,7 @@ fn set_options_for_run(app: &App, options: &mut Options, run: &RunRecord) -> Res
     options.explicit_model = route.explicit_model;
     options.explicit_effort = route.explicit_effort;
     let project = app.projects.find(None, &run.project)?;
+    app.use_permissions(options, project.as_ref(), None)?;
     let role = options.role_slug.clone();
     app.use_role(options, project.as_ref(), role.as_deref(), 0)?;
     app.use_project_tools(options, project.as_ref())?;
@@ -3417,6 +3698,7 @@ async fn open_inline(
     display.rows.clear();
     let mut initial_prompt = initial_prompt;
     loop {
+        let entered_here = initial_prompt.is_none();
         let input = if let Some(prompt) = initial_prompt.take() {
             prompt
         } else {
@@ -3429,7 +3711,21 @@ async fn open_inline(
             prompt
         };
         let prompt = input.trim_end();
-        if prompt.starts_with('/') {
+        if let Some(invocation) = local_shell::parse(prompt) {
+            if !entered_here || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+                println!("Enter a local shell command at an interactive Rydex prompt.");
+            } else if display.observing_run {
+                println!("Finish or stop the active task before opening a local shell.");
+            } else {
+                match local_shell::run(invocation, &options.workspace).await {
+                    Ok(status) => println!("Local shell · {status}"),
+                    Err(error) => eprintln!(
+                        "Local shell could not complete: {}",
+                        crate::cli::stderr_text(&format!("{error:#}"))
+                    ),
+                }
+            }
+        } else if prompt.starts_with('/') {
             match command(&app, &mut options, prompt, &mut history, &mut display) {
                 Ok(true) => break,
                 Ok(false) => {}
@@ -3477,6 +3773,17 @@ async fn open_inline(
                             ..
                         } => println!("\ntool {}", sanitize_terminal(&name)),
                         Event::Metrics(metrics) => display.metrics = Some(metrics),
+                        Event::Review(message) => println!("\n{message}"),
+                        event @ Event::CheckResult { .. } => {
+                            display.apply(event);
+                            if let Some((label, text)) = display.rows.pop() {
+                                println!(
+                                    "\n{}: {}",
+                                    sanitize_terminal(&label),
+                                    sanitize_terminal(&text)
+                                );
+                            }
+                        }
                         Event::FilePatch(patch) => println!("\n{}", sanitize_terminal(&patch)),
                         Event::Plan(steps) => {
                             for step in &steps {
@@ -3488,21 +3795,32 @@ async fn open_inline(
                             }
                             display.plan = steps;
                         }
-                        Event::Approval {
-                            tool,
-                            target,
-                            reply,
-                        } => {
-                            print!(
-                                "\nApproval requested: {} {} [y/N] ",
-                                sanitize_terminal(&tool),
-                                sanitize_terminal(&target)
+                        Event::Approval { prompt, reply } => {
+                            println!(
+                                "\n{}\n  {}\n  In {}",
+                                prompt.title,
+                                prompt.detail,
+                                prompt.directory()
                             );
+                            for (index, choice) in ApprovalChoice::ALL.iter().enumerate() {
+                                if prompt.offers(*choice) {
+                                    println!("{}. {}", index + 1, choice.label());
+                                }
+                            }
+                            print!("Choose an option: ");
                             let _ = io::stdout().flush();
                             let mut answer = String::new();
-                            let allow = io::stdin()
-                                .read_line(&mut answer)
-                                .is_ok_and(|_| answer.trim().eq_ignore_ascii_case("y"));
+                            let _ = io::stdin().read_line(&mut answer);
+                            let allow = match answer.trim() {
+                                "1" | "y" | "Y" => ApprovalChoice::Once,
+                                "2" if prompt.offers(ApprovalChoice::Session) => {
+                                    ApprovalChoice::Session
+                                }
+                                "3" if prompt.offers(ApprovalChoice::Project) => {
+                                    ApprovalChoice::Project
+                                }
+                                _ => ApprovalChoice::Deny,
+                            };
                             let _ = reply.send(allow);
                         }
                         _ => {}
@@ -4129,16 +4447,49 @@ mod tests {
     }
 
     #[test]
-    fn fullscreen_approval_requires_explicit_control_keys() {
-        assert_eq!(approval_reply(KeyCode::Char('y'), KeyModifiers::NONE), None);
-        assert_eq!(approval_reply(KeyCode::Char('n'), KeyModifiers::NONE), None);
+    fn fullscreen_approval_requires_an_explicit_decision() {
+        for initial in [None, Some(ApprovalChoice::Once), Some(ApprovalChoice::Deny)] {
+            for (number, allow) in ('1'..='4').zip(ApprovalChoice::ALL) {
+                assert_eq!(
+                    approval_reply(KeyCode::Char(number), KeyModifiers::NONE, initial),
+                    None
+                );
+                let selection = select_approval(KeyCode::Char(number), initial, |_| true);
+                assert_eq!(
+                    approval_reply(KeyCode::Enter, KeyModifiers::NONE, selection),
+                    Some(allow)
+                );
+            }
+        }
         assert_eq!(
-            approval_reply(KeyCode::Char('y'), KeyModifiers::CONTROL),
-            Some(true)
+            approval_reply(KeyCode::Enter, KeyModifiers::NONE, None),
+            None
+        );
+        for choice in ApprovalChoice::ALL.map(Some) {
+            assert_eq!(
+                approval_reply(KeyCode::Enter, KeyModifiers::NONE, choice),
+                choice
+            );
+            assert_eq!(
+                approval_reply(KeyCode::Enter, KeyModifiers::SHIFT, choice),
+                None
+            );
+        }
+        assert_eq!(
+            approval_reply(KeyCode::Char('y'), KeyModifiers::NONE, None),
+            None
         );
         assert_eq!(
-            approval_reply(KeyCode::Char('n'), KeyModifiers::CONTROL),
-            Some(false)
+            approval_reply(KeyCode::Char('n'), KeyModifiers::NONE, None),
+            None
+        );
+        assert_eq!(
+            approval_reply(KeyCode::Char('y'), KeyModifiers::CONTROL, None),
+            Some(ApprovalChoice::Once)
+        );
+        assert_eq!(
+            approval_reply(KeyCode::Char('n'), KeyModifiers::CONTROL, None),
+            Some(ApprovalChoice::Deny)
         );
     }
 

@@ -652,6 +652,22 @@ impl Pool {
         self.next += 1;
         let slug = format!("{}-{}", self.prefix, self.next);
         let writable = options.can_write() && !role.read_only;
+        let parent_mode = self
+            .options
+            .permissions
+            .as_ref()
+            .map(|permissions| permissions.mode)
+            .unwrap_or(crate::permissions::Mode::Ask);
+        // A child never inherits YOLO's broader operator authority. A
+        // read-only role or a non-writable assignment stays read-only even if
+        // the project policy would otherwise allow edits.
+        let child_mode = if !writable || role.read_only {
+            crate::permissions::Mode::ReadOnly
+        } else if parent_mode == crate::permissions::Mode::Yolo {
+            crate::permissions::Mode::Auto
+        } else {
+            parent_mode
+        };
         let branch = if writable {
             let base = std::process::Command::new("git")
                 .arg("-C")
@@ -706,6 +722,12 @@ impl Pool {
                     .context("unknown staffing goal")?
                     .get_name(),
             )
+            .arg("--mode")
+            .arg(
+                clap::ValueEnum::to_possible_value(&child_mode)
+                    .context("unknown permission mode")?
+                    .get_name(),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -738,23 +760,14 @@ impl Pool {
             command.arg("--allow-peer-messages");
         }
         if writable {
-            if options.allow_edits {
+            if options.allow_edits && !child_mode.native() {
                 command.arg("--allow-edits");
-            }
-            if let Some(policy) = &self.options.permissions {
-                command.arg("--permission-mode").arg(
-                    clap::ValueEnum::to_possible_value(&policy.mode)
-                        .context("unknown permission mode")?
-                        .get_name(),
-                );
             }
             if !self.options.check.is_empty() && self.options.check_is_explicit {
                 command
                     .arg("--check")
                     .arg(serde_json::to_string(&self.options.check)?);
             }
-        } else {
-            command.args(["--permission-mode", "plan"]);
         }
         let mut child = command.spawn().context("start isolated worker process")?;
         let receipt = match self

@@ -36,6 +36,10 @@ Rydex uses local Qwen4 at `http://127.0.0.1:8296/v1` by default. If you use a di
 | `F1` | Show keyboard help |
 | `Esc` | Close a panel or stop active work |
 | `/quit` | Exit Rydex |
+| `!cargo test` | Execute a command yourself in the current checkout |
+| `!` | Open your interactive shell and type `exit` to return |
+
+At an idle prompt, type `!pwd` to check which folder the shell will use, or `!cargo test` to watch the tests yourself. Press Enter when the command finishes to return to the full-screen session. For several commands, enter `!` and type `exit` when you’re done. These commands use your shell, environment and account permissions. Rydex shows the exit status and keeps the command and its output out of the model conversation and saved session.
 
 In the fullscreen terminal, type `/` to open commands above the message field. Type to filter or use ↑ and ↓ to highlight a command. Enter selects it. Tab fills in the name so you can add arguments. Ctrl+O opens saved sessions by their opening prompt, even after follow-ups. Type to filter, Ctrl+U clears the filter, and Enter opens the selected conversation. Rydex keeps a separate draft for each session while the terminal is open.
 
@@ -51,7 +55,24 @@ In a Rust workspace with `Cargo.toml`, Rydex makes `cargo test` available throug
 
 The footer shows the context used by the last model response and its generation speed in tokens per second. When the provider advertises a context window, wide terminals also show its capacity and the percentage used. A tilde marks a speed estimated from stream timing. A dash means the provider supplied too little information. Open `/usage` to see exact token counts and the timing source.
 
-In the composer, Alt+Enter or Ctrl+J inserts a new line. Multiline paste stays in the draft until you press Enter. While work is active, Esc stops it. When approval is pending, Ctrl+Y allows it once and Ctrl+N denies it.
+In the composer, Alt+Enter or Ctrl+J inserts a new line. Multiline paste stays in the draft until you press Enter. When a tool needs approval, review its command or proposed edit and working directory. Choose **1. Allow once**, **2. Allow for this session**, **3. Always allow in this project**, or **4. Deny**, then press Enter. The arrow keys also move the selection. Ctrl+Y allows once and Ctrl+N denies immediately. If you were typing when the card opened, make a selection before pressing Enter. Esc stops the task.
+
+A remembered choice applies to the same action, arguments, checkout, role and model route. Starting a new session clears the effect of a session approval. Project approvals survive restarts. Use `/approvals clear session` or `/approvals clear project` to revoke remembered choices.
+
+### Session permissions
+
+Open the terminal with `rydex tui --mode ask`. Type `/mode` to inspect the current setting or `/mode read-only`, `/mode ask`, `/mode auto`, or `/mode yolo` to change the next turn. The same four names work with `rydex exec --mode`.
+
+| Mode | What happens |
+| --- | --- |
+| `read-only` | Rydex can inspect the workspace and plan. File mutations, process checks and delegated writes are blocked. |
+| `ask` | The default for new sessions. Reads proceed. Changes and commands need a one-time human decision. |
+| `auto` | Low-risk actions proceed locally. For eligible elevated actions, an independent tool-less review must finish before dispatch. A denial stops the action. An inconclusive or unavailable review requires a human. |
+| `yolo` | Turns off automatic review, interactive approval and OS isolation for configured commands. Those commands run with your account’s permissions. |
+
+The review uses the selected model connection. It receives a compact classification of the operator’s request and the proposed action. Source text, command arguments, credentials and the conversation stay out of the reviewer request. Read `action_review` events in the session trace to see the reason and outcome. Sessions with an explicit spending cap ask for a human when an action would need another model call.
+
+On macOS, confined checks get a read-only checkout, private temporary build storage and an offline environment. The model receives the exit status. Command output stays out of the provider request and session trace. Checks that need to download dependencies or update the checkout can fail under these restrictions. On Linux, Ask and Auto support file tools and decline process checks because OS confinement is unavailable in this release. Connector discovery stays off in confined modes because discovery can launch another program. Model inference continues through the configured provider.
 
 ### Try an accent color
 
@@ -64,7 +85,7 @@ Neon Pink is the default. Launch with `rydex --theme pink` or enter `/theme pink
 Give Rydex an editing task and a command to verify the result.
 
 ```sh
-rydex exec --allow-edits \
+rydex exec --mode auto \
   --check '["python3","-m","unittest","-q"]' \
   'Fix the failing test and verify the change.'
 rydex sessions list
