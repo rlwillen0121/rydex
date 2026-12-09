@@ -1649,15 +1649,16 @@ pub async fn open_with_prompt(
     watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let reduced_motion = std::env::var("RYDEX_REDUCED_MOTION")
         .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
-    let mut animate = tokio::time::interval(if reduced_motion {
+    const ACTIVITY_FRAME_MS: u64 = 64;
+    let activity_clock = Instant::now();
+    let mut animate = tokio::time::interval(if reduced_motion || plain {
         Duration::from_secs(1)
     } else {
-        Duration::from_millis(100)
+        Duration::from_millis(ACTIVITY_FRAME_MS)
     });
     animate.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut team_watch = tokio::time::interval(Duration::from_secs(1));
     team_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut spinner = 0usize;
     let (updates, mut events) = mpsc::unbounded_channel();
     let mut cancel = None;
     let mut approval: Option<oneshot::Sender<bool>> = None;
@@ -1671,17 +1672,12 @@ pub async fn open_with_prompt(
     let mut last_startup_frame = None;
     let mut context_window = metrics::ContextWindow::default();
     while !quit || busy {
-        let show_activity = !plain
-            && (busy || display.observing_run)
+        let show_activity = (busy || display.observing_run)
             && display.pending_approval.is_none()
             && display.pending_decision.is_none();
         tokio::select! {
             _ = context_window.receive(), if context_window.pending() => { dirty = true; }
 
-            _ = animate.tick(), if show_activity => {
-                spinner = spinner.wrapping_add(1);
-                dirty = true;
-            }
             _ = team_watch.tick(), if display.team_monitor || display.sidebar.has_active_tasks() || display.team_menu().is_some() => {
                 dirty |= display.refresh_active_team_roles(&app, &options).unwrap_or(false);
                 if display.team_menu().is_some() {
@@ -1691,12 +1687,18 @@ pub async fn open_with_prompt(
                     display.team_monitor = false;
                 }
             }
-            _ = tick.tick(), if dirty || startup_started.is_some() => {
+            _ = async {
+                if dirty || startup_started.is_some() {
+                    tick.tick().await
+                } else {
+                    animate.tick().await
+                }
+            }, if dirty || startup_started.is_some() || show_activity => {
                 let startup_frame = startup_started.and_then(|start| startup_frame(start.elapsed()));
                 if startup_frame.is_none() {
                     startup_started = None;
                 }
-                if !dirty && startup_frame == last_startup_frame {
+                if !dirty && !show_activity && startup_frame == last_startup_frame {
                     continue;
                 }
                 last_startup_frame = startup_frame;
@@ -1781,13 +1783,16 @@ pub async fn open_with_prompt(
                 let mut limit = ScrollLimit::Hidden;
                 let elapsed_seconds = display.attempt_started_ms.filter(|_| busy || display.observing_run)
                     .map(|started| crate::run_store::now_ms().saturating_sub(started) / 1000);
+                let spinner = (show_activity && !plain && !reduced_motion).then(|| {
+                    (activity_clock.elapsed().as_millis() / u128::from(ACTIVITY_FRAME_MS)) as usize
+                });
                 terminal.draw(|frame| {
                     limit = draw(frame, &View {
                         workspace: &options.workspace, registered: options.project_scope.is_some(),
                         session: &session_label, attempt: display.active_run_number,
                         model: &options.model, effort: &options.effort,
                         status: &display.status, busy, observing: display.observing_run,
-                        spinner: (show_activity && !reduced_motion).then_some(spinner), startup_frame, elapsed_seconds,
+                        spinner, startup_frame, elapsed_seconds,
                         prompt: &display.composer, cursor: display.cursor,
                         transcript: &transcript, notice: notice.as_ref(), plan: &display.plan, commands: &commands,
                         sidebar,

@@ -1706,11 +1706,11 @@ mod tests {
         view.busy = true;
         view.status = "working";
         view.spinner = Some(0);
-        assert!(render(80, 20, &view).contains("◜  Working"));
+        assert!(render(80, 20, &view).contains("⠙  Working"));
         view.spinner = Some(2);
-        assert!(render(80, 20, &view).contains("◝  Working"));
+        assert!(render(80, 20, &view).contains("⢰  Working"));
         view.plain = true;
-        assert!(!render(80, 20, &view).contains('◝'));
+        assert!(!render(80, 20, &view).contains('⢰'));
     }
 
     #[test]
@@ -1754,7 +1754,7 @@ mod tests {
                     .iter()
                     .rev()
                     .take(3)
-                    .any(|line| line.contains("◝  Working  ·  4s"))
+                    .any(|line| line.contains("⢰  Working  ·  4s"))
             );
             assert!(
                 lines[composer + 1..]

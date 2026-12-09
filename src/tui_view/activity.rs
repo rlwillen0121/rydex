@@ -1,13 +1,12 @@
 //! Compact activity status treatment for the workspace header and footer.
 
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
 use super::{MUTED, View, WARNING, accent, fit_label, foreground, oneline, strong};
 
-// A quarter-circle glides around a tiny orbit at the same 100 ms cadence as
-// the rest of the TUI. Repeating each quadrant keeps the motion legible.
-const SPINNER: [char; 8] = ['◜', '◜', '◝', '◝', '◞', '◞', '◟', '◟'];
+// Three adjacent dots travel around the perimeter of one braille cell.
+const SPINNER: [char; 8] = ['⠙', '⠸', '⢰', '⣠', '⣄', '⡆', '⠇', '⠋'];
 
 pub(super) fn status_line(view: &View<'_>, width: u16) -> Line<'static> {
     let plain = view.plain;
@@ -100,23 +99,16 @@ fn status_spans(
         return Vec::new();
     }
 
-    // Move a small, soft pink (or selected-theme) highlight to the right and
-    // back over the status. At 100 ms per tick, holding each point for two
-    // ticks makes the sweep calm rather than flashy.
-    let center = sweep_center(sweep / 2, graphemes.len());
+    // Position the highlight in half-grapheme steps so adjacent letters share the crest.
+    let center = sweep_center(sweep, graphemes.len() * 2 - 1);
     graphemes
         .into_iter()
         .enumerate()
         .map(|(index, grapheme)| {
-            let distance = index.abs_diff(center);
+            let distance = (index * 2).abs_diff(center);
             let style = match distance {
-                0 => strong(accent(), false),
-                1 => strong(tone, false)
-                    .fg(mix_accent(190))
-                    .add_modifier(Modifier::DIM),
-                2 => strong(tone, false)
-                    .fg(mix_accent(125))
-                    .add_modifier(Modifier::DIM),
+                0 => base.fg(accent()),
+                1..=5 => base.fg(mix_accent(255 - 44 * distance as u16)),
                 _ => base,
             };
             Span::styled(grapheme, style)
@@ -156,6 +148,7 @@ mod tests {
     use super::*;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::style::Modifier;
     use ratatui::widgets::Paragraph;
     use std::path::Path;
 
@@ -207,6 +200,14 @@ mod tests {
     }
 
     #[test]
+    fn every_spinner_tick_moves_one_terminal_cell_glyph_including_wraparound() {
+        for (current, next) in SPINNER.iter().zip(SPINNER.iter().cycle().skip(1)) {
+            assert_ne!(current, next);
+            assert_eq!(Span::raw(current.to_string()).width(), 1);
+        }
+    }
+
+    #[test]
     fn orbital_frames_and_status_sheen_use_the_selected_accent() {
         let previous = crate::theme::Theme::current();
         crate::theme::Theme::Pink.select();
@@ -216,8 +217,8 @@ mod tests {
         let first = rendered_cells(status_line(&view, 24), 24);
         view.spinner = Some(2);
         let second = rendered_cells(status_line(&view, 24), 24);
-        assert_eq!(first[0].0, "◜");
-        assert_eq!(second[0].0, "◝");
+        assert_eq!(first[0].0, "⠙");
+        assert_eq!(second[0].0, "⢰");
         assert_eq!(first[0].1, accent());
         assert_eq!(first[3].1, accent(), "the sweep starts on the first letter");
         assert_ne!(first[3..10], second[3..10], "the highlight should travel");
