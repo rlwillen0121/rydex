@@ -53,6 +53,20 @@ pub(super) fn identity(view: &View<'_>, width: usize, plain: bool) -> Line<'stat
         foreground(super::TEXT, plain),
         plain,
     );
+    if let Some(next) = view.next_route {
+        let arrow = if plain { "next ->" } else { "next →" };
+        let room = width.saturating_sub(used + separator_width + arrow.len() + 1);
+        let next = format!("{arrow} {}", fit_label(&oneline(next), room, plain));
+        push_piece(
+            &mut spans,
+            &mut used,
+            &next,
+            width,
+            separator,
+            foreground(accent(), plain),
+            plain,
+        );
+    }
 
     let path_width = width.saturating_sub(used + if used == 0 { 0 } else { separator_width });
     let path = fit_label(
@@ -97,11 +111,17 @@ pub(super) fn identity(view: &View<'_>, width: usize, plain: bool) -> Line<'stat
             plain,
         );
     }
-    if view.configured_roles.len() > 1 {
+    // Built-in helpers are not a configured team.
+    let team_size = view
+        .configured_roles
+        .iter()
+        .filter(|role| !crate::workers::helpers::is_reserved(&role.slug))
+        .count();
+    if team_size > 1 {
         push_piece(
             &mut spans,
             &mut used,
-            &format!("Team {}", view.configured_roles.len()),
+            &format!("Team {team_size}"),
             width,
             separator,
             foreground(MUTED, plain),
@@ -140,22 +160,32 @@ fn push_piece(
     *used += text_width;
 }
 
-fn compact_tokens(value: u64) -> String {
-    if value < 1_000 {
-        return value.to_string();
-    }
-    let (scale, suffix) = if value >= 1_000_000_000 {
-        (1_000_000_000, "b")
-    } else if value >= 1_000_000 {
-        (1_000_000, "m")
+/// Compact token count shared by the footer and the model picker, e.g. `32k`,
+/// `28.5k`, `1M`. Binary sizes (multiples of 1024 that are not round decimal
+/// sizes) use binary units, so a 32768-token window reads as `32k` everywhere.
+pub(crate) fn compact_tokens(tokens: u64) -> String {
+    let base = if tokens.is_multiple_of(1024) && !tokens.is_multiple_of(1000) {
+        1024
     } else {
-        (1_000, "k")
+        1000
     };
-    let tenths = u128::from(value) * 10 / scale;
-    if tenths.is_multiple_of(10) {
-        format!("{}{suffix}", tenths / 10)
+    let scaled = |unit: u64, suffix: &str| {
+        let whole = tokens / unit;
+        let tenths = (tokens % unit * 10 + unit / 2) / unit;
+        if whole >= 100 || tenths == 0 {
+            format!("{whole}{suffix}")
+        } else if tenths >= 10 {
+            format!("{}{suffix}", whole + 1)
+        } else {
+            format!("{whole}.{tenths}{suffix}")
+        }
+    };
+    if tokens >= base * base {
+        scaled(base * base, "M")
+    } else if tokens >= base {
+        scaled(base, "k")
     } else {
-        format!("{}.{}{suffix}", tenths / 10, tenths % 10)
+        tokens.to_string()
     }
 }
 

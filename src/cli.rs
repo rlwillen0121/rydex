@@ -30,10 +30,10 @@ pub(crate) enum Format {
 
 #[derive(Copy, Clone, Default, ValueEnum)]
 enum TeamChoice {
-    /// Start solo and delegate independent work when it helps.
+    /// Start solo and delegate independent work when it helps (built-in helpers or the configured team).
     #[default]
     Auto,
-    /// Enable the configured team and its direct-report tools.
+    /// Enable delegation: the configured team, or built-in helpers when it has no reports.
     Default,
     /// Keep all work with one assistant.
     Single,
@@ -203,7 +203,7 @@ struct RunArgs {
     allow_peer_messages: bool,
     #[arg(long)]
     wait_for_reset: bool,
-    /// Delegation policy: auto starts solo, default enables the configured team, single never starts workers.
+    /// Delegation policy: auto starts solo and delegates when it helps, default enables delegation, single never starts workers.
     #[arg(long, value_enum, default_value = "auto")]
     team: TeamChoice,
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3600))]

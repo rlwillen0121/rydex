@@ -1021,7 +1021,8 @@ fn resumed_run_spawns_budgeted_writer_and_holds_its_unmerged_worktree() {
     assert_ne!(child["team_run_id"], baseline["id"]);
 
     let child_workspace = PathBuf::from(child["project"].as_str().unwrap());
-    let managed_worktrees = fs::canonicalize(data.join("worktrees")).unwrap();
+    // Managed worktrees live beside the state directory, never inside it.
+    let managed_worktrees = fs::canonicalize(fixture.path().join("data-worktrees")).unwrap();
     assert!(
         child_workspace.starts_with(managed_worktrees),
         "worker checkout path was {}",
@@ -1742,4 +1743,419 @@ fn ask_pauses_sensitive_file_read_before_content_reaches_another_inference() {
     );
     assert!(!requests[0].to_string().contains(MARKER));
     server.join().unwrap();
+}
+
+fn tool_results(request: &Value, name: &str) -> Vec<Value> {
+    let call_ids = request["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|message| message["role"] == "assistant")
+        .flat_map(|message| message["tool_calls"].as_array().into_iter().flatten())
+        .filter(|call| call["function"]["name"] == name)
+        .filter_map(|call| call["id"].as_str())
+        .collect::<Vec<_>>();
+    request["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|message| {
+            message["role"] == "tool"
+                && message["tool_call_id"]
+                    .as_str()
+                    .is_some_and(|id| call_ids.contains(&id))
+        })
+        .filter_map(|message| serde_json::from_str(message["content"].as_str()?).ok())
+        .collect()
+}
+
+/// A lead in an unregistered checkout delegates an explore and a build helper
+/// in one call, then collects both reports. Workers are real `rydex` processes.
+fn built_in_helper_server() -> (String, Receiver<Value>, JoinHandle<()>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (observed_tx, observed_rx) = mpsc::channel();
+    let thread = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let (mut stream, _) = match listener.accept() {
+                Ok(accepted) => accepted,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(error) => panic!("accept fixture request: {error}"),
+            };
+            let request = read_request(&mut stream);
+            observed_tx.send(request.clone()).unwrap();
+            let lead = has_tool_schema(&request, "delegate");
+            let prompt = last_user_text(&request).to_owned();
+            let reply = if lead && !has_tool_call(&request, "delegate") {
+                Reply::tool_call_with(
+                    "delegate_helpers",
+                    "delegate",
+                    json!({
+                        "reason":"The search and the new file are independent.",
+                        "tasks":[
+                            {"kind":"explore","brief":"EXPLORE-BRIEF: report what tracked.txt contains.","scope":["tracked.txt"]},
+                            {"kind":"build","brief":"BUILD-BRIEF: create built.txt containing 'built by helper'."}
+                        ]
+                    }),
+                )
+            } else if lead {
+                let started = tool_results(&request, "delegate")
+                    .into_iter()
+                    .flat_map(|result| result["started"].as_array().cloned().unwrap_or_default())
+                    .filter_map(|report| report["report"].as_str().map(str::to_owned))
+                    .collect::<Vec<_>>();
+                let waited = tool_results(&request, "wait_report")
+                    .into_iter()
+                    .filter_map(|result| result["report"].as_str().map(str::to_owned))
+                    .collect::<Vec<_>>();
+                match started.iter().find(|report| !waited.contains(report)) {
+                    Some(report) => Reply::tool_call_with(
+                        &format!("wait-{report}"),
+                        "wait_report",
+                        json!({"report":report}),
+                    ),
+                    None => {
+                        write_reply(&mut stream, Reply::success("Both helpers reported."));
+                        return;
+                    }
+                }
+            } else if prompt.contains("EXPLORE-BRIEF") {
+                Reply::success(
+                    "Findings: tracked.txt:1 holds 'original content'.\nNot checked: history.",
+                )
+            } else if prompt.contains("BUILD-BRIEF") && !has_tool_call(&request, "write_file") {
+                Reply::tool_call_with(
+                    "write_built",
+                    "write_file",
+                    json!({"path":"built.txt","content":"built by helper"}),
+                )
+            } else {
+                Reply::success("Changed files: built.txt. Check: no check was available.")
+            };
+            write_reply(&mut stream, reply);
+        }
+    });
+    (endpoint, observed_rx, thread)
+}
+
+#[test]
+fn unregistered_checkout_delegates_to_parallel_built_in_helpers() {
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path().join("repo");
+    create_repository(&repo);
+    let data = fixture.path().join("data");
+    // `build` helpers are off by default until merge-back exists; this test
+    // keeps their isolated-worktree path covered by opting in.
+    let enabled = control_command(
+        &data,
+        fixture.path(),
+        &["settings", "set", "builtin_build_helpers", "true"],
+    );
+    assert!(
+        enabled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&enabled.stderr)
+    );
+    let (endpoint, observed, server) = built_in_helper_server();
+
+    let output = run_command(
+        &data,
+        &repo,
+        &endpoint,
+        &[
+            "--mode",
+            "acceptEdits",
+            "--allow-unmerged",
+            "--seconds",
+            "40",
+            "E2E-DELEGATE: summarize tracked.txt and add built.txt.",
+        ],
+    )
+    .output()
+    .unwrap();
+    let lead = record(&output);
+    assert_eq!(
+        lead["status"],
+        "completed",
+        "{lead}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(lead["answer"], "Both helpers reported.");
+    server.join().unwrap();
+    let requests = observed.try_iter().collect::<Vec<_>>();
+
+    let first = requests
+        .iter()
+        .find(|request| has_tool_schema(request, "delegate"))
+        .expect("the lead was offered the delegate tool");
+    let system = first["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("Delegation policy: work solo by default"));
+    assert!(system.contains("helpers are built in"));
+    assert!(!system.contains("rydex init") && !system.contains("team role add"));
+    let delegate = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["function"]["name"] == "delegate")
+        .unwrap();
+    assert_eq!(
+        delegate["function"]["parameters"]["properties"]["tasks"]["items"]["properties"]["kind"]["enum"],
+        json!(["explore", "review", "build"])
+    );
+
+    // Helpers get a fresh context with no delegation or messaging tools.
+    let helpers = requests
+        .iter()
+        .filter(|request| !has_tool_schema(request, "delegate"))
+        .collect::<Vec<_>>();
+    assert!(
+        helpers
+            .iter()
+            .any(|request| last_user_text(request).contains("EXPLORE-BRIEF"))
+    );
+    assert!(
+        helpers
+            .iter()
+            .any(|request| last_user_text(request).contains("BUILD-BRIEF"))
+    );
+    for request in &helpers {
+        for tool in [
+            "wait_report",
+            "activate_team",
+            "spawn_report",
+            "send_team_message",
+            "read_team_messages",
+        ] {
+            assert!(!has_tool_schema(request, tool), "helper was offered {tool}");
+        }
+        assert!(request.to_string().contains("Helper role: "));
+    }
+    let explorer = helpers
+        .iter()
+        .find(|request| last_user_text(request).contains("EXPLORE-BRIEF"))
+        .unwrap();
+    assert!(!has_tool_schema(explorer, "write_file"));
+
+    let last = requests
+        .iter()
+        .rev()
+        .find(|request| has_tool_schema(request, "delegate"))
+        .unwrap();
+    let reports = tool_results(last, "wait_report");
+    assert_eq!(reports.len(), 2, "{reports:?}");
+    let explore = reports
+        .iter()
+        .find(|report| report["kind"] == "explore")
+        .unwrap();
+    assert_eq!(explore["status"], "completed");
+    assert_eq!(explore["citations"], 1);
+    let build = reports
+        .iter()
+        .find(|report| report["kind"] == "build")
+        .unwrap();
+    assert_eq!(build["status"], "completed");
+    let worktree = PathBuf::from(build["worktree"].as_str().unwrap());
+    assert_eq!(
+        fs::read_to_string(worktree.join("built.txt")).unwrap(),
+        "built by helper"
+    );
+    // Worktrees live beside the state directory, outside the protected state.
+    assert!(!worktree.starts_with(&data) && !worktree.starts_with(data.canonicalize().unwrap()));
+    assert!(explore.get("worktree").is_none(), "explore runs in place");
+    assert!(
+        !repo.join("built.txt").exists(),
+        "builds stay in their worktree"
+    );
+
+    // No registration happened, and both workers are recorded under the lead.
+    let projects = data.join("projects");
+    assert!(
+        !projects.exists() || fs::read_dir(&projects).unwrap().next().is_none(),
+        "no project record may be written"
+    );
+    let all_runs = control_command(&data, fixture.path(), &["runs", "list", "--all-projects"]);
+    assert!(all_runs.status.success());
+    let all_runs: Vec<Value> = serde_json::from_slice(&all_runs.stdout).unwrap();
+    let mut roles = all_runs
+        .iter()
+        .filter(|run| run["team_run_id"] == lead["id"])
+        .map(|run| run["role"].as_str().unwrap_or_default().to_owned())
+        .collect::<Vec<_>>();
+    roles.sort();
+    assert_eq!(roles, ["builtin-build", "builtin-explore"]);
+}
+
+/// The lead's `--seconds` deadline does not run while it waits for a helper:
+/// a helper that takes longer than the lead's whole budget still reports.
+#[test]
+fn waiting_for_a_helper_does_not_use_the_leads_deadline() {
+    let fixture = tempfile::tempdir().unwrap();
+    let work = fixture.path().join("work");
+    fs::create_dir(&work).unwrap();
+    fs::write(work.join("notes.txt"), "slow helper fixture\n").unwrap();
+    let data = fixture.path().join("data");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_request(&mut stream);
+            let reply = if !has_tool_schema(&request, "delegate") {
+                // The helper: slower than the lead's entire deadline.
+                thread::sleep(Duration::from_secs(3));
+                Reply::success(
+                    "Findings: notes.txt:1 holds the fixture.\nNot checked: nothing else.",
+                )
+            } else if !has_tool_call(&request, "delegate") {
+                Reply::tool_call_with(
+                    "delegate_slow",
+                    "delegate",
+                    json!({"reason":"A broad read would crowd my context.","tasks":[
+                        {"kind":"explore","brief":"SLOW-BRIEF: report what notes.txt says."}]}),
+                )
+            } else if !has_tool_call(&request, "wait_report") {
+                let report = tool_results(&request, "delegate")[0]["started"][0]["report"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                Reply::tool_call_with("wait_slow", "wait_report", json!({"report":report}))
+            } else {
+                Reply::success("The helper reported.")
+            };
+            write_reply(&mut stream, reply);
+            if has_tool_call(&request, "wait_report") {
+                return;
+            }
+        }
+    });
+    let output = run_command(
+        &data,
+        &work,
+        &endpoint,
+        &[
+            "--seconds",
+            "2",
+            "SLOW-DELEGATE: summarize notes.txt with a helper.",
+        ],
+    )
+    .output()
+    .unwrap();
+    let lead = record(&output);
+    assert_eq!(
+        lead["status"],
+        "completed",
+        "{lead}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(lead["answer"], "The helper reported.");
+    server.join().unwrap();
+}
+
+/// Stopping a lead stops its running helpers, and every helper record ends in
+/// a terminal status on disk instead of staying `running`.
+#[test]
+fn stopping_the_lead_leaves_no_helper_record_running() {
+    let fixture = tempfile::tempdir().unwrap();
+    let work = fixture.path().join("work");
+    fs::create_dir(&work).unwrap();
+    fs::write(work.join("notes.txt"), "stop fixture\n").unwrap();
+    let data = fixture.path().join("data");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (helper_started, helper_seen) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut held = Vec::new();
+        while Instant::now() < deadline {
+            let (mut stream, _) = match listener.accept() {
+                Ok(accepted) => accepted,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(error) => panic!("accept: {error}"),
+            };
+            let request = read_request(&mut stream);
+            if !has_tool_schema(&request, "delegate") {
+                // Hold the helper's model call open until the test ends.
+                let _ = helper_started.send(());
+                held.push(stream);
+                continue;
+            }
+            let reply = if !has_tool_call(&request, "delegate") {
+                Reply::tool_call_with(
+                    "delegate_stop",
+                    "delegate",
+                    json!({"reason":"Independent read.","tasks":[
+                        {"kind":"explore","brief":"STOP-BRIEF: report what notes.txt says."}]}),
+                )
+            } else {
+                let report = tool_results(&request, "delegate")[0]["started"][0]["report"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                Reply::tool_call_with("wait_stop", "wait_report", json!({"report":report}))
+            };
+            write_reply(&mut stream, reply);
+        }
+    });
+    let lead = run_command(
+        &data,
+        &work,
+        &endpoint,
+        &[
+            "--seconds",
+            "30",
+            "STOP-DELEGATE: summarize notes.txt with a helper.",
+        ],
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    helper_seen
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the helper started");
+    let pid = lead.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = lead.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(143),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let runs = data.join("runs");
+    let mut helpers = 0;
+    for entry in fs::read_dir(&runs).unwrap() {
+        let meta = entry.unwrap().path().join("meta.json");
+        let Ok(bytes) = fs::read(&meta) else { continue };
+        let record: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_ne!(record["status"], "running", "{record}");
+        if record["role"] == "builtin-explore" {
+            helpers += 1;
+            assert!(
+                matches!(record["status"].as_str(), Some("stopped" | "interrupted")),
+                "{record}"
+            );
+        }
+    }
+    assert_eq!(helpers, 1);
+    drop(server);
 }

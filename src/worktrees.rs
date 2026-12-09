@@ -1,7 +1,8 @@
 //! Managed git worktrees for harness tasks.
 //!
-//! Every managed worktree lives at `<data_dir>/worktrees/<project-hash>/<slug>`
-//! on branch `harness/<project-hash>/<slug>`, created from the repository HEAD.
+//! Every managed worktree lives at `<data_dir>-worktrees/<project-hash>/<slug>`
+//! (a sibling of the state directory, see [`root`]) on branch
+//! `harness/<project-hash>/<slug>`, created from the repository HEAD.
 //! `<project-hash>` is the first 8 hex chars of the sha256 of the canonical
 //! repository root path. Only slugs inside that scope are ever created,
 //! inspected, merged, or discarded; git itself does all repository mutations
@@ -284,10 +285,26 @@ pub fn preflight_run(root: &Path, run_id: &str) -> Result<Vec<Preflight>> {
     Ok(out)
 }
 
+/// The directory that holds managed worktrees for the state directory `data`.
+///
+/// Worktrees live beside the state directory, never inside it: confined
+/// sessions protect the whole state directory from workspace tools and check
+/// sandboxes, and a worker must be able to read, edit and test its own
+/// checkout. Keeping them in a sibling keeps them per-installation (and
+/// per-test) without punching a hole in that protection.
+pub fn root(data: &Path) -> PathBuf {
+    let mut name = data
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_else(|| "rydex".into());
+    name.push("-worktrees");
+    data.with_file_name(name)
+}
+
 pub fn create(root: &Path, data: &Path, name: &str, base: &str) -> Result<Worktree> {
     validate_selector(name)?;
     let root = repo_root(root)?;
-    let dir = data.join("worktrees").join(project_hash(&root));
+    let dir = self::root(data).join(project_hash(&root));
     let path = dir.join(name);
     ensure!(
         !path.exists(),
@@ -489,6 +506,34 @@ pub fn merge(root: &Path, selector: &str, snapshot: bool) -> Result<String> {
     Ok(report.trim_end().to_string())
 }
 
+/// Removes a managed worktree and its branch when the worker left nothing in
+/// it: no uncommitted or untracked files and no commits beyond the current
+/// HEAD. Returns whether it was removed. Changed worktrees are kept for review.
+pub fn remove_if_unchanged(root: &Path, selector: &str) -> Result<bool> {
+    let root = repo_root(root)?;
+    let selector = resolve_selector(&root, selector)?;
+    let worktree = find(&root, selector)?;
+    let target_head = git(&root, &["rev-parse", "HEAD"])?;
+    if has_changes(&root, &worktree, target_head.trim())? {
+        return Ok(false);
+    }
+    let path = worktree
+        .path
+        .to_str()
+        .context("worktree path is not valid UTF-8")?;
+    git(&root, &["worktree", "remove", path])?;
+    // `-d` refuses a branch whose commits are not reachable from HEAD.
+    git(
+        &root,
+        &[
+            "branch",
+            "-d",
+            &format!("harness/{}/{selector}", project_hash(&root)),
+        ],
+    )?;
+    Ok(true)
+}
+
 pub fn discard(root: &Path, selector: &str) -> Result<()> {
     let root = repo_root(root)?;
     let selector = resolve_selector(&root, selector)?;
@@ -577,6 +622,33 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn worktrees_live_beside_the_state_directory_and_unchanged_ones_are_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("repo");
+        let data = base.join("state");
+        repository(&root);
+        assert_eq!(super::root(&data), base.join("state-worktrees"));
+
+        let clean = create(&root, &data, "helper-clean-1", "HEAD").unwrap();
+        assert!(clean.path.starts_with(base.join("state-worktrees")));
+        assert!(!clean.path.starts_with(&data));
+        let dirty = create(&root, &data, "helper-dirty-1", "HEAD").unwrap();
+        std::fs::write(dirty.path.join("new.txt"), "work\n").unwrap();
+
+        assert!(remove_if_unchanged(&root, "helper-clean-1").unwrap());
+        assert!(!clean.path.exists());
+        assert!(
+            git(&root, &["branch", "--list", "harness/*/helper-clean-1"])
+                .unwrap()
+                .trim()
+                .is_empty()
+        );
+        assert!(!remove_if_unchanged(&root, "helper-dirty-1").unwrap());
+        assert!(dirty.path.join("new.txt").exists());
     }
 
     #[test]

@@ -8,6 +8,7 @@
 //!     r-<time_ms>-<pid>-<nonce>/
 //!       meta.json      (0600)  the RunRecord
 //!       trace.jsonl    (created elsewhere by the Trace writer, 0600)
+//!       model-selection.json (0600) a session's future model/effort override
 //! ```
 //!
 //! Design notes:
@@ -40,6 +41,7 @@ const META_FILE: &str = "meta.json";
 const PERMISSION_MODE_FILE: &str = "permission-mode.json";
 const DECISION_APPROVAL_CLAIM_FILE: &str = "decision-approval-claimed.json";
 const CHECK_FILE: &str = "check.json";
+const MODEL_SELECTION_FILE: &str = "model-selection.json";
 const TRACE_FILE: &str = "trace.jsonl";
 const RUN_DIR_PREFIX: &str = "r-";
 
@@ -125,6 +127,40 @@ pub struct PermissionModeState {
     pub mode: crate::permissions::Mode,
     #[serde(default)]
     pub explicit: bool,
+}
+
+/// A session-level model choice for future attempts. Historical `RunRecord`
+/// values remain unchanged when this override is updated.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SessionModelSelection {
+    pub model: String,
+    pub effort: String,
+    /// When the choice was saved. It only applies to the next attempt if it is
+    /// newer than the session's newest attempt, so a later attempt started with
+    /// another route (for example a command-line `--model` continue) wins.
+    #[serde(default)]
+    pub updated_ms: u64,
+}
+
+impl SessionModelSelection {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            valid_selection_part(&self.model, 200),
+            "model must be trimmed printable text no longer than 200 characters"
+        );
+        ensure!(
+            valid_selection_part(&self.effort, 64),
+            "effort must be trimmed printable text no longer than 64 characters"
+        );
+        Ok(())
+    }
+}
+
+fn valid_selection_part(value: &str, max_len: usize) -> bool {
+    !value.trim().is_empty()
+        && value.len() <= max_len
+        && !value.chars().any(char::is_control)
+        && value == value.trim()
 }
 
 /// One persisted run record. Serialized as JSON in `runs/<id>/meta.json`.
@@ -361,6 +397,80 @@ impl RunStore {
             record.number = index.legacy.get(id).copied();
         }
         Ok(record)
+    }
+
+    /// Return the canonical session ID for an attempt, including legacy runs
+    /// whose `session_id` field was not stored.
+    pub fn session_id_for_attempt(&self, id: &str) -> Result<String> {
+        let record = self.load(id)?;
+        Ok(record.session_id.unwrap_or(record.id))
+    }
+
+    /// Save a future model/effort choice in the first attempt's private session
+    /// directory. The session anchor is validated before it is used as a path.
+    pub fn save_session_model_selection(
+        &self,
+        session_id: &str,
+        selection: &SessionModelSelection,
+    ) -> Result<()> {
+        validate_id(session_id)?;
+        selection.validate()?;
+        let record = self.load(session_id)?;
+        ensure!(
+            record.session_id.as_deref().unwrap_or(&record.id) == session_id,
+            "attempt is not the session anchor"
+        );
+        let selection = SessionModelSelection {
+            updated_ms: now_ms(),
+            ..selection.clone()
+        };
+        state::write(
+            &self.directory(session_id)?.join(MODEL_SELECTION_FILE),
+            &selection,
+            false,
+        )
+    }
+
+    /// The session's saved model/effort choice if it was made after the
+    /// session's newest attempt started, i.e. it should drive the next attempt.
+    pub fn pending_session_model_selection(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<SessionModelSelection>> {
+        let Some(selection) = self.load_session_model_selection(session_id)? else {
+            return Ok(None);
+        };
+        let newest = self
+            .read_records()?
+            .iter()
+            .filter(|run| run.session_id.as_deref().unwrap_or(&run.id) == session_id)
+            .map(|run| run.created_ms)
+            .max()
+            .unwrap_or_default();
+        Ok((selection.updated_ms > newest).then_some(selection))
+    }
+
+    /// Load a session's future model/effort choice, if one has been selected.
+    pub fn load_session_model_selection(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<SessionModelSelection>> {
+        validate_id(session_id)?;
+        let record = self.load(session_id)?;
+        ensure!(
+            record.session_id.as_deref().unwrap_or(&record.id) == session_id,
+            "attempt is not the session anchor"
+        );
+        let file = self.directory(session_id)?.join(MODEL_SELECTION_FILE);
+        match fs::symlink_metadata(&file) {
+            Ok(_) => {
+                let selection: SessionModelSelection = state::read(&file)?;
+                selection.validate()?;
+                Ok(Some(selection))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Lists all runs, newest first (by `created_ms`, then `id` descending
@@ -1082,5 +1192,110 @@ mod tests {
             .count();
         assert_eq!(successes, 1);
         assert!(store.claim_approved_decision(&run.id).is_err());
+    }
+
+    fn wait_a_millisecond() {
+        let start = now_ms();
+        while now_ms() <= start {
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn session_model_selection_round_trips_on_the_anchor_only() {
+        let (_tmp, store) = sample_store();
+        let first = sample_record(&store);
+        assert_eq!(store.load_session_model_selection(&first.id).unwrap(), None);
+        let before = now_ms();
+        let choice = SessionModelSelection {
+            model: "deep-model".into(),
+            effort: "high".into(),
+            updated_ms: 0,
+        };
+        store
+            .save_session_model_selection(&first.id, &choice)
+            .unwrap();
+        let loaded = store
+            .load_session_model_selection(&first.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (loaded.model.as_str(), loaded.effort.as_str()),
+            ("deep-model", "high")
+        );
+        assert!(loaded.updated_ms >= before);
+
+        let mut second = RunRecord::pending(
+            Path::new("/tmp/project"),
+            "next",
+            "test-model",
+            "http://localhost:1234",
+            "low",
+        );
+        second.resumed_from = Some(first.id.clone());
+        let (second, _owner) = store.start(second).unwrap();
+        assert!(
+            store
+                .save_session_model_selection(&second.id, &choice)
+                .is_err()
+        );
+        assert!(store.load_session_model_selection(&second.id).is_err());
+
+        // Files written before `updated_ms` existed still load.
+        fs::write(
+            store
+                .directory(&first.id)
+                .unwrap()
+                .join(MODEL_SELECTION_FILE),
+            r#"{"model":"old","effort":"low"}"#,
+        )
+        .unwrap();
+        let legacy = store
+            .load_session_model_selection(&first.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy.updated_ms, 0);
+    }
+
+    #[test]
+    fn pending_selection_only_applies_when_newer_than_the_newest_attempt() {
+        let (_tmp, store) = sample_store();
+        let first = sample_record(&store);
+        let choice = SessionModelSelection {
+            model: "chosen".into(),
+            effort: "max".into(),
+            updated_ms: 0,
+        };
+        wait_a_millisecond();
+        store
+            .save_session_model_selection(&first.id, &choice)
+            .unwrap();
+        let pending = store.pending_session_model_selection(&first.id).unwrap();
+        assert_eq!(pending.map(|s| s.model).as_deref(), Some("chosen"));
+
+        wait_a_millisecond();
+        let mut second = RunRecord::pending(
+            Path::new("/tmp/project"),
+            "next",
+            "cli-model",
+            "http://localhost:1234",
+            "low",
+        );
+        second.resumed_from = Some(first.id.clone());
+        let (_second, _owner) = store.start(second).unwrap();
+        assert_eq!(
+            store.pending_session_model_selection(&first.id).unwrap(),
+            None
+        );
+
+        fs::write(
+            store
+                .directory(&first.id)
+                .unwrap()
+                .join(MODEL_SELECTION_FILE),
+            "{not json",
+        )
+        .unwrap();
+        assert!(store.pending_session_model_selection(&first.id).is_err());
     }
 }

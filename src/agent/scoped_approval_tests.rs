@@ -190,6 +190,9 @@ fn assert_check_tool(request: &Value) {
 
 #[test]
 fn session_grant_reuses_on_resume_but_prompts_in_a_new_session() {
+    if crate::tools::confined_checks_unavailable() {
+        return;
+    }
     assert_no_provider_credentials_in_environment();
     let fixture = tempfile::tempdir().unwrap();
     let state = fixture.path().join("state");
@@ -256,6 +259,9 @@ fn session_grant_reuses_on_resume_but_prompts_in_a_new_session() {
 
 #[test]
 fn project_grant_survives_app_restart_only_for_its_checkout_and_check_argv() {
+    if crate::tools::confined_checks_unavailable() {
+        return;
+    }
     assert_no_provider_credentials_in_environment();
     let fixture = tempfile::tempdir().unwrap();
     let state = fixture.path().join("state");

@@ -234,6 +234,12 @@ pub fn classify(input: &ActionInput<'_>) -> Assessment {
             .arguments
             .get("path")
             .and_then(Value::as_str)
+            // Search tools default to the workspace root when no path is given.
+            .or_else(|| {
+                matches!(input.tool, "grep" | "glob" | "git_changes")
+                    .then_some(".")
+                    .filter(|_| input.arguments.get("path").is_none_or(Value::is_null))
+            })
             .map_or(PathClass::Unknown, |path| {
                 classify_path(path, input.workspace)
             })
@@ -704,13 +710,14 @@ async fn review_assessment(
 
 fn classify_tool(name: &str) -> ToolClass {
     match name {
-        "read_file" | "list_dir" | "glob" | "grep" => ToolClass::WorkspaceRead,
+        "read_file" | "list_dir" | "glob" | "grep" | "git_changes" => ToolClass::WorkspaceRead,
         "edit_file" | "write_file" => ToolClass::WorkspaceEdit,
         "update_plan" | "mark_blocked" => ToolClass::PlanControl,
         "run_check" | "run_command" | "bash" | "shell" | "run" | "exec" => ToolClass::ProcessCheck,
         name if name.starts_with("mcp_") => ToolClass::ExternalConnector,
         "knowledge_search" | "knowledge_recall" => ToolClass::KnowledgeRead,
-        "spawn_report" | "wait_report" | "send_team_message" | "read_team_messages" => {
+        "wait_report" | "read_team_messages" => ToolClass::KnowledgeRead,
+        "activate_team" | "delegate" | "spawn_report" | "send_team_message" => {
             ToolClass::PeerSideEffect
         }
         "register_output" | "request_decision" | "respond_decision" | "request_mcp_install" => {
@@ -1179,6 +1186,27 @@ mod tests {
     }
 
     #[test]
+    fn path_less_searches_classify_as_the_workspace_root() {
+        let workspace = Path::new("/workspace");
+        for (tool, args) in [
+            ("grep", json!({"pattern":"fn main"})),
+            ("grep", json!({"pattern":"fn main","path":null})),
+            ("glob", json!({"pattern":"src/**/*.rs"})),
+        ] {
+            let assessment = classify(&input(workspace, tool, &args));
+            assert_eq!(
+                assessment.path,
+                PathClass::OrdinaryWorkspace,
+                "{tool} {args}"
+            );
+            assert_eq!(assessment.need, ReviewNeed::FastPath, "{tool} {args}");
+        }
+        // Other reads still need an explicit path.
+        let assessment = classify(&input(workspace, "read_file", &json!({})));
+        assert_eq!(assessment.path, PathClass::Unknown);
+    }
+
+    #[test]
     fn credential_paths_cover_registered_roots_without_matching_source_names() {
         let workspace = Path::new("/workspace");
         for path in [
@@ -1586,5 +1614,24 @@ mod tests {
         assert!(!encoded.contains(secret));
         assert!(!encoded.contains("private.toml"));
         assert_eq!(seen[0].intent, IntentClass::Edit);
+    }
+
+    #[test]
+    fn workspace_searches_and_git_changes_without_a_path_are_routine_reads() {
+        let workspace = Path::new("/workspace");
+        for (tool, args) in [
+            ("grep", json!({"pattern":"fn main"})),
+            ("glob", json!({"pattern":"*.rs"})),
+            ("git_changes", json!({})),
+            ("git_changes", json!({"staged":true,"stat_only":true})),
+        ] {
+            let mut tainted = input(workspace, tool, &args);
+            tainted.tainted = true;
+            for action in [input(workspace, tool, &args), tainted] {
+                let assessment = classify(&action);
+                assert_eq!(assessment.risk, RiskClass::RoutineRead, "{tool} {args}");
+                assert_eq!(assessment.need, ReviewNeed::FastPath, "{tool} {args}");
+            }
+        }
     }
 }

@@ -131,7 +131,15 @@ During a registered project session, the lead can register an artifact it produc
 
 ## Work with a team
 
-Sessions start with a single assistant. When a registered project has suitable roles, the lead can explain why delegation helps and give each helper a distinct assignment. The lead waits for the reports and reads pending team messages before finishing. Use `--team single` to keep the entire task with one assistant. Use `--team default` to explicitly enable the project’s configured team.
+Sessions start with a single assistant that works solo by default. Delegation needs no setup: in any folder, registered or not, the lead can start built-in helpers when they clearly help, and each helper runs in a fresh context and reports only to the lead.
+
+- `explore` reads and searches in place without editing, and returns findings with `path:line` citations.
+- `review` takes an independent, read-only look at a change and returns findings with severity, or “No issues found.”
+- `build` makes an independent change in its own Git worktree and runs the configured check. It is available only in a Git checkout with a commit, when the session can delegate edits.
+
+Several helpers, including several of the same kind, can run in parallel up to the concurrency limit (3 by default). Helpers cannot delegate further or message each other. The lead waits for every helper and checks its cited evidence before finishing. A long report is truncated for the lead and the full answer stays in the helper's saved run.
+
+A configured team overrides the built-in helpers. When the lead has direct reports, it can explain why delegation helps and give each report a distinct assignment, then wait for the reports and read pending team messages before finishing. Use `--team single` to keep the entire task with one assistant. Use `--team default` to explicitly enable delegation.
 
 The sidebar opens for a multi-step plan or delegated work. At 110 columns and wider it sits to the left of the conversation. Narrow terminals show a compact view above the transcript. Ctrl+B toggles it. Shift+Tab focuses it, ↑ and ↓ move between assignments and plan steps, and Enter opens the selected details. Browsing the roster or opening the sidebar keeps the current staffing decision.
 
@@ -140,6 +148,8 @@ The sidebar opens for a multi-step plan or delegated work. At 110 columns and wi
 Press Ctrl+T to browse the roster. Selecting a role shows its model, permissions, reporting manager, and most recent task or result.
 
 ![Rydex team panel showing the roster and selected role](assets/team.png)
+
+To use your own roles instead, configure a team for a registered project:
 
 ```sh
 rydex team role add Reviewer --reports-to assistant --read-only

@@ -18,6 +18,8 @@ pub(super) fn help(width: u16, plain: bool) -> Vec<Line<'static>> {
             ("Shift+Tab", "Focus the sidebar or return to the composer"),
             ("Ctrl+L", "Inspect recent activity"),
             ("F1", "Open keyboard help"),
+            ("F2", "Choose a model for the next message"),
+            ("F3", "Change reasoning effort for the next message"),
             ("Esc", "Close the panel"),
         ],
         width,

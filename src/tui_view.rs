@@ -19,7 +19,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap};
 
 pub struct Entry<'a> {
     pub label: &'a str,
@@ -32,6 +32,8 @@ pub struct TeamView<'a> {
     pub details: &'a str,
     pub scroll: u16,
     pub delegated: bool,
+    /// The lead has built-in helpers instead of configured reports.
+    pub helpers: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -47,7 +49,12 @@ pub enum SidebarTaskStatus {
 
 pub struct SidebarTask<'a> {
     pub role: &'a str,
-    pub summary: &'a str,
+    /// A short distinguishing title: scope paths, then the brief's goal.
+    pub title: &'a str,
+    /// The result, problem, or stop reason once the task is no longer live.
+    pub outcome: &'a str,
+    /// The complete brief, shown while the task is selected.
+    pub brief: &'a str,
     pub status: SidebarTaskStatus,
     pub depth: usize,
 }
@@ -71,6 +78,7 @@ pub enum InfoContent<'a> {
 pub enum PanelView<'a> {
     Team(TeamView<'a>),
     Sessions(&'a SessionMenu),
+    Model(&'a crate::tui::model_picker::ModelPicker),
     Info {
         content: InfoContent<'a>,
         scroll: u16,
@@ -93,6 +101,9 @@ pub struct View<'a> {
     pub metrics: Option<&'a crate::model::TurnMetrics>,
     pub context_window: Option<u64>,
     pub effort: &'a str,
+    /// The model and effort chosen for the next message while the current
+    /// reply still runs on `model`/`effort`.
+    pub next_route: Option<&'a str>,
     pub permission_mode: crate::permissions::Mode,
     pub status: &'a str,
     pub busy: bool,
@@ -107,6 +118,10 @@ pub struct View<'a> {
     pub approval_scroll: u16,
     pub notice: Option<&'a Entry<'a>>,
     pub configured_roles: &'a [crate::team::Role],
+    /// The lead works solo and may start built-in helpers on demand.
+    pub helpers: bool,
+    /// Delegated work still running, as `(role or helper kind, count)`.
+    pub delegates: &'a [(&'a str, usize)],
     pub plan: &'a [PlanStep],
     pub sidebar: Option<SidebarView<'a>>,
     pub commands: &'a [Entry<'a>],
@@ -148,6 +163,13 @@ pub(crate) fn accent() -> Color {
 }
 pub(crate) const WARNING: Color = Color::Rgb(255, 118, 108);
 const PANEL_MIN_HEIGHT: u16 = 10;
+
+pub(crate) use status_strip::compact_tokens;
+
+/// Whether the transcript holds conversation, not only model/effort notes.
+fn has_conversation(transcript: &[Entry<'_>]) -> bool {
+    transcript.iter().any(|entry| entry.label != "model")
+}
 
 pub(crate) fn approval_can_confirm(
     prompt: &crate::agent::ApprovalPrompt,
@@ -202,7 +224,7 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
             "Draft a follow-up"
         } else if matches!(view.status, "failed" | "interrupted" | "stopped") {
             "Send a follow-up or type / for commands"
-        } else if !view.transcript.is_empty() {
+        } else if has_conversation(view.transcript) {
             "Continue the conversation"
         } else if view.registered {
             "Describe a task"
@@ -234,7 +256,14 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
         && !active
         && !view.command_palette_open
         && notice.is_none();
-    let header = if view.approval.is_some() || welcome {
+    // An approval card keeps the one-row header when there is room, so the
+    // body (transcript and task rail) never moves up into the header row.
+    let approval_header = u16::from(
+        view.approval.is_some() && area.height.saturating_sub(notice_height + approval_height) >= 3,
+    );
+    let header = if view.approval.is_some() {
+        approval_header
+    } else if welcome {
         0
     } else if !view.plain {
         1
@@ -305,7 +334,7 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
         draw_footer(frame, view, rows[8], None, 0);
         return ScrollLimit::Hidden;
     }
-    if !welcome {
+    if !welcome && header > 0 {
         draw_header(frame, view, rows[0], !show_activity);
     }
     let (transcript_area, sidebar_area, sidebar_stacked) = if view.sidebar.is_some() {
@@ -329,6 +358,7 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
     };
     let sidebar_limit =
         if let (Some(area), Some(sidebar_view)) = (sidebar_area, view.sidebar.as_ref()) {
+            frame.render_widget(Clear, area);
             let lead_role = view
                 .configured_roles
                 .first()
@@ -356,6 +386,7 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
         frame.render_widget(Paragraph::new(status_line(view, rows[5].width)), rows[5]);
     }
     if let Some(approval) = view.approval {
+        frame.render_widget(Clear, rows[6]);
         approval::draw(
             frame,
             approval,
@@ -414,6 +445,7 @@ fn draw_overlay(
             draw_notice(frame, view.plain, item, rows[2]);
         }
         draw_footer(frame, view, rows[3], notice.map(|item| item.label), 0);
+        frame.render_widget(Clear, rows[1]);
         rows[1]
     };
 
@@ -425,6 +457,11 @@ fn draw_overlay(
         PanelView::Sessions(menu) => {
             let room = draw_chrome(frame, menu.preferred_height(available, view.plain));
             menu.draw(frame, room, view.plain);
+            ScrollLimit::Hidden
+        }
+        PanelView::Model(picker) => {
+            let room = draw_chrome(frame, picker.preferred_height(available, view.plain));
+            picker.draw(frame, room, view.plain);
             ScrollLimit::Hidden
         }
         PanelView::Info { content, scroll } => {
@@ -549,10 +586,6 @@ fn status_line(view: &View<'_>, width: u16) -> Line<'static> {
     activity::status_line(view, width)
 }
 
-fn header_brand_width(plain: bool) -> usize {
-    Span::raw(crate::brand::NAME).width() + if plain { 0 } else { 3 + 2 }
-}
-
 fn draw_header(frame: &mut Frame<'_>, view: &View<'_>, area: Rect, show_status: bool) {
     let plain = view.plain;
     let project = view
@@ -586,13 +619,30 @@ fn draw_header(frame: &mut Frame<'_>, view: &View<'_>, area: Rect, show_status: 
         }
     }
     // State belongs near the brand so terminal window controls cannot cover it.
-    if show_status && area.width >= 24 {
+    if area.width >= 24 {
         let gap = if area.width < 60 { "  " } else { "   " };
-        let status_width = area
-            .width
-            .saturating_sub(header_brand_width(plain) as u16 + gap.len() as u16);
-        heading.push(Span::raw(gap));
-        heading.extend(status_line(view, status_width).spans);
+        let used = heading.iter().map(Span::width).sum::<usize>();
+        let room = usize::from(area.width).saturating_sub(used + gap.len());
+        let status_natural = if show_status {
+            status_line(view, u16::MAX).width() + gap.len()
+        } else {
+            0
+        };
+        let delegates = delegate_spans(view, room.saturating_sub(status_natural));
+        let delegates_width = delegates.iter().map(Span::width).sum::<usize>();
+        if show_status {
+            let status_width = room.saturating_sub(if delegates_width == 0 {
+                0
+            } else {
+                delegates_width + gap.len()
+            });
+            heading.push(Span::raw(gap));
+            heading.extend(status_line(view, status_width.min(usize::from(u16::MAX)) as u16).spans);
+        }
+        if delegates_width > 0 {
+            heading.push(Span::raw(gap));
+            heading.extend(delegates);
+        }
     }
     if area.width >= 38 {
         let separator = if area.width < 60 { "  /  " } else { "   /   " };
@@ -625,8 +675,71 @@ fn draw_header(frame: &mut Frame<'_>, view: &View<'_>, area: Rect, show_status: 
     }
 }
 
+/// A compact live count of delegated work, e.g. `● 3 helpers  Explore ×2 · Review`.
+///
+/// Nothing is shown while no delegated work runs; the longest form that fits
+/// `room` is used, dropping the per-role breakdown before the count.
+fn delegate_spans(view: &View<'_>, room: usize) -> Vec<Span<'static>> {
+    let total = view.delegates.iter().map(|(_, count)| count).sum::<usize>();
+    if total == 0 {
+        return Vec::new();
+    }
+    let plain = view.plain;
+    let marker = if plain { "* " } else { "● " };
+    let noun = if view.helpers { "helper" } else { "agent" };
+    let count = format!("{total} {noun}{}", if total == 1 { "" } else { "s" });
+    let times = if plain { "x" } else { "×" };
+    let roles = view
+        .delegates
+        .iter()
+        .map(|(role, count)| {
+            let role = oneline(role);
+            if *count > 1 {
+                format!("{role} {times}{count}")
+            } else {
+                role
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(if plain { ", " } else { " · " });
+    let short = Span::raw(marker).width() + Span::raw(count.as_str()).width();
+    if short > room {
+        return Vec::new();
+    }
+    let mut spans = vec![
+        Span::styled(marker, strong(accent(), plain)),
+        Span::styled(count, foreground(TEXT, plain)),
+    ];
+    if short + 2 + Span::raw(roles.as_str()).width() <= room {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(roles, foreground(MUTED, plain)));
+    }
+    spans
+}
+
 fn team_summary(view: &View<'_>, width: u16) -> Line<'static> {
     let roles = view.configured_roles;
+    if view.helpers {
+        let active = roles
+            .iter()
+            .filter(|role| crate::workers::helpers::is_reserved(&role.slug))
+            .map(|role| oneline(&role.name))
+            .collect::<Vec<_>>();
+        let label = if active.is_empty() {
+            "Solo · helpers on demand".to_owned()
+        } else {
+            format!("Solo + helpers  {}", active.join(", "))
+        };
+        let label = if view.plain {
+            label.replace('·', "-")
+        } else {
+            label
+        };
+        return Line::styled(
+            fit_label(&label, usize::from(width), view.plain),
+            foreground(MUTED, view.plain),
+        );
+    }
     if roles.len() <= 1 {
         let label = roles
             .first()
@@ -697,6 +810,8 @@ fn draw_team(frame: &mut Frame<'_>, plain: bool, team: &TeamView<'_>, area: Rect
     let panel = panel_block(
         if team.delegated {
             "Agent team  ·  Delegation enabled"
+        } else if team.helpers {
+            "Agent team  ·  Solo, helpers on demand"
         } else {
             "Agent team  ·  Single assistant"
         },
@@ -1070,6 +1185,11 @@ fn draw_footer(
     } else if let Some(panel) = &view.panel {
         match panel {
             PanelView::Team(_) => &[("Esc", "back"), ("↑/↓", "roles"), ("PgUp/Dn", "details")],
+            PanelView::Model(_) => &[
+                ("Tab", "model/effort"),
+                ("Enter", "apply"),
+                ("Esc", "cancel"),
+            ],
             PanelView::Sessions(_) => &[("↑/↓", "select"), ("Enter", "open"), ("Esc", "back")],
             PanelView::Info { .. } => &[("Esc", "back"), ("↑/↓", "scroll"), ("PgUp/Dn", "page")],
         }
@@ -1118,10 +1238,12 @@ fn draw_footer(
             ("Ctrl+O", "sessions"),
             ("F1", "keys"),
         ]
-    } else if view.transcript.is_empty() && view.attempt.is_none() {
+    } else if !has_conversation(view.transcript) && view.attempt.is_none() {
         &[
             ("Enter", "send"),
             ("/", "commands"),
+            ("F2", "model"),
+            ("F3", "effort"),
             ("Alt+Enter", "new line"),
         ]
     } else {
@@ -1296,6 +1418,7 @@ mod tests {
             attempt: Some(7),
             model: "qwen4",
             effort: "low",
+            next_route: None,
             permission_mode: crate::permissions::Mode::Ask,
             status: "running",
             busy: false,
@@ -1314,6 +1437,8 @@ mod tests {
             approval_scroll: 0,
             notice: None,
             configured_roles: &[],
+            helpers: false,
+            delegates: &[],
             plan: &[],
             sidebar: None,
             scroll: None,
@@ -1514,8 +1639,6 @@ mod tests {
     #[test]
     fn rich_header_uses_the_accent_r_badge_and_plain_header_uses_wordmark_only() {
         let view = sample(false);
-        assert_eq!(header_brand_width(false), 10);
-        assert_eq!(header_brand_width(true), crate::brand::NAME.len());
         let backend = TestBackend::new(100, 24);
         let mut terminal = Terminal::new(backend).expect("test backend");
         terminal
@@ -1762,6 +1885,7 @@ mod tests {
             details: "Status  completed\nAccess  Read-only",
             scroll: 0,
             delegated: true,
+            helpers: false,
         }));
         let text = render(44, 12, &view);
         assert!(text.contains("› Reviewer"));
@@ -1783,6 +1907,7 @@ mod tests {
             details: "Session lead\n\nStatus  ready\nModel   qwen4\nEffort  low\nAccess  Read-only",
             scroll: 0,
             delegated: false,
+            helpers: false,
         }));
 
         let rendered = render(90, 20, &view);
@@ -1977,6 +2102,210 @@ mod tests {
         assert_eq!(team_summary(&view, 20).to_string(), "Team of 3  Lead +2");
         view.configured_roles = &[];
         assert!(!render(96, 26, &view).contains("Team of"));
+    }
+
+    #[test]
+    fn built_in_helpers_read_as_solo_with_helpers_on_demand() {
+        let mut view = sample(false);
+        view.helpers = true;
+        let lead = [crate::team::Role::new("assistant", "Assistant")];
+        view.configured_roles = &lead;
+        assert_eq!(
+            team_summary(&view, 64).to_string(),
+            "Solo · helpers on demand"
+        );
+        let active = [
+            crate::team::Role::new("assistant", "Assistant"),
+            crate::team::Role::new("builtin-explore", "Explore"),
+        ];
+        view.configured_roles = &active;
+        assert_eq!(
+            team_summary(&view, 64).to_string(),
+            "Solo + helpers  Explore"
+        );
+        assert!(
+            !team_summary(&view, 64)
+                .to_string()
+                .contains("Single assistant")
+        );
+    }
+
+    fn helper_tasks() -> [SidebarTask<'static>; 3] {
+        [
+            SidebarTask {
+                role: "Explore",
+                title: "Find every place permission modes are checked",
+                outcome: "",
+                brief: "Find every place permission modes are checked.",
+                status: SidebarTaskStatus::Active,
+                depth: 1,
+            },
+            SidebarTask {
+                role: "Explore",
+                title: "List all TUI keyboard shortcuts",
+                outcome: "",
+                brief: "List all TUI keyboard shortcuts.",
+                status: SidebarTaskStatus::Active,
+                depth: 1,
+            },
+            SidebarTask {
+                role: "Review",
+                title: "[src/budget.rs] Review the settle change",
+                outcome: "",
+                brief: "Review the settle change.",
+                status: SidebarTaskStatus::Active,
+                depth: 1,
+            },
+        ]
+    }
+
+    #[test]
+    fn running_helpers_show_a_compact_live_count_in_the_header_and_not_a_team() {
+        let tasks = helper_tasks();
+        let delegates = [("Explore", 2), ("Review", 1)];
+        let roles = [
+            crate::team::Role::new("assistant", "Assistant"),
+            crate::team::Role::new("builtin-explore", "Explore"),
+            crate::team::Role::new("builtin-review", "Review"),
+        ];
+        let mut view = sample(false);
+        view.helpers = true;
+        view.configured_roles = &roles;
+        view.status = "working";
+        view.busy = true;
+        view.elapsed_seconds = Some(12);
+        view.delegates = &delegates;
+        view.sidebar = Some(SidebarView {
+            active_role: None,
+            tasks: &tasks,
+            focused: false,
+            focused_task: None,
+            focused_plan_step: None,
+            scroll: 0,
+        });
+        let text = render(120, 20, &view);
+        let header = text.lines().next().unwrap();
+        assert!(
+            header.contains("● 3 helpers  Explore ×2 · Review"),
+            "{header}"
+        );
+        assert!(header.contains("orchard"), "{header}");
+        let footer = text.lines().last().unwrap();
+        assert!(!footer.contains("Team"), "{footer}");
+        println!("--- header and task rail with helpers running ---\n{text}");
+
+        // A narrow header keeps the count and drops the breakdown.
+        view.busy = false;
+        let narrow = render(60, 16, &view);
+        let header = narrow.lines().next().unwrap();
+        assert!(header.contains("● 3 helpers"), "{header}");
+        assert!(!header.contains("Explore ×2"), "{header}");
+
+        // Nothing extra while no helper runs.
+        view.busy = true;
+        view.delegates = &[];
+        view.sidebar = None;
+        let idle = render(120, 20, &view);
+        assert!(!idle.lines().next().unwrap().contains("helper"), "{idle}");
+
+        // A configured team still reads as a team.
+        let team = [
+            crate::team::Role::new("lead", "Lead"),
+            crate::team::Role::new("builder", "Builder"),
+            crate::team::Role::new("builtin-explore", "Explore"),
+        ];
+        view.helpers = false;
+        view.configured_roles = &team;
+        view.busy = false;
+        view.status = "completed";
+        let footer = render(140, 20, &view);
+        assert!(
+            footer.lines().last().unwrap().contains("Team 2"),
+            "{footer}"
+        );
+    }
+
+    #[test]
+    fn approval_card_keeps_the_header_row_and_leaves_no_stale_cells() {
+        let tasks = helper_tasks();
+        let approval = crate::agent::ApprovalPrompt {
+            title: "Allow this tool call?",
+            detail: "Tool: wait_report".into(),
+            workspace: PathBuf::from("/projects/orchard"),
+            session_grant_available: false,
+            project_grant_available: false,
+        };
+        let mut view = sample(false);
+        view.status = "needs approval · wait_report";
+        view.sidebar = Some(SidebarView {
+            active_role: None,
+            tasks: &tasks,
+            focused: false,
+            focused_task: None,
+            focused_plan_step: None,
+            scroll: 0,
+        });
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).expect("test backend");
+        terminal
+            .draw(|frame| {
+                draw(frame, &view);
+            })
+            .expect("draw before approval");
+        view.approval = Some(&approval);
+        view.approval_choice = Some(crate::decisions::ApprovalChoice::Once);
+        terminal
+            .draw(|frame| {
+                draw(frame, &view);
+            })
+            .expect("draw with approval");
+        let incremental = buffer_text(terminal.backend());
+        assert_eq!(
+            incremental,
+            render(120, 30, &view),
+            "redraw left stale cells"
+        );
+        let header = incremental.lines().next().unwrap();
+        assert!(header.contains(crate::brand::NAME), "{header}");
+        assert!(!header.contains("Agents"), "{header}");
+        assert!(
+            incremental
+                .lines()
+                .nth(1)
+                .unwrap()
+                .contains("Agents  3 delegated")
+        );
+        assert!(incremental.contains("Allow this tool call?"));
+    }
+
+    #[test]
+    fn model_notes_alone_do_not_read_as_a_conversation() {
+        let notes = [Entry {
+            label: "model",
+            text: "Model set to qwen4 · low",
+        }];
+        let mut view = sample(false);
+        view.transcript = &notes;
+        view.attempt = None;
+        view.status = "ready";
+        view.prompt = "";
+        view.cursor = 0;
+        let text = render(100, 20, &view);
+        assert!(!text.contains("Continue the conversation"), "{text}");
+        assert!(text.contains("Ask about this folder"), "{text}");
+    }
+
+    #[test]
+    fn footer_context_uses_the_same_units_as_the_model_picker() {
+        let numbers = crate::model::TurnMetrics {
+            context_tokens: Some(120),
+            ..Default::default()
+        };
+        let mut view = sample(false);
+        view.metrics = Some(&numbers);
+        view.context_window = Some(32_768);
+        let footer = render(130, 25, &view);
+        let footer = footer.lines().last().unwrap();
+        assert!(footer.contains("ctx 120/32k"), "{footer}");
     }
 
     #[test]

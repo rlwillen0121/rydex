@@ -251,6 +251,32 @@ impl ProjectStore {
     }
 }
 
+/// A non-persisted project context for a folder that was never registered.
+/// It uses the same deterministic id a registration would receive and the
+/// default settings, and it writes nothing: sessions in any folder can use
+/// built-in helpers without `init`.
+pub fn unregistered(path: &Path) -> Result<Project> {
+    let canonical = path
+        .canonicalize()
+        .with_context(|| format!("canonicalize workspace {}", path.display()))?;
+    ensure!(
+        canonical.is_dir(),
+        "{} is not a directory",
+        canonical.display()
+    );
+    let name = canonical
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "workspace".to_owned());
+    Ok(Project {
+        id: project_id(&canonical),
+        name,
+        path: canonical,
+        settings: ProjectSettings::default(),
+    })
+}
+
 fn clean_name(name: String) -> Result<String> {
     let name = name.trim();
     ensure!(!name.is_empty(), "project name is empty");
@@ -283,6 +309,21 @@ fn read_record(record_path: &Path) -> Result<Project> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unregistered_context_matches_registration_id_and_writes_nothing() -> Result<()> {
+        let tmp = tempfile::TempDir::new()?;
+        let folder = tmp.path().join("loose");
+        fs::create_dir(&folder)?;
+        let state = tmp.path().join("state");
+        let store = ProjectStore::open(&state)?;
+        let virtual_project = unregistered(&folder)?;
+        assert_eq!(virtual_project.path, folder.canonicalize()?);
+        assert_eq!(virtual_project.settings, ProjectSettings::default());
+        assert!(store.list()?.is_empty(), "no record may be written");
+        assert_eq!(store.add(&folder, None)?.id, virtual_project.id);
+        Ok(())
+    }
 
     #[test]
     fn nested_selection_idempotence_and_removal() -> Result<()> {

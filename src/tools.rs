@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use rustix::fs::{self, AtFlags, Dir, FlockOperation, Mode, OFlags};
-use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -18,11 +18,29 @@ use tokio::process::Command;
 
 use crate::trace::Trace;
 
+mod git_changes;
+mod matcher;
 mod patch_preview;
 mod sandbox;
+mod search;
 
+/// Bytes returned by one read or search call, and the size of a file
+/// `write_file` may create from model-supplied content.
 const FILE_LIMIT: usize = 64 * 1024;
+/// Largest text file `read_file` windows over and `edit_file` rewrites.
+const TEXT_FILE_LIMIT: usize = 16 * 1024 * 1024;
+const READ_DEFAULT_LINES: usize = 400;
+const READ_MAX_LINES: usize = 2_000;
+/// Longer lines are shortened in read output; such files are not editable.
+const READ_LINE_LIMIT: usize = 8 * 1024;
 const OUTPUT_LIMIT: usize = 8 * 1024;
+/// Unconfined checks build in the project's own, normally warm, target dir.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(45);
+/// Confined checks reuse a per-workspace build cache, so a typical edit-test
+/// cycle recompiles a few crates and runs the suite.
+const CONFINED_CHECK_TIMEOUT: Duration = Duration::from_secs(180);
+/// The first confined check of a workspace compiles every dependency once.
+const COLD_CONFINED_CHECK_TIMEOUT: Duration = Duration::from_secs(600);
 const DIR_LIMIT: usize = 200;
 static FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -34,10 +52,28 @@ pub struct Workspace {
     write_scope: Option<PathBuf>,
     check_sandbox: bool,
     protected_state: Vec<PathBuf>,
+    /// Test hooks: where confined builds are cached, and a fixed time limit.
+    check_target_cache: Option<PathBuf>,
+    check_timeout: Option<Duration>,
 }
 
 pub(crate) fn sensitive_file(path: &Path) -> bool {
     sandbox::is_sensitive_path(path)
+}
+
+/// True when confined checks cannot start from this test process: either the
+/// platform has no check sandbox, or the suite itself runs inside a confined
+/// check and macOS cannot apply a nested sandbox. Such tests skip themselves.
+#[cfg(test)]
+pub(crate) fn confined_checks_unavailable() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        sandbox::nested_sandbox_unavailable()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -133,6 +169,14 @@ struct PathArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ReadArgs {
+    path: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EditArgs {
     path: String,
     old: Option<String>,
@@ -152,6 +196,169 @@ struct Replacement {
 struct WriteArgs {
     path: String,
     content: String,
+}
+
+/// Field names models commonly use for a built-in tool's fields. Each is
+/// renamed to the real field only when it is the sole spelling present, so an
+/// ambiguous call (both `old` and `old_text`) is still rejected.
+const PATH_ALIASES: &[&str] = &["file_path", "filepath", "file_name", "filename", "file"];
+const OLD_ALIASES: &[&str] = &["old_text", "old_string", "old_str", "oldText", "oldString"];
+const NEW_ALIASES: &[&str] = &["new_text", "new_string", "new_str", "newText", "newString"];
+const CONTENT_ALIASES: &[&str] = &["contents", "file_content", "file_text"];
+
+/// The argument shape of each built-in workspace tool, quoted back to the
+/// model when its arguments do not parse. `None` for any other tool.
+fn argument_shape(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "list_dir" => r#"{"path"}"#,
+        "read_file" => r#"{"path", "offset"?, "limit"?}"#,
+        "grep" => {
+            r#"{"pattern", "path"?, "glob"?, "case_insensitive"?, "context"?, "max_results"?}"#
+        }
+        "glob" => r#"{"pattern", "path"?}"#,
+        "edit_file" => r#"{"path", "edits": [{"old", "new"}]}"#,
+        "write_file" => r#"{"path", "content"}"#,
+        "run_check" => "{} (no arguments)",
+        "git_changes" => r#"{"path"?, "staged"?, "stat_only"?}"#,
+        _ => return None,
+    })
+}
+
+/// Rewrite common, unambiguous field-name aliases of a built-in tool's
+/// arguments to the real names. Returns whether anything changed.
+pub(crate) fn normalize_tool_arguments(name: &str, arguments: &mut Value) -> bool {
+    fn rename(object: &mut serde_json::Map<String, Value>, aliases: &[&str], real: &str) -> bool {
+        if object.contains_key(real) {
+            return false;
+        }
+        let mut present = aliases.iter().filter(|alias| object.contains_key(**alias));
+        let (Some(alias), None) = (present.next(), present.next()) else {
+            return false;
+        };
+        let value = object.remove(*alias).unwrap_or(Value::Null);
+        object.insert(real.to_owned(), value);
+        true
+    }
+    if argument_shape(name).is_none() || name == "run_check" {
+        return false;
+    }
+    let Some(object) = arguments.as_object_mut() else {
+        return false;
+    };
+    let mut changed = rename(object, PATH_ALIASES, "path");
+    match name {
+        "edit_file" => {
+            changed |= rename(object, OLD_ALIASES, "old");
+            changed |= rename(object, NEW_ALIASES, "new");
+            for edit in object
+                .get_mut("edits")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(edit) = edit.as_object_mut() {
+                    changed |= rename(edit, OLD_ALIASES, "old");
+                    changed |= rename(edit, NEW_ALIASES, "new");
+                }
+            }
+        }
+        "write_file" => changed |= rename(object, CONTENT_ALIASES, "content"),
+        _ => {}
+    }
+    changed
+}
+
+/// Check a built-in tool call's arguments against the tool's real argument
+/// type before anything else happens to the call (permission review, an
+/// approval card, execution). Other tools are not checked here.
+pub(crate) fn validate_tool_arguments(name: &str, arguments: &Value) -> Result<()> {
+    fn parse<T: serde::de::DeserializeOwned>(arguments: &Value) -> Result<T> {
+        Ok(T::deserialize(arguments)?)
+    }
+    let Some(shape) = argument_shape(name) else {
+        return Ok(());
+    };
+    let checked = match name {
+        "list_dir" => parse::<PathArgs>(arguments).map(drop),
+        "read_file" => parse::<ReadArgs>(arguments).map(drop),
+        "grep" => parse::<search::GrepArgs>(arguments).map(drop),
+        "glob" => parse::<search::GlobArgs>(arguments).map(drop),
+        "edit_file" => parse::<EditArgs>(arguments)
+            .and_then(|args| replacements(args.edits, args.old, args.new).map(drop)),
+        "write_file" => parse::<WriteArgs>(arguments).map(drop),
+        "git_changes" => parse::<git_changes::GitChangesArgs>(arguments).map(drop),
+        _ => {
+            if arguments.as_object().is_some_and(|map| map.is_empty()) {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!("{name} takes no arguments"))
+            }
+        }
+    };
+    checked.map_err(|error| anyhow::anyhow!("{name} arguments invalid: {error:#}. Use {shape}"))
+}
+
+/// Re-encode a built-in tool call's arguments with aliases resolved.
+fn canonical_arguments(name: &str, encoded: &str) -> Result<String> {
+    let mut arguments: Value = serde_json::from_str(encoded)?;
+    Ok(if normalize_tool_arguments(name, &mut arguments) {
+        arguments.to_string()
+    } else {
+        encoded.to_owned()
+    })
+}
+
+/// The replacements of one `edit_file` call, in either accepted form.
+fn replacements(
+    edits: Option<Vec<Replacement>>,
+    old: Option<String>,
+    new: Option<String>,
+) -> Result<Vec<Replacement>> {
+    Ok(match (edits, old, new) {
+        (Some(edits), None, None) if (1..=32).contains(&edits.len()) => edits,
+        (None, Some(old), Some(new)) => vec![Replacement { old, new }],
+        _ => bail!("provide 1 to 32 replacements in edits, each with old and new"),
+    })
+}
+
+/// Apply replacements in order; each `old` must match exactly once.
+fn apply_replacements(original: &str, edits: Vec<Replacement>) -> Result<String> {
+    let mut replacement = original.to_owned();
+    for (index, edit) in edits.into_iter().enumerate() {
+        replacement = replace_unique(&replacement, &edit.old, &edit.new)
+            .with_context(|| format!("replacement {}", index + 1))?;
+    }
+    ensure!(
+        replacement.len() <= TEXT_FILE_LIMIT,
+        "edited file would exceed 16 MiB"
+    );
+    Ok(replacement)
+}
+
+/// A bounded line diff of one replacement's `old` → `new` text, for showing a
+/// proposed edit before it runs. Each line starts with ' ' (unchanged), '-'
+/// or '+'; `…` separates distant hunks. Control and invisible characters are
+/// shown as visible labels.
+pub(crate) fn replacement_diff_lines(old: &str, new: &str) -> Vec<String> {
+    let (old, new) = if old.ends_with('\n') || new.ends_with('\n') {
+        (old.to_owned(), new.to_owned())
+    } else {
+        (format!("{old}\n"), format!("{new}\n"))
+    };
+    let diff = patch_preview::unified_diff("", Some(&old), &new);
+    let mut lines = Vec::new();
+    for line in diff.lines().skip(2) {
+        if line.starts_with("@@") {
+            if !lines.is_empty() {
+                lines.push("…".to_owned());
+            }
+        } else if line.starts_with("... [preview truncated") {
+            lines.push("… [diff truncated]".to_owned());
+        } else if !line.starts_with('\\') {
+            lines.push(line.to_owned());
+        }
+    }
+    lines
 }
 
 impl Workspace {
@@ -216,6 +423,10 @@ impl Workspace {
             write_scope,
             check_sandbox: false,
             protected_state: Vec::new(),
+            // Keep test builds out of the user's cache directory.
+            check_target_cache: cfg!(test)
+                .then(|| std::env::temp_dir().join("rydex-test-check-targets")),
+            check_timeout: None,
         })
     }
 
@@ -268,6 +479,9 @@ impl Workspace {
             )
         };
         let path = json!({"path":{"type":"string","description":path_description}});
+        let search_path = format!(
+            "Directory or file to search. {path_description} Defaults to the workspace root."
+        );
         let mut tools = vec![
             definition(
                 "list_dir",
@@ -277,15 +491,75 @@ impl Workspace {
             ),
             definition(
                 "read_file",
-                "Read a UTF-8 file from the workspace or an explicitly registered root, up to 64 KiB.",
-                path,
+                "Read lines of a UTF-8 file in the workspace or an explicitly registered root. Returns \
+                 `lines` (\"1-400 of 5120\"), `content` and, when more follows, `next_offset`. Each content \
+                 line is prefixed with its line number and a tab (`    42\\tfn main() {`); the prefix is \
+                 NOT part of the file, so never copy it into edit_file. Reads 400 lines by default. For \
+                 large files, find the lines with grep first, then read just that window, e.g. \
+                 {\"path\":\"src/app.rs\",\"offset\":120,\"limit\":80}.",
+                json!({
+                    "path":{"type":"string","description":path_description},
+                    "offset":{"type":"integer","minimum":1,"description":"1-based line to start at. Default 1."},
+                    "limit":{"type":"integer","minimum":1,"maximum":READ_MAX_LINES,"description":"Number of lines to return. Default 400, maximum 2000."}
+                }),
                 &["path"],
+            ),
+            definition(
+                "grep",
+                "Search file contents line by line with a regular expression (Rust regex subset: \
+                 literals, . [a-z] [^x] \\d \\w \\s \\b ^ $ ( ) | * + ? {n,m}; no lookaround or \
+                 backreferences). Returns `results` with one `path:line: text` line per match \
+                 (`path-line- text` for context lines), paths relative to the workspace. Use grep to \
+                 locate definitions and usages and to cite path:line, then read_file with offset/limit \
+                 for the surrounding code instead of reading whole files. Skips .git, gitignored, \
+                 binary and credential-like files; symlinks are not followed. Escape literal regex \
+                 characters: {\"pattern\":\"fn execute\\\\(\",\"glob\":\"*.rs\"}.",
+                json!({
+                    "pattern":{"type":"string","description":"Regular expression matched against each line, e.g. \"struct Workspace\" or \"fn (grep|glob)\\\\b\"."},
+                    "path":{"type":"string","description":search_path},
+                    "glob":{"type":"string","description":"Only search files matching this pattern. Without a slash it matches the file name at any depth (\"*.rs\"); with a slash it matches the path relative to `path` (\"src/**/*.rs\"). Braces work: \"*.{rs,toml}\"."},
+                    "case_insensitive":{"type":"boolean","description":"Ignore letter case. Default false."},
+                    "context":{"type":"integer","minimum":0,"maximum":5,"description":"Lines of context before and after each match, 0 to 5. Default 0."},
+                    "max_results":{"type":"integer","minimum":1,"maximum":500,"description":"Maximum matching lines to return. Default 100, maximum 500."}
+                }),
+                &["pattern"],
+            ),
+            definition(
+                "glob",
+                "Find files by name pattern; returns sorted `files` (paths relative to the workspace), \
+                 at most 500. `*` and `?` stay within one path component, `**` spans directories, \
+                 `[abc]` and `{a,b}` work. A pattern without a slash matches the file name at any \
+                 depth: \"*.rs\" finds every Rust file; \"src/**/*.rs\" only those under src; \
+                 \"src/*.rs\" only those directly in src. Skips .git and gitignored files; symlinks \
+                 are not followed. Use grep to search file contents.",
+                json!({
+                    "pattern":{"type":"string","description":"File pattern relative to `path`, e.g. \"src/**/*.rs\" or \"Cargo.toml\"."},
+                    "path":{"type":"string","description":search_path}
+                }),
+                &["pattern"],
+            ),
+            definition(
+                "git_changes",
+                "Show the user's uncommitted Git changes in the workspace: a per-file summary \
+                 (status, lines added and removed), untracked files, and the unified diff. Use it \
+                 when asked to review, summarise, explain or commit-message the user's uncommitted, \
+                 local or pending work (\"my changes\", \"what changed\"). Read-only: the harness \
+                 runs git itself with fixed arguments. By default shows staged and unstaged changes \
+                 against HEAD; staged:true shows only staged changes, staged:false only unstaged \
+                 ones. stat_only:true returns just the summary. Credential-like files are listed \
+                 without content. Output is capped at 48 KiB; narrow it with path.",
+                json!({
+                    "path":{"type":"string","description":"Only changes under this workspace-relative file or directory. Defaults to the workspace root."},
+                    "staged":{"type":"boolean","description":"true: only staged changes; false: only unstaged changes. Omit for both."},
+                    "stat_only":{"type":"boolean","description":"Return the per-file summary without the diff. Default false."}
+                }),
+                &[],
             ),
         ];
         if self.allow_edits {
             tools.push(definition(
                 "edit_file",
-                "Apply exact replacements atomically in a writable registered root. Use short unique strings copied from read_file. Batch changes to one file in edits.",
+                "Apply exact replacements atomically in a writable registered root. Each old string must match the file exactly once: copy a short unique snippet from read_file content without its line-number-and-tab prefix. Batch changes to one file in edits. Works on files up to 16 MiB.",
                 json!({
                     "path":{"type":"string","description":path_description},
                     "edits":{"type":"array","items":{"type":"object","properties":{
@@ -296,7 +570,7 @@ impl Workspace {
             ));
             tools.push(definition(
                 "write_file",
-                "Create a new UTF-8 file at an unused path in a writable registered root.",
+                "Create a new UTF-8 file, up to 64 KiB, at an unused path in a writable registered root. To change an existing file use edit_file.",
                 json!({"path":{"type":"string","description":path_description},"content":{"type":"string"}}),
                 &["path", "content"],
             ));
@@ -359,6 +633,12 @@ impl Workspace {
         trace: &mut Trace,
         approved_preimage_sha256: Option<&str>,
     ) -> Result<(Value, Option<String>, Option<String>)> {
+        let canonical = if argument_shape(name).is_some() {
+            canonical_arguments(name, encoded)?
+        } else {
+            encoded.to_owned()
+        };
+        let encoded = canonical.as_str();
         match name {
             "list_dir" => {
                 let args: PathArgs = serde_json::from_str(encoded)?;
@@ -366,10 +646,18 @@ impl Workspace {
                     .map(|result| (result, None, None))
             }
             "read_file" => {
-                let args: PathArgs = serde_json::from_str(encoded)?;
+                let args: ReadArgs = serde_json::from_str(encoded)?;
                 let (directory, name) = self.parent(Path::new(&args.path), false)?;
-                let (content, _) = read_regular_with_policy(&directory, &name, self.check_sandbox)?;
-                Ok((json!({"path":args.path,"content":content}), None, None))
+                read_window(&directory, &name, self.check_sandbox, &args)
+                    .map(|result| (result, None, None))
+            }
+            "grep" => {
+                let args: search::GrepArgs = serde_json::from_str(encoded)?;
+                self.grep(args).map(|result| (result, None, None))
+            }
+            "glob" => {
+                let args: search::GlobArgs = serde_json::from_str(encoded)?;
+                self.glob(args).map(|result| (result, None, None))
             }
             "edit_file" if self.allow_edits => {
                 let args: EditArgs = serde_json::from_str(encoded)?;
@@ -380,6 +668,12 @@ impl Workspace {
                 let args: WriteArgs = serde_json::from_str(encoded)?;
                 self.write_new(args)
                     .map(|(result, preview)| (result, preview, None))
+            }
+            "git_changes" => {
+                let args: git_changes::GitChangesArgs = serde_json::from_str(encoded)?;
+                self.git_changes(args)
+                    .await
+                    .map(|result| (result, None, None))
             }
             "run_check" if !self.check.is_empty() => {
                 let args: Value = serde_json::from_str(encoded)?;
@@ -458,20 +752,8 @@ impl Workspace {
                 "file changed since the approved edit attempt was requested; request permission for a fresh attempt"
             );
         }
-        let edits = match (args.edits, args.old, args.new) {
-            (Some(edits), None, None) if (1..=32).contains(&edits.len()) => edits,
-            (None, Some(old), Some(new)) => vec![Replacement { old, new }],
-            _ => bail!("provide 1 to 32 replacements in edits"),
-        };
-        let mut replacement = original.clone();
-        for (index, edit) in edits.into_iter().enumerate() {
-            replacement = replace_unique(&replacement, &edit.old, &edit.new)
-                .with_context(|| format!("replacement {}", index + 1))?;
-        }
-        ensure!(
-            replacement.len() <= FILE_LIMIT,
-            "edited file exceeds 64 KiB"
-        );
+        let edits = replacements(args.edits, args.old, args.new)?;
+        let replacement = apply_replacements(&original, edits)?;
         trace.record(
             "edit_preimage",
             json!({
@@ -489,6 +771,17 @@ impl Workspace {
         let preview = (replacement != original)
             .then(|| patch_preview::unified_diff(&args.path, Some(&original), &replacement));
         Ok((json!({"path":args.path,"edited":true}), preview))
+    }
+
+    /// Check that an `edit_file` call would apply to the file as it is now,
+    /// without writing, so an edit that cannot succeed never reaches a person
+    /// for approval. Call only after the policy allows the edit to be considered.
+    pub(crate) fn preflight_edit(&self, arguments: &Value) -> Result<()> {
+        let args = EditArgs::deserialize(arguments)?;
+        let edits = replacements(args.edits, args.old, args.new)?;
+        let (directory, name) = self.parent(Path::new(&args.path), true)?;
+        let (original, _) = read_regular_with_policy(&directory, &name, self.check_sandbox)?;
+        apply_replacements(&original, edits).map(drop)
     }
 
     fn write_new(&self, args: WriteArgs) -> Result<(Value, Option<String>)> {
@@ -593,6 +886,7 @@ impl Workspace {
                     .map(|root| root.path.clone())
                     .collect(),
                 self.protected_state.clone(),
+                self.check_target_cache.as_deref(),
             );
             Some(match sandbox {
                 Ok(sandbox) => sandbox,
@@ -677,11 +971,16 @@ impl Workspace {
             }
             Err(error) => return Err(error).context("start project check"),
         };
+        let time_limit = self.check_timeout.unwrap_or(match &sandbox {
+            Some(sandbox) if sandbox.target_is_cold() => COLD_CONFINED_CHECK_TIMEOUT,
+            Some(_) => CONFINED_CHECK_TIMEOUT,
+            None => CHECK_TIMEOUT,
+        });
         let mut group = ProcessGroup(child.id().and_then(|id| Pid::from_raw(id as i32)));
         let stdout = child.stdout.take().context("missing check stdout")?;
         let stderr = child.stderr.take().context("missing check stderr")?;
         let local_limit = OUTPUT_LIMIT / 2 - 16;
-        let execution = tokio::time::timeout(Duration::from_secs(45), async {
+        let execution = tokio::time::timeout(time_limit, async {
             if output_safe_to_model {
                 let (status, stdout, stderr) =
                     tokio::try_join!(child.wait(), limited_output(stdout), limited_output(stderr))?;
@@ -696,6 +995,9 @@ impl Workspace {
             }
         })
         .await;
+        if execution.is_err() {
+            group.kill_tree();
+        }
         let (status, stdout, stderr) = match execution {
             Err(_) if sandbox.is_some() => {
                 return Ok((
@@ -709,7 +1011,7 @@ impl Workspace {
                     None,
                 ));
             }
-            Err(_) => bail!("project check exceeded 45 seconds"),
+            Err(_) => bail!("project check exceeded {} seconds", time_limit.as_secs()),
             Ok(result) => result.context("read project check result")?,
         };
         if !self.check_sandbox {
@@ -949,6 +1251,80 @@ impl Drop for ProcessGroup {
     }
 }
 
+impl ProcessGroup {
+    /// Kill the check's process group and every descendant, including ones a
+    /// test harness moved into a process group of its own. The tree is frozen
+    /// first so nothing forks or reparents between the snapshot and the kill.
+    fn kill_tree(&mut self) {
+        let Some(leader) = self.0.take() else {
+            return;
+        };
+        let _ = kill_process_group(leader, Signal::STOP);
+        let mut stopped = std::collections::HashSet::new();
+        for _ in 0..16 {
+            let fresh: Vec<_> = process_tree(leader)
+                .into_iter()
+                .filter(|pid| stopped.insert(*pid))
+                .collect();
+            if fresh.is_empty() {
+                break;
+            }
+            for pid in fresh {
+                let _ = kill_process(pid, Signal::STOP);
+            }
+        }
+        let _ = kill_process_group(leader, Signal::KILL);
+        for pid in stopped {
+            let _ = kill_process(pid, Signal::KILL);
+        }
+    }
+}
+
+/// Members of `leader`'s process group plus all of their descendants.
+fn process_tree(leader: Pid) -> Vec<Pid> {
+    let Ok(output) = std::process::Command::new("/bin/ps")
+        .args(["-A", "-o", "pid=,ppid=,pgid="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    let processes: Vec<[i32; 3]> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace().map(str::parse::<i32>);
+            Some([
+                fields.next()?.ok()?,
+                fields.next()?.ok()?,
+                fields.next()?.ok()?,
+            ])
+        })
+        .collect();
+    let leader = leader.as_raw_nonzero().get();
+    let mut tree: std::collections::HashSet<i32> = processes
+        .iter()
+        .filter(|[_, _, group]| *group == leader)
+        .map(|[pid, _, _]| *pid)
+        .collect();
+    tree.insert(leader);
+    loop {
+        let before = tree.len();
+        for [pid, parent, _] in &processes {
+            if tree.contains(parent) {
+                tree.insert(*pid);
+            }
+        }
+        if tree.len() == before {
+            break;
+        }
+    }
+    tree.into_iter()
+        .filter(|pid| *pid > 1 && *pid != std::process::id() as i32)
+        .filter_map(Pid::from_raw)
+        .collect()
+}
+
 fn definition(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     json!({
         "type":"function",
@@ -969,6 +1345,23 @@ fn read_regular_with_policy(
     name: &OsStr,
     reject_hardlinks: bool,
 ) -> Result<(String, u32)> {
+    let (file, metadata) = open_regular(directory, name, reject_hardlinks)?;
+    let mut bytes = Vec::new();
+    file.take(TEXT_FILE_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= TEXT_FILE_LIMIT, "file exceeds 16 MiB");
+    Ok((
+        String::from_utf8(bytes).context("file is not UTF-8")?,
+        metadata.permissions().mode(),
+    ))
+}
+
+/// Open a regular file below `directory` without following a final symlink.
+fn open_regular(
+    directory: &File,
+    name: &OsStr,
+    reject_hardlinks: bool,
+) -> Result<(File, std::fs::Metadata)> {
     let file = File::from(
         fs::openat(
             directory,
@@ -984,23 +1377,100 @@ fn read_regular_with_policy(
         !reject_hardlinks || metadata.nlink() == 1,
         "hard-linked files are unavailable in native mode"
     );
+    Ok((file, metadata))
+}
+
+/// Return a numbered window of lines, `cat -n` style. Files up to 16 MiB are
+/// scanned; at most `FILE_LIMIT` bytes of content are returned per call.
+fn read_window(
+    directory: &File,
+    name: &OsStr,
+    reject_hardlinks: bool,
+    args: &ReadArgs,
+) -> Result<Value> {
+    let (file, _) = open_regular(directory, name, reject_hardlinks)?;
     let mut bytes = Vec::new();
-    file.take(FILE_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= FILE_LIMIT, "file exceeds 64 KiB");
-    Ok((
-        String::from_utf8(bytes).context("file is not UTF-8")?,
-        metadata.permissions().mode(),
-    ))
+    file.take(TEXT_FILE_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= TEXT_FILE_LIMIT,
+        "file exceeds 16 MiB; use grep to find the lines you need"
+    );
+    let text = String::from_utf8(bytes).context("file is not UTF-8")?;
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    if lines.last() == Some(&"") {
+        lines.pop();
+    }
+    let total = lines.len();
+    let start = args.offset.unwrap_or(1).max(1);
+    let limit = args
+        .limit
+        .unwrap_or(READ_DEFAULT_LINES)
+        .clamp(1, READ_MAX_LINES);
+    if total == 0 {
+        return Ok(json!({"path":args.path,"lines":"0 of 0 (empty file)","content":""}));
+    }
+    ensure!(
+        start <= total,
+        "offset {start} is past the end of the file ({total} lines)"
+    );
+    let mut content = String::new();
+    let mut end = start - 1;
+    for (index, line) in lines.iter().enumerate().skip(start - 1).take(limit) {
+        let shown = if line.len() > READ_LINE_LIMIT {
+            let cut = (0..=READ_LINE_LIMIT)
+                .rev()
+                .find(|cut| line.is_char_boundary(*cut))
+                .unwrap_or(0);
+            format!("{}… [line truncated; {} bytes]", &line[..cut], line.len())
+        } else {
+            (*line).to_owned()
+        };
+        let numbered = format!("{:>6}\t{shown}\n", index + 1);
+        if end >= start && content.len() + numbered.len() > FILE_LIMIT {
+            break;
+        }
+        content.push_str(&numbered);
+        end = index + 1;
+    }
+    let mut result = json!({
+        "path":args.path,
+        "lines":format!("{start}-{end} of {total}"),
+        "content":content,
+    });
+    if end < total {
+        result["next_offset"] = json!(end + 1);
+    }
+    Ok(result)
 }
 
 fn replace_unique(source: &str, old: &str, new: &str) -> Result<String> {
     ensure!(!old.is_empty(), "the old text must be nonempty");
-    let index = source.find(old).context("old text does not match")?;
+    let Some(index) = source.find(old) else {
+        if has_line_number_prefixes(old) {
+            bail!(
+                "old text does not match: it includes read_file line-number prefixes (digits and a tab); copy only the text after the tab"
+            );
+        }
+        bail!("old text does not match");
+    };
     ensure!(
         source.rfind(old) == Some(index),
         "old text matches more than once"
     );
     Ok(source.replacen(old, new, 1))
+}
+
+/// True when every nonempty line starts like `read_file` numbering: optional
+/// spaces, digits, then a tab.
+fn has_line_number_prefixes(text: &str) -> bool {
+    let mut lines = text.lines().filter(|line| !line.is_empty()).peekable();
+    lines.peek().is_some()
+        && lines.all(|line| {
+            let digits = line.trim_start_matches(' ');
+            let rest = digits.trim_start_matches(|ch: char| ch.is_ascii_digit());
+            rest.len() < digits.len() && rest.starts_with('\t')
+        })
 }
 
 async fn limited_output(stream: impl AsyncRead + Unpin) -> std::io::Result<String> {
@@ -1012,6 +1482,8 @@ async fn limited_output_with_limit(
     limit: usize,
 ) -> std::io::Result<String> {
     // Checks usually print their diagnosis and pass/fail summary last.
+    // A single read may return more than `half` bytes, so the tail is
+    // trimmed after appending rather than by a precomputed discard count.
     let half = limit / 2;
     let mut head = Vec::new();
     let mut tail = std::collections::VecDeque::new();
@@ -1024,13 +1496,22 @@ async fn limited_output_with_limit(
         }
         let take = count.min(half.saturating_sub(head.len()));
         head.extend_from_slice(&buffer[..take]);
-        let rest = &buffer[take..count];
-        let discard = (tail.len() + rest.len()).saturating_sub(half);
-        truncated |= discard != 0;
-        tail.drain(..discard);
-        tail.extend(rest.iter().copied());
+        tail.extend(buffer[take..count].iter().copied());
+        let excess = tail.len().saturating_sub(half);
+        truncated |= excess != 0;
+        tail.drain(..excess);
     }
     if truncated {
+        // Cut at character boundaries so the marker never splits a character.
+        while head.last().is_some_and(|byte| byte & 0xC0 == 0x80) {
+            head.pop();
+        }
+        if head.last().is_some_and(|byte| *byte >= 0xC0) {
+            head.pop();
+        }
+        while tail.front().is_some_and(|byte| byte & 0xC0 == 0x80) {
+            tail.pop_front();
+        }
         head.extend_from_slice(b"\n[output truncated]\n");
     }
     head.extend(tail);
@@ -1133,6 +1614,590 @@ mod tests {
         assert!(captured.contains("[output truncated]"));
         assert!(captured.ends_with("test result: FAILED"));
         assert!(captured.len() < long.len());
+    }
+
+    /// Regression: a single read larger than half the limit used to panic
+    /// with "range end index out of range" while trimming the tail.
+    #[tokio::test]
+    async fn check_output_handles_reads_larger_than_half_the_limit() {
+        let local_limit = OUTPUT_LIMIT / 2 - 16;
+        for size in [
+            local_limit / 2 + 1,
+            OUTPUT_LIMIT / 2,
+            3 * OUTPUT_LIMIT,
+            50_000,
+        ] {
+            let input = format!("start\n{}\nend", "y".repeat(size));
+            let captured = limited_output_with_limit(input.as_bytes(), local_limit)
+                .await
+                .unwrap();
+            assert!(captured.starts_with("start\n"), "{size}");
+            assert!(captured.ends_with("\nend"), "{size}");
+            assert!(captured.len() <= local_limit + 32, "{size}");
+        }
+        // Multibyte text is cut at character boundaries on both sides.
+        let input = "é€".repeat(10_000);
+        let captured = limited_output_with_limit(input.as_bytes(), local_limit)
+            .await
+            .unwrap();
+        assert!(captured.contains("[output truncated]"));
+        assert!(!captured.contains('\u{FFFD}'));
+        assert!(captured.len() <= local_limit + 32);
+        // Chunked reads that straddle the halves keep the newest tail.
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let writer_task = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            for index in 0..2_000 {
+                writer
+                    .write_all(format!("line {index}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let captured = limited_output_with_limit(reader, local_limit)
+            .await
+            .unwrap();
+        writer_task.await.unwrap();
+        assert!(captured.starts_with("line 0\n"));
+        assert!(captured.ends_with("line 1999\n"));
+    }
+
+    fn large_file(root: &Path) -> String {
+        let text: String = (1..=5_000)
+            .map(|line| format!("line {line:05} {}\n", "x".repeat(30)))
+            .collect();
+        assert!(text.len() > FILE_LIMIT);
+        std::fs::write(root.join("large.rs"), &text).unwrap();
+        text
+    }
+
+    #[tokio::test]
+    async fn read_file_returns_numbered_windows_of_large_files() {
+        let root = tempfile::tempdir().unwrap();
+        large_file(root.path());
+        std::fs::write(root.path().join("small.txt"), "one\ntwo").unwrap();
+        std::fs::write(root.path().join("empty.txt"), "").unwrap();
+        let workspace = Workspace::open(root.path(), true, vec![]).unwrap();
+        let mut trace = Trace::create(&root.path().join("trace.jsonl")).unwrap();
+        let mut read = async |arguments: Value| {
+            workspace
+                .execute(
+                    "read_file",
+                    &arguments.to_string(),
+                    "read",
+                    &mut trace,
+                    None,
+                )
+                .await
+        };
+
+        let first = read(json!({"path":"large.rs"})).await.unwrap();
+        assert_eq!(first["lines"], "1-400 of 5000");
+        assert_eq!(first["next_offset"], 401);
+        let content = first["content"].as_str().unwrap();
+        assert!(content.starts_with(&format!("     1\tline 00001 {}\n", "x".repeat(30))));
+        assert!(content.ends_with(&format!("   400\tline 00400 {}\n", "x".repeat(30))));
+        assert_eq!(content.lines().count(), 400);
+
+        let window = read(json!({"path":"large.rs","offset":4990,"limit":50}))
+            .await
+            .unwrap();
+        assert_eq!(window["lines"], "4990-5000 of 5000");
+        assert!(window.get("next_offset").is_none());
+        assert!(
+            window["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("  4990\tline 04990 ")
+        );
+
+        // The per-call byte cap ends the window early at a line boundary.
+        let capped = read(json!({"path":"large.rs","offset":2,"limit":2000}))
+            .await
+            .unwrap();
+        let content = capped["content"].as_str().unwrap();
+        assert!(content.len() <= FILE_LIMIT);
+        let shown = content.lines().count();
+        assert!(shown < 2000 && shown > 1000);
+        assert_eq!(capped["next_offset"], 2 + shown);
+        assert_eq!(capped["lines"], format!("2-{} of 5000", 1 + shown));
+
+        let clamped = read(json!({"path":"large.rs","offset":0,"limit":9000}))
+            .await
+            .unwrap();
+        assert!(clamped["lines"].as_str().unwrap().starts_with("1-"));
+        assert!(
+            read(json!({"path":"large.rs","offset":5001}))
+                .await
+                .is_err()
+        );
+        assert!(
+            read(json!({"path":"large.rs","lines":"1-2"}))
+                .await
+                .is_err()
+        );
+
+        let small = read(json!({"path":"small.txt"})).await.unwrap();
+        assert_eq!(small["content"], "     1\tone\n     2\ttwo\n");
+        assert_eq!(small["lines"], "1-2 of 2");
+        let empty = read(json!({"path":"empty.txt"})).await.unwrap();
+        assert_eq!(empty["content"], "");
+    }
+
+    #[tokio::test]
+    async fn edit_file_rewrites_large_files_with_unique_matches_and_preimages() {
+        let root = tempfile::tempdir().unwrap();
+        let original = large_file(root.path());
+        let file = root.path().join("large.rs");
+        let workspace = Workspace::open(root.path(), true, vec![]).unwrap();
+        let mut trace = Trace::create(&root.path().join("trace.jsonl")).unwrap();
+
+        // The approval preimage covers large files and matches the bytes.
+        let preimage = workspace.preimage_sha256(Path::new("large.rs")).unwrap();
+        assert_eq!(
+            preimage,
+            format!("{:x}", Sha256::digest(original.as_bytes()))
+        );
+
+        let edit = json!({"path":"large.rs","edits":[
+            {"old":"line 04500 ","new":"line 04500 changed "},
+            {"old":"line 00002 ","new":"line 00002 changed "}
+        ]})
+        .to_string();
+        let (result, preview) = workspace
+            .execute_with_preview("edit_file", &edit, "edit-1", &mut trace, Some(&preimage))
+            .await
+            .unwrap();
+        assert_eq!(result, json!({"path":"large.rs","edited":true}));
+        let edited = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(edited.len(), original.len() + 2 * " changed".len());
+        assert!(edited.contains("line 04500 changed xxx"));
+        assert!(edited.contains("line 00002 changed xxx"));
+        // The preview shows only the changed hunks, not the whole file.
+        let preview = preview.unwrap();
+        assert!(preview.contains("@@ -1,5 +1,5 @@"), "{preview}");
+        assert!(preview.contains("@@ -4497,7 +4497,7 @@"), "{preview}");
+        assert!(preview.lines().count() < 30, "{preview}");
+        assert!(!preview.contains("line 02000"));
+
+        // Ambiguous and missing matches leave the file unchanged.
+        for (old, message) in [
+            ("xxxxxxxx", "more than once"),
+            ("line 09999", "does not match"),
+        ] {
+            let edit = json!({"path":"large.rs","old":old,"new":"y"}).to_string();
+            let error = workspace
+                .execute("edit_file", &edit, "edit-2", &mut trace, None)
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains(message), "{error:#}");
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
+
+        // A stale approved preimage is refused.
+        let edit = json!({"path":"large.rs","old":"line 00003 ","new":"z "}).to_string();
+        let error = workspace
+            .execute("edit_file", &edit, "edit-3", &mut trace, Some(&preimage))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("file changed since"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
+
+        // Edits may not grow a file past the text limit.
+        let huge = json!({"path":"large.rs","old":"line 00003 ","new":"z".repeat(TEXT_FILE_LIMIT)})
+            .to_string();
+        let error = workspace
+            .execute("edit_file", &huge, "edit-4", &mut trace, None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("16 MiB"), "{error:#}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
+
+        // New files stay capped at 64 KiB.
+        let write = json!({"path":"new.rs","content":"w".repeat(FILE_LIMIT + 1)}).to_string();
+        assert!(
+            workspace
+                .execute("write_file", &write, "write", &mut trace, None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn edit_errors_explain_copied_line_number_prefixes() {
+        let error = replace_unique("fn main() {}\n", "     1\tfn main() {}", "x").unwrap_err();
+        assert!(error.to_string().contains("line-number prefixes"));
+        let error = replace_unique("fn main() {}\n", "fn other()", "x").unwrap_err();
+        assert_eq!(error.to_string(), "old text does not match");
+        assert!(!has_line_number_prefixes("2024\tvalue"[4..].trim()));
+        assert!(has_line_number_prefixes("  41\ta\n  42\tb"));
+    }
+
+    /// A workspace with matches in ordinary, ignored, binary, credential,
+    /// private, and symlinked-out locations.
+    fn search_fixture() -> (tempfile::TempDir, tempfile::TempDir, Workspace) {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let path = root.path();
+        std::fs::create_dir_all(path.join("src/nested")).unwrap();
+        std::fs::create_dir_all(path.join("ignored")).unwrap();
+        std::fs::create_dir_all(path.join(".rydex")).unwrap();
+        std::fs::write(
+            path.join("src/a.rs"),
+            "fn alpha() {}\nlet Beta = 1;\n// TODO later\n",
+        )
+        .unwrap();
+        std::fs::write(path.join("src/nested/c.rs"), "pub fn gamma(alpha: u8) {}\n").unwrap();
+        std::fs::write(path.join("src/b.txt"), "alpha in text\n").unwrap();
+        std::fs::write(path.join("bin.dat"), b"alpha\0binary").unwrap();
+        std::fs::write(path.join(".gitignore"), "ignored/\n*.log\n").unwrap();
+        std::fs::write(path.join("ignored/x.rs"), "fn alpha() {}\n").unwrap();
+        std::fs::write(path.join("debug.log"), "alpha\n").unwrap();
+        std::fs::write(path.join(".env"), "alpha=DUMMY_ENV_CANARY\n").unwrap();
+        std::fs::write(path.join("service.key"), "alpha DUMMY_KEY_CANARY\n").unwrap();
+        std::fs::write(path.join(".rydex/state.txt"), "alpha DUMMY_STATE_CANARY\n").unwrap();
+        std::fs::write(
+            path.join("long.txt"),
+            format!("alpha{}\n", "z".repeat(1_000)),
+        )
+        .unwrap();
+        std::fs::write(
+            outside.path().join("outside.rs"),
+            "fn alpha() { DUMMY_OUTSIDE_CANARY }\n",
+        )
+        .unwrap();
+        symlink(outside.path(), path.join("link_dir")).unwrap();
+        symlink(outside.path().join("outside.rs"), path.join("link_file.rs")).unwrap();
+        let mut workspace = Workspace::open(path, false, vec![]).unwrap();
+        workspace.protect_state(&path.join(".rydex")).unwrap();
+        (root, outside, workspace)
+    }
+
+    async fn search(workspace: &Workspace, tool: &str, arguments: Value) -> Result<Value> {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut trace = Trace::create(&scratch.path().join("trace.jsonl")).unwrap();
+        workspace
+            .execute(tool, &arguments.to_string(), "search", &mut trace, None)
+            .await
+    }
+
+    #[tokio::test]
+    async fn grep_searches_with_regex_case_glob_and_context() {
+        let (_root, _outside, workspace) = search_fixture();
+        let result = search(&workspace, "grep", json!({"pattern":r"fn \w+\("}))
+            .await
+            .unwrap();
+        assert_eq!(
+            result["results"],
+            "src/a.rs:1: fn alpha() {}\nsrc/nested/c.rs:1: pub fn gamma(alpha: u8) {}\n"
+        );
+        assert_eq!(result["matches"], 2);
+
+        let sensitive = search(&workspace, "grep", json!({"pattern":"beta"}))
+            .await
+            .unwrap();
+        assert_eq!(sensitive["matches"], 0);
+        assert!(sensitive["note"].as_str().unwrap().contains("No matches"));
+        let insensitive = search(
+            &workspace,
+            "grep",
+            json!({"pattern":"beta","case_insensitive":true}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(insensitive["results"], "src/a.rs:2: let Beta = 1;\n");
+
+        let filtered = search(
+            &workspace,
+            "grep",
+            json!({"pattern":"alpha","glob":"*.rs","path":"src"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            filtered["results"],
+            "src/a.rs:1: fn alpha() {}\nsrc/nested/c.rs:1: pub fn gamma(alpha: u8) {}\n"
+        );
+        let anchored = search(
+            &workspace,
+            "grep",
+            json!({"pattern":"alpha","glob":"nested/*.rs","path":"src"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(anchored["matches"], 1);
+        let single = search(
+            &workspace,
+            "grep",
+            json!({"pattern":"alpha","glob":"*.rs","path":"src/a.rs"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(single["matches"], 1);
+        let single = search(
+            &workspace,
+            "glob",
+            json!({"pattern":"*.rs","path":"src/a.rs"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(single["files"], json!(["src/a.rs"]));
+
+        let context = search(
+            &workspace,
+            "grep",
+            json!({"pattern":"Beta|TODO","context":1,"path":"src/a.rs"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            context["results"],
+            "src/a.rs-1- fn alpha() {}\nsrc/a.rs:2: let Beta = 1;\nsrc/a.rs:3: // TODO later\n"
+        );
+        let separated = search(
+            &workspace,
+            "grep",
+            json!({"pattern":"alpha","context":1,"glob":"*.rs"}),
+        )
+        .await
+        .unwrap();
+        assert!(
+            separated["results"]
+                .as_str()
+                .unwrap()
+                .contains("\n--\nsrc/nested/c.rs:1:")
+        );
+
+        let long = search(
+            &workspace,
+            "grep",
+            json!({"pattern":"alpha","path":"long.txt"}),
+        )
+        .await
+        .unwrap();
+        let line = long["results"].as_str().unwrap();
+        assert!(
+            line.ends_with("…\n") && line.chars().count() < 340,
+            "{line}"
+        );
+
+        for invalid in [
+            json!({"pattern":"(unclosed"}),
+            json!({"pattern":"x","context":6}),
+            json!({"pattern":"x","unknown":1}),
+            json!({"path":"src"}),
+        ] {
+            assert!(
+                search(&workspace, "grep", invalid.clone()).await.is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn grep_skips_binary_ignored_credential_private_and_linked_files() {
+        let (_root, _outside, workspace) = search_fixture();
+        let result = search(
+            &workspace,
+            "grep",
+            json!({"pattern":"alpha","max_results":500}),
+        )
+        .await
+        .unwrap();
+        let text = result["results"].as_str().unwrap();
+        for hidden in [
+            "bin.dat",
+            "ignored/",
+            "debug.log",
+            ".env",
+            "service.key",
+            ".rydex",
+            "link_dir",
+            "link_file",
+            "CANARY",
+        ] {
+            assert!(!text.contains(hidden), "{hidden} leaked: {text}");
+        }
+        let note = result["note"].as_str().unwrap();
+        assert!(note.contains("2 credential-like"), "{note}");
+        assert!(note.contains("1 binary"), "{note}");
+
+        for denied in [
+            json!({"pattern":"alpha","path":".env"}),
+            json!({"pattern":"alpha","path":".rydex"}),
+            json!({"pattern":"alpha","path":".rydex/state.txt"}),
+            json!({"pattern":"alpha","path":"link_dir"}),
+            json!({"pattern":"alpha","path":"link_dir/outside.rs"}),
+            json!({"pattern":"alpha","path":"link_file.rs"}),
+            json!({"pattern":"alpha","path":"../"}),
+            json!({"pattern":"alpha","path":"/etc"}),
+            json!({"pattern":"alpha","path":".git"}),
+        ] {
+            assert!(
+                search(&workspace, "grep", denied.clone()).await.is_err(),
+                "{denied}"
+            );
+        }
+        // An explicitly requested ignored path is still searchable.
+        let explicit = search(
+            &workspace,
+            "grep",
+            json!({"pattern":"alpha","path":"ignored"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(explicit["matches"], 1);
+    }
+
+    #[tokio::test]
+    async fn grep_caps_results_and_reports_the_cap() {
+        let root = tempfile::tempdir().unwrap();
+        let text: String = (1..=700).map(|line| format!("hit {line}\n")).collect();
+        std::fs::write(root.path().join("many.txt"), text).unwrap();
+        let workspace = Workspace::open(root.path(), false, vec![]).unwrap();
+        let default = search(&workspace, "grep", json!({"pattern":"^hit"}))
+            .await
+            .unwrap();
+        assert_eq!(default["matches"], 100);
+        assert!(
+            default["results"]
+                .as_str()
+                .unwrap()
+                .ends_with("many.txt:100: hit 100\n")
+        );
+        assert!(
+            default["note"]
+                .as_str()
+                .unwrap()
+                .contains("max_results=100")
+        );
+        let clamped = search(
+            &workspace,
+            "grep",
+            json!({"pattern":"hit","max_results":9000}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(clamped["matches"], 500);
+        let small = search(&workspace, "grep", json!({"pattern":"hit 7\\d\\d"}))
+            .await
+            .unwrap();
+        assert_eq!(small["results"], "many.txt:700: hit 700\n");
+        assert!(small.get("note").is_none());
+    }
+
+    #[tokio::test]
+    async fn glob_lists_sorted_confined_files_with_a_cap() {
+        let (root, _outside, workspace) = search_fixture();
+        let rust = search(&workspace, "glob", json!({"pattern":"*.rs"}))
+            .await
+            .unwrap();
+        assert_eq!(rust["files"], json!(["src/a.rs", "src/nested/c.rs"]));
+        let nested = search(&workspace, "glob", json!({"pattern":"src/**/*.rs"}))
+            .await
+            .unwrap();
+        assert_eq!(nested["files"], json!(["src/a.rs", "src/nested/c.rs"]));
+        let direct = search(&workspace, "glob", json!({"pattern":"src/*.{rs,txt}"}))
+            .await
+            .unwrap();
+        assert_eq!(direct["files"], json!(["src/a.rs", "src/b.txt"]));
+        let scoped = search(
+            &workspace,
+            "glob",
+            json!({"pattern":"*.rs","path":"src/nested"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(scoped["files"], json!(["src/nested/c.rs"]));
+        let all = search(&workspace, "glob", json!({"pattern":"**"}))
+            .await
+            .unwrap();
+        let all = all["files"].as_array().unwrap();
+        for hidden in [
+            ".rydex/state.txt",
+            "ignored/x.rs",
+            "debug.log",
+            "link_file.rs",
+        ] {
+            assert!(!all.contains(&json!(hidden)), "{hidden}");
+        }
+        assert!(
+            all.contains(&json!(".env")),
+            "names stay listable, as in list_dir"
+        );
+        for denied in [
+            json!({"pattern":"*","path":"link_dir"}),
+            json!({"pattern":"*","path":".rydex"}),
+            json!({"pattern":"../*"}),
+            json!({"pattern":"/etc/*"}),
+        ] {
+            assert!(
+                search(&workspace, "glob", denied.clone()).await.is_err(),
+                "{denied}"
+            );
+        }
+
+        std::fs::create_dir_all(root.path().join("many")).unwrap();
+        for index in 0..600 {
+            std::fs::write(root.path().join(format!("many/f{index:03}.txt")), "").unwrap();
+        }
+        let capped = search(&workspace, "glob", json!({"pattern":"many/*.txt"}))
+            .await
+            .unwrap();
+        assert_eq!(capped["count"], 500);
+        assert_eq!(capped["files"][0], "many/f000.txt");
+        assert!(capped["note"].as_str().unwrap().contains("first 500"));
+    }
+
+    #[tokio::test]
+    async fn search_tools_are_offered_read_only_and_cover_registered_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let reference = temp.path().join("reference");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&reference).unwrap();
+        std::fs::write(reference.join("guide.md"), "needle\n").unwrap();
+        let reference = reference.canonicalize().unwrap();
+        let workspace = Workspace::open_scoped(
+            &project,
+            false,
+            vec![],
+            &[],
+            std::slice::from_ref(&reference),
+            None,
+        )
+        .unwrap();
+        let names: Vec<_> = workspace
+            .definitions()
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            names,
+            ["list_dir", "read_file", "grep", "glob", "git_changes"]
+        );
+        let found = search(
+            &workspace,
+            "grep",
+            json!({"pattern":"needle","path":reference.to_str().unwrap()}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            found["results"],
+            format!("{}:1: needle\n", reference.join("guide.md").display())
+        );
+        let listed = search(
+            &workspace,
+            "glob",
+            json!({"pattern":"*.md","path":reference.to_str().unwrap()}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(listed["files"], json!([reference.join("guide.md")]));
     }
 
     #[test]
@@ -1460,8 +2525,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn macos_check_sandbox_runs_cargo_and_denies_escape_io_and_network() {
-        use std::net::TcpListener;
-
+        if confined_checks_unavailable() {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("project");
         let reference = project.join("nested/reference");
@@ -1490,13 +2556,11 @@ mod tests {
         let checkout_write = project.join("checkout-write.txt");
         std::fs::write(&outside_read, "private canary").unwrap();
 
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
         let source = format!(
             r#"
 #[cfg(test)]
 mod sandbox_tests {{
-    use std::net::{{SocketAddr, TcpStream}};
+    use std::net::{{SocketAddr, TcpListener, TcpStream}};
     use std::time::Duration;
 
     #[test]
@@ -1517,8 +2581,11 @@ mod sandbox_tests {{
         assert!(std::fs::write({git_write:?}, b"escape").is_err());
         assert!(std::fs::write({nested_git_write:?}, b"escape").is_err());
         assert!(std::fs::write({reference_write:?}, b"escape").is_err());
-        let address = SocketAddr::from(([127, 0, 0, 1], {port}));
-        assert!(TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_err());
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let external = SocketAddr::from(([1, 1, 1, 1], 443));
+        let error = TcpStream::connect_timeout(&external, Duration::from_secs(2)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     }}
 }}
 "#,
@@ -1576,6 +2643,7 @@ mod sandbox_tests {{
         workspace.protect_state(&private_state).unwrap();
         assert!(workspace.parent(&private_state_file, false).is_err());
         workspace.set_sandbox(true).unwrap();
+        workspace.check_target_cache = Some(temp.path().join("check-targets"));
         let mut trace = Trace::create(&temp.path().join("trace.jsonl")).unwrap();
         let (result, preview, operator_output) = workspace
             .execute_with_preview_and_local_output("run_check", "{}", "check-1", &mut trace, None)
@@ -1600,6 +2668,176 @@ mod sandbox_tests {{
         assert!(!git_dir.join("denied").exists());
         assert!(!nested_git.join("denied").exists());
         assert!(!reference.join("denied").exists());
-        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn check_timeout_kills_descendants_in_other_process_groups() {
+        let root = tempfile::tempdir().unwrap();
+        // Unique durations identify this test's processes in the process table.
+        let marker = format!("{}.{}", 900 + std::process::id() % 97, std::process::id());
+        let script = format!("set -m; /bin/sleep {marker} & /bin/sleep {marker}");
+        for sandboxed in [false, true] {
+            if sandboxed && confined_checks_unavailable() {
+                continue;
+            }
+            let mut workspace = Workspace::open(
+                root.path(),
+                false,
+                vec!["/bin/sh".into(), "-c".into(), script.clone()],
+            )
+            .unwrap();
+            workspace.set_sandbox(sandboxed).unwrap();
+            workspace.check_target_cache = Some(root.path().join("check-targets"));
+            workspace.check_timeout = Some(Duration::from_millis(500));
+            let outcome = workspace.run_check_with_local_output().await;
+            if sandboxed {
+                assert_eq!(outcome.unwrap().0["diagnostic"], "check_timed_out");
+            } else {
+                assert!(outcome.is_err());
+            }
+            let survivors = std::process::Command::new("/usr/bin/pgrep")
+                .args(["-f", &format!("sleep {marker}")])
+                .output()
+                .unwrap();
+            assert!(
+                survivors.stdout.is_empty(),
+                "sandboxed={sandboxed}: {}",
+                String::from_utf8_lossy(&survivors.stdout)
+            );
+        }
+    }
+
+    #[test]
+    fn common_argument_aliases_are_renamed_only_when_unambiguous() {
+        let mut edit = json!({
+            "file_path":"src/a.rs",
+            "edits":[{"old_text":"a","new_string":"b"},{"oldText":"c","newText":"d"}]
+        });
+        assert!(normalize_tool_arguments("edit_file", &mut edit));
+        assert_eq!(
+            edit,
+            json!({"path":"src/a.rs","edits":[{"old":"a","new":"b"},{"old":"c","new":"d"}]})
+        );
+        assert!(validate_tool_arguments("edit_file", &edit).is_ok());
+
+        let mut single = json!({"path":"a.rs","old_str":"a","new_str":"b"});
+        assert!(normalize_tool_arguments("edit_file", &mut single));
+        assert_eq!(single, json!({"path":"a.rs","old":"a","new":"b"}));
+
+        let mut write = json!({"filename":"new.txt","contents":"hi"});
+        assert!(normalize_tool_arguments("write_file", &mut write));
+        assert_eq!(write, json!({"path":"new.txt","content":"hi"}));
+
+        let mut search = json!({"pattern":"x","file_path":"src"});
+        assert!(normalize_tool_arguments("grep", &mut search));
+        assert_eq!(search, json!({"pattern":"x","path":"src"}));
+
+        // Both spellings, or two aliases at once, stay as sent and are rejected.
+        for ambiguous in [
+            json!({"path":"a.rs","edits":[{"old":"a","old_text":"b","new":"c"}]}),
+            json!({"path":"a.rs","edits":[{"old_text":"a","old_string":"b","new":"c"}]}),
+            json!({"path":"a.rs","file_path":"b.rs","edits":[{"old":"a","new":"b"}]}),
+        ] {
+            let mut normalized = ambiguous.clone();
+            normalize_tool_arguments("edit_file", &mut normalized);
+            assert_eq!(normalized, ambiguous);
+            assert!(validate_tool_arguments("edit_file", &normalized).is_err());
+        }
+        // Tools other than the built-ins are never rewritten.
+        let mut other = json!({"file_path":"a"});
+        assert!(!normalize_tool_arguments("mcp__fs__read", &mut other));
+        assert_eq!(other, json!({"file_path":"a"}));
+    }
+
+    #[test]
+    fn invalid_built_in_arguments_name_the_problem_and_the_expected_shape() {
+        let message = |name: &str, arguments: Value| {
+            format!(
+                "{:#}",
+                validate_tool_arguments(name, &arguments).unwrap_err()
+            )
+        };
+        assert_eq!(
+            message(
+                "edit_file",
+                json!({"path":"a.rs","edits":[{"old":"a","replacement":"b"}]})
+            ),
+            "edit_file arguments invalid: unknown field `replacement`, expected `old` or `new`. \
+             Use {\"path\", \"edits\": [{\"old\", \"new\"}]}"
+        );
+        assert!(
+            message("edit_file", json!({"path":"a.rs","edits":[]}))
+                .contains("provide 1 to 32 replacements")
+        );
+        assert!(message("edit_file", json!({"path":"a.rs","old":"a"})).contains("replacements"));
+        assert!(message("read_file", json!({"path":"a","offset":-1})).contains("read_file"));
+        assert!(message("grep", json!({"path":"src"})).contains("missing field `pattern`"));
+        assert!(message("list_dir", json!({})).contains(r#"Use {"path"}"#));
+        assert!(message("run_check", json!({"verbose":true})).contains("takes no arguments"));
+        assert!(message("git_changes", json!({"staged":"yes"})).contains("git_changes"));
+        assert!(message("write_file", json!("a.txt")).contains("write_file arguments invalid"));
+        for (name, arguments) in [
+            ("run_check", json!({})),
+            ("git_changes", json!({})),
+            (
+                "git_changes",
+                json!({"path":"src","staged":false,"stat_only":true}),
+            ),
+            ("glob", json!({"pattern":"*.rs"})),
+            ("mcp__example__send", json!({"anything":1})),
+        ] {
+            assert!(validate_tool_arguments(name, &arguments).is_ok(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn edits_accept_aliased_fields_and_preflight_matches_execution() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.txt"), "one\ntwo\n").unwrap();
+        let workspace = Workspace::open(root.path(), true, Vec::new()).unwrap();
+        let missing = json!({"path":"a.txt","edits":[{"old":"three","new":"3"}]});
+        let error = workspace.preflight_edit(&missing).unwrap_err();
+        assert!(format!("{error:#}").contains("replacement 1"), "{error:#}");
+        let fine = json!({"path":"a.txt","edits":[{"old":"two","new":"2"}]});
+        workspace.preflight_edit(&fine).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("a.txt")).unwrap(),
+            "one\ntwo\n",
+            "preflight never writes"
+        );
+        let scratch = tempfile::tempdir().unwrap();
+        let mut trace = Trace::create(&scratch.path().join("trace.jsonl")).unwrap();
+        let aliased = json!({"file_path":"a.txt","old_text":"two","new_text":"2"});
+        let result = workspace
+            .execute("edit_file", &aliased.to_string(), "edit", &mut trace, None)
+            .await
+            .unwrap();
+        assert_eq!(result["edited"], true);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("a.txt")).unwrap(),
+            "one\n2\n"
+        );
+    }
+
+    #[test]
+    fn replacement_diffs_keep_unchanged_lines_as_context() {
+        assert_eq!(
+            replacement_diff_lines("a\nb\nc", "a\nB\nc"),
+            [" a", "-b", "+B", " c"]
+        );
+        assert_eq!(replacement_diff_lines("x", "x\ny"), [" x", "+y"]);
+        // Control characters are shown, never passed to the terminal.
+        assert_eq!(replacement_diff_lines("a", "a\u{1b}[2J"), ["-a", "+a␛[2J"]);
+        // Distant changes in a long block are separated.
+        let old = (1..=20)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let new = old
+            .replacen("\n2\n", "\ntwo\n", 1)
+            .replace("19", "nineteen");
+        let lines = replacement_diff_lines(&old, &new);
+        assert!(lines.contains(&"…".to_owned()), "{lines:?}");
+        assert!(!lines.contains(&" 10".to_owned()), "{lines:?}");
     }
 }

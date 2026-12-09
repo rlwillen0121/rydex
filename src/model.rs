@@ -18,6 +18,9 @@ const MAX_TOOL_CALLS: usize = 16;
 const MAX_PROVIDER_STATE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MODEL_LIST_BYTES: usize = 256 * 1024;
 const MODEL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_DISCOVERED_MODELS: usize = 4096;
+const MAX_ADVERTISED_EFFORTS: usize = 32;
+const MAX_CATALOG_IDENTIFIER_BYTES: usize = 256;
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -451,6 +454,14 @@ pub struct Model {
     key: Option<String>,
 }
 
+/// A provider-advertised model and its optional selection metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DiscoveredModel {
+    pub id: String,
+    pub effort_levels: Option<Vec<String>>,
+    pub context_tokens: Option<u64>,
+}
+
 impl Model {
     pub fn with_protocol(
         base: &str,
@@ -515,30 +526,24 @@ impl Model {
     }
 
     pub async fn available(&self) -> Result<Vec<String>> {
-        let url = self.models_url()?;
-        let request = self.auth(self.client.get(url).timeout(Duration::from_secs(8)));
-        let response = checked_response(request.send().await.context("request model list")?)?;
-        let body = read_model_list_body(response).await?;
-        let body: Value = serde_json::from_slice(&body).context("decode provider model list")?;
-        let models = body["data"]
-            .as_array()
-            .context("response has no model list")?;
-        Ok(models
-            .iter()
-            .filter_map(|item| item["id"].as_str().map(str::to_owned))
+        Ok(self
+            .discover_models()
+            .await?
+            .into_iter()
+            .map(|model| model.id)
             .collect())
     }
 
-    /// Best-effort provider-supplied context capacity for this exact model.
-    pub async fn advertised_context_capacity(&self) -> Result<Option<u64>> {
+    /// Discover models and optional provider metadata through this model's exact route.
+    pub(crate) async fn discover_models(&self) -> Result<Vec<DiscoveredModel>> {
         let request = self.auth(
             self.client
                 .get(self.models_url()?)
                 .timeout(MODEL_DISCOVERY_TIMEOUT),
         );
-        let response = checked_response(request.send().await.context("request model capacity")?)?;
+        let response = checked_response(request.send().await.context("request model list")?)?;
         let body = read_model_list_body(response).await?;
-        Ok(parse_context_capacity(&body, &self.name))
+        parse_discovered_models(&body)
     }
 
     fn models_url(&self) -> Result<Url> {
@@ -670,12 +675,113 @@ impl Model {
     }
 }
 
+#[cfg(test)]
 fn parse_context_capacity(body: &[u8], model: &str) -> Option<u64> {
     let body: Value = serde_json::from_slice(body).ok()?;
-    let entry = body["data"]
-        .as_array()?
+    model_list_entries(&body)?
         .iter()
-        .find(|entry| entry["id"].as_str() == Some(model))?;
+        .find(|entry| model_identifier(entry) == Some(model))
+        .and_then(context_capacity_from_entry)
+}
+
+fn parse_discovered_models(body: &[u8]) -> Result<Vec<DiscoveredModel>> {
+    let body: Value = serde_json::from_slice(body).context("decode provider model list")?;
+    let entries = model_list_entries(&body).context("response has no model list")?;
+    ensure!(
+        entries.len() <= MAX_DISCOVERED_MODELS,
+        "provider model list has too many entries"
+    );
+
+    let mut models = Vec::<DiscoveredModel>::new();
+    let mut indexes = BTreeMap::<String, usize>::new();
+    for entry in entries {
+        let Some(id) = model_identifier(entry).filter(|id| is_safe_model_identifier(id)) else {
+            continue;
+        };
+        let effort_levels = advertised_effort_levels(entry);
+        let context_tokens = context_capacity_from_entry(entry);
+        if let Some(index) = indexes.get(id).copied() {
+            let existing = &mut models[index];
+            if existing.context_tokens.is_none() {
+                existing.context_tokens = context_tokens;
+            }
+            if let Some(efforts) = effort_levels {
+                let merged = existing.effort_levels.get_or_insert_with(Vec::new);
+                for effort in efforts {
+                    if merged.len() < MAX_ADVERTISED_EFFORTS && !merged.contains(&effort) {
+                        merged.push(effort);
+                    }
+                }
+            }
+            continue;
+        }
+        let id = id.to_owned();
+        indexes.insert(id.clone(), models.len());
+        models.push(DiscoveredModel {
+            id,
+            effort_levels,
+            context_tokens,
+        });
+    }
+    Ok(models)
+}
+
+fn model_list_entries(body: &Value) -> Option<&[Value]> {
+    body.as_array()
+        .or_else(|| body["data"].as_array())
+        .or_else(|| body["models"].as_array())
+        .map(Vec::as_slice)
+}
+
+fn model_identifier(entry: &Value) -> Option<&str> {
+    entry
+        .as_str()
+        .or_else(|| entry["id"].as_str().or_else(|| entry["name"].as_str()))
+}
+
+fn is_safe_model_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_CATALOG_IDENTIFIER_BYTES
+        && value.as_bytes()[0].is_ascii_alphanumeric()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':' | b'/' | b'+')
+        })
+}
+
+fn advertised_effort_levels(entry: &Value) -> Option<Vec<String>> {
+    let levels = entry["supported_reasoning_efforts"]
+        .as_array()
+        .or_else(|| entry["reasoning_efforts"].as_array())
+        .or_else(|| entry["effort_levels"].as_array())
+        .or_else(|| entry["reasoning"]["effort_levels"].as_array())?;
+    let mut parsed = Vec::new();
+    for value in levels {
+        let Some(effort) = value
+            .as_str()
+            .filter(|effort| is_safe_effort_identifier(effort))
+        else {
+            continue;
+        };
+        if parsed.len() >= MAX_ADVERTISED_EFFORTS {
+            break;
+        }
+        if !parsed.iter().any(|candidate| candidate == effort) {
+            parsed.push(effort.to_owned());
+        }
+    }
+    (!parsed.is_empty()).then_some(parsed)
+}
+
+fn is_safe_effort_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value.as_bytes()[0].is_ascii_alphanumeric()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn context_capacity_from_entry(entry: &Value) -> Option<u64> {
     ["max_model_len", "context_length", "context_window"]
         .iter()
         .find_map(|field| {
@@ -701,6 +807,170 @@ mod tests {
         assert_eq!(body.len(), MAX_MODEL_LIST_BYTES);
         assert!(append_model_list_chunk(&mut body, &[0]).is_err());
         assert_eq!(body.len(), MAX_MODEL_LIST_BYTES);
+    }
+
+    #[test]
+    fn model_catalog_accepts_local_ids_and_sanitizes_optional_metadata() {
+        let catalog = br#"{
+            "data":[
+                {
+                    "id":"qwen3:8b",
+                    "supported_reasoning_efforts":["low","medium","xhigh","bad effort","../unsafe",7],
+                    "context_length":32768
+                },
+                {"id":"openai/gpt-4.1", "reasoning_efforts":["low","high"]},
+                {"id":"bad model id", "context_window":999999},
+                {"id":"qwen3:8b", "effort_levels":["max"], "max_model_len":65536}
+            ]
+        }"#;
+        assert_eq!(
+            parse_discovered_models(catalog).unwrap(),
+            vec![
+                DiscoveredModel {
+                    id: "qwen3:8b".into(),
+                    effort_levels: Some(vec![
+                        "low".into(),
+                        "medium".into(),
+                        "xhigh".into(),
+                        "max".into()
+                    ]),
+                    context_tokens: Some(32768),
+                },
+                DiscoveredModel {
+                    id: "openai/gpt-4.1".into(),
+                    effort_levels: Some(vec!["low".into(), "high".into()]),
+                    context_tokens: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn model_catalog_accepts_local_models_shape_and_string_ids() {
+        assert_eq!(
+            parse_discovered_models(
+                br#"{"models":["llama3.1:8b",{"name":"mistral-small","context_window":8192}]}"#
+            )
+            .unwrap(),
+            vec![
+                DiscoveredModel {
+                    id: "llama3.1:8b".into(),
+                    effort_levels: None,
+                    context_tokens: None,
+                },
+                DiscoveredModel {
+                    id: "mistral-small".into(),
+                    effort_levels: None,
+                    context_tokens: Some(8192),
+                },
+            ]
+        );
+        assert!(parse_discovered_models(br#"{"data":{}}"#).is_err());
+    }
+
+    #[tokio::test]
+    async fn model_discovery_uses_the_current_route_auth_and_models_endpoint() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 2048];
+            loop {
+                let size = stream.read(&mut buffer).unwrap();
+                request.extend_from_slice(&buffer[..size]);
+                if size == 0 || request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let body =
+                br#"{"data":[{"id":"local-model","supported_reasoning_efforts":["low","xhigh"]}]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(body).unwrap();
+            String::from_utf8(request).unwrap()
+        });
+
+        let model = Model::with_protocol(
+            &format!("http://{address}/v1"),
+            "local-model".into(),
+            "low".into(),
+            Some("test-provider-key".into()),
+            Protocol::ChatCompletions,
+        )
+        .unwrap();
+        let discovered = model.discover_models().await.unwrap();
+        let request = server.join().unwrap().to_ascii_lowercase();
+        assert!(request.starts_with("get /v1/models http/1.1\r\n"));
+        assert!(request.contains("authorization: bearer test-provider-key\r\n"));
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].id, "local-model");
+        assert_eq!(
+            discovered[0].effort_levels,
+            Some(vec!["low".to_owned(), "xhigh".to_owned()])
+        );
+    }
+
+    #[tokio::test]
+    async fn model_discovery_does_not_follow_redirects() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let target_address = target.local_addr().unwrap();
+        let source = TcpListener::bind("127.0.0.1:0").unwrap();
+        let source_address = source.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = source.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 2048];
+            loop {
+                let size = stream.read(&mut buffer).unwrap();
+                request.extend_from_slice(&buffer[..size]);
+                if size == 0 || request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_address}/models\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        });
+        let model = Model::with_protocol(
+            &format!("http://{source_address}/v1"),
+            "local-model".into(),
+            "low".into(),
+            None,
+            Protocol::ChatCompletions,
+        )
+        .unwrap();
+        let error = model.discover_models().await.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<HttpError>().map(|error| error.status),
+            Some(StatusCode::FOUND)
+        );
+        server.join().unwrap();
+        let mut accepted = match target.accept() {
+            Ok((stream, _)) => Some(stream),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => None,
+            Err(error) => panic!("redirect target accept failed: {error}"),
+        };
+        if let Some(stream) = accepted.as_mut() {
+            let mut request = String::new();
+            let _ = stream.read_to_string(&mut request);
+            assert!(request.is_empty(), "unexpected redirected request");
+        }
+        assert!(accepted.is_none(), "model discovery followed a redirect");
+        drop(TcpStream::connect(target_address).ok());
     }
 
     fn usage_turn(input: Option<u64>, output: Option<u64>) -> Turn {

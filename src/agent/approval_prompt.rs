@@ -24,6 +24,7 @@ impl ApprovalPrompt {
             "write_file" => "Allow this file to be created?",
             "read_file" => "Allow this file to be read?",
             "list_dir" => "Allow this directory to be listed?",
+            "delegate" => "Start these helpers?",
             _ => "Allow this tool call?",
         };
         let parsed = serde_json::from_str::<Value>(arguments_json)
@@ -34,6 +35,7 @@ impl ApprovalPrompt {
                 .as_str()
                 .map(display_argument)
                 .unwrap_or_else(|| format!("Arguments: {}", display_json_value(&parsed))),
+            "delegate" => delegate_detail(&parsed),
             "edit_file" | "write_file" => {
                 let target = parsed["path"]
                     .as_str()
@@ -114,26 +116,46 @@ fn change_lines(tool: &str, change: &Value) -> String {
             lines.push(format!("  + {}", display_json_value(change)));
         }
     } else if let Some(edits) = change["edits"].as_array() {
-        for edit in edits {
-            if let Some(old) = edit["old"].as_str() {
-                append_prefixed_lines(&mut lines, "-", old);
+        for (index, edit) in edits.iter().enumerate() {
+            if edits.len() > 1 {
+                lines.push(format!("  Edit {} of {}:", index + 1, edits.len()));
             }
-            if let Some(new) = edit["new"].as_str() {
-                append_prefixed_lines(&mut lines, "+", new);
-            }
+            append_replacement(&mut lines, edit);
         }
     } else {
-        if let Some(old) = change["old"].as_str() {
-            append_prefixed_lines(&mut lines, "-", old);
-        }
-        if let Some(new) = change["new"].as_str() {
-            append_prefixed_lines(&mut lines, "+", new);
-        }
+        append_replacement(&mut lines, change);
     }
     if lines.is_empty() {
         lines.push(format!("  + {}", display_json_value(change)));
     }
     lines.join("\n")
+}
+
+/// One `old` → `new` replacement as a line diff: unchanged lines are context,
+/// so a one-line change inside a copied block shows as one `-` and one `+`.
+fn append_replacement(output: &mut Vec<String>, edit: &Value) {
+    match (edit["old"].as_str(), edit["new"].as_str()) {
+        (Some(old), Some(new)) => {
+            for line in crate::tools::replacement_diff_lines(old, new) {
+                let mut characters = line.chars();
+                let marker = characters.next().unwrap_or(' ');
+                let text = characters.as_str();
+                output.push(match marker {
+                    '-' | '+' => format!("  {marker} {text}"),
+                    ' ' => format!("    {text}"),
+                    _ => format!("  {line}"),
+                });
+            }
+        }
+        (old, new) => {
+            if let Some(old) = old {
+                append_prefixed_lines(output, "-", old);
+            }
+            if let Some(new) = new {
+                append_prefixed_lines(output, "+", new);
+            }
+        }
+    }
 }
 
 fn append_prefixed_lines(output: &mut Vec<String>, sign: &str, text: &str) {
@@ -299,6 +321,59 @@ fn display_command(arguments: &[String]) -> String {
 
 /// Keep argument boundaries visible and escape controls/format characters that
 /// can redraw, reorder, or hide terminal output.
+/// One line per built-in helper: its kind, scope and the start of its brief.
+fn delegate_detail(parsed: &Value) -> String {
+    let Some(tasks) = parsed["tasks"].as_array() else {
+        return format!("Arguments: {}", display_json_value(parsed));
+    };
+    let mut lines = Vec::with_capacity(tasks.len() + 1);
+    if let Some(reason) = parsed["reason"].as_str() {
+        lines.push(format!("Reason: {}", display_text(&one_line(reason, 200))));
+    }
+    for task in tasks {
+        let kind = task["kind"].as_str().unwrap_or("?");
+        let brief = task["brief"].as_str().unwrap_or_default();
+        let scope = task["scope"]
+            .as_array()
+            .map(|paths| {
+                paths
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|scope| !scope.is_empty())
+            .map(|scope| format!(" [{}]", display_text(&one_line(&scope, 120))))
+            .unwrap_or_default();
+        lines.push(format!(
+            "{}{scope}: {}",
+            display_text(kind),
+            display_text(&one_line(brief, 200))
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Prose shown as-is unless it hides control or bidirectional characters.
+fn display_text(value: &str) -> String {
+    if value.chars().any(is_invisible) {
+        display_argument(value)
+    } else {
+        value.to_owned()
+    }
+}
+
+fn one_line(text: &str, limit: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = line.chars();
+    let kept = chars.by_ref().take(limit).collect::<String>();
+    if chars.next().is_some() {
+        format!("{kept}…")
+    } else {
+        kept
+    }
+}
+
 fn display_argument(value: &str) -> String {
     if value.chars().any(is_invisible) {
         let mut quoted = String::from("$'");
@@ -430,6 +505,45 @@ mod tests {
                 .contains("\nProposed content:\n  + API_KEY=[REDACTED]")
         );
         assert!(!write.detail.contains("do-not-show"));
+    }
+
+    #[test]
+    fn edit_cards_show_a_line_diff_with_unchanged_lines_as_context() {
+        let prompt = ApprovalPrompt::new(
+            "edit_file",
+            r#"{"path":"src/lib.rs","edits":[{"old":"struct Display {\n    width: u16,\n    height: u16,\n}","new":"struct Display {\n    width: u32,\n    height: u16,\n}"}]}"#,
+            &[],
+            Path::new("/repo"),
+        );
+        assert_eq!(
+            prompt.detail,
+            "Target: src/lib.rs\nProposed change:\n    struct Display {\n  -     width: u16,\n  +     width: u32,\n        height: u16,\n    }"
+        );
+
+        let several = ApprovalPrompt::new(
+            "edit_file",
+            r#"{"path":"a.txt","edits":[{"old":"one","new":"uno"},{"old":"two\nthree","new":"two\n3"}]}"#,
+            &[],
+            Path::new("/repo"),
+        );
+        assert!(several.detail.contains(
+            "  Edit 1 of 2:\n  - one\n  + uno\n  Edit 2 of 2:\n    two\n  - three\n  + 3"
+        ));
+
+        // The single-replacement form and a pure insertion.
+        let insertion = ApprovalPrompt::new(
+            "edit_file",
+            r#"{"path":"a.txt","old":"fn a() {}\n","new":"fn a() {}\nfn b() {}\n"}"#,
+            &[],
+            Path::new("/repo"),
+        );
+        assert!(
+            insertion
+                .detail
+                .ends_with("Proposed change:\n    fn a() {}\n  + fn b() {}"),
+            "{}",
+            insertion.detail
+        );
     }
 
     #[test]

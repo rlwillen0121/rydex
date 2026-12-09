@@ -16,13 +16,18 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "read_file",
     "glob",
     "grep",
+    "git_changes",
     "knowledge_search",
     "knowledge_recall",
 ];
+/// Search tools read many files under `path`, which defaults to the root.
+const SEARCH_TOOLS: &[&str] = &["glob", "grep", "git_changes"];
 const WRITE_TOOLS: &[&str] = &["edit_file", "write_file", "edit", "write", "apply_patch"];
 const SHELL_TOOLS: &[&str] = &["run_check", "run_command", "bash", "shell", "run", "exec"];
 const PASSIVE_PLAN_TOOLS: &[&str] = &["update_plan", "mark_blocked"];
-const PASSIVE_READ_TOOLS: &[&str] = &["read_team_messages"];
+/// Collecting a helper's result or reading the lead's own mailbox changes
+/// nothing, so these never need a human click in any mode.
+const PASSIVE_READ_TOOLS: &[&str] = &["read_team_messages", "wait_report"];
 
 /// Permission mode names accepted by the CLI.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
@@ -330,12 +335,17 @@ impl Permissions {
             .canonicalize()
             .unwrap_or_else(|_| workspace.to_path_buf());
         if is_path_tool(tool) {
-            let Some(raw) = arguments.get("path").and_then(Value::as_str) else {
-                return Decision::Deny;
+            let raw = match arguments.get("path") {
+                None | Some(Value::Null) if is_tool(tool, SEARCH_TOOLS) => ".",
+                Some(Value::String(raw)) => raw.as_str(),
+                _ => return Decision::Deny,
             };
             let Some((target, absolute)) = self.action_path(raw, &workspace) else {
                 return Decision::Deny;
             };
+            if is_tool(tool, SEARCH_TOOLS) && self.search_overlaps_deny(tool, &target, &absolute) {
+                return Decision::Deny;
+            }
             return self.evaluate_target(tool, &target, Some((&workspace, Some(&absolute))));
         }
         let target = if is_tool(tool, SHELL_TOOLS) {
@@ -378,6 +388,37 @@ impl Permissions {
             .folders
             .iter()
             .any(|folder| path_in_registered_folder(&absolute, folder, Some(&workspace)))
+    }
+
+    /// A search reads everything below its path, so a deny rule for the same
+    /// content anywhere inside (or above) that scope blocks the whole search:
+    /// `grep` honors `read_file` and `grep` denies, `glob` honors `list_dir`
+    /// and `glob` denies, and `git_changes`, which shows both names and
+    /// content, honors all of them. Narrower searches that avoid the denied
+    /// path pass.
+    fn search_overlaps_deny(&self, tool: &str, target: &str, absolute: &Path) -> bool {
+        let related: &[&str] = if tool.eq_ignore_ascii_case("grep") {
+            &["grep", "read_file"]
+        } else if tool.eq_ignore_ascii_case("git_changes") {
+            &["git_changes", "read_file", "grep", "list_dir", "glob"]
+        } else {
+            &["glob", "list_dir"]
+        };
+        self.rules.iter().any(|rule| {
+            if rule.effect != Effect::Deny || !is_tool(&rule.tool, related) {
+                return false;
+            }
+            let Some(prefix) = rule.prefix.as_deref() else {
+                return true;
+            };
+            let prefix_path = Path::new(prefix);
+            if prefix_path.is_absolute() {
+                return absolute.starts_with(prefix_path) || prefix_path.starts_with(absolute);
+            }
+            target.is_empty()
+                || path_starts_with(target, prefix_path)
+                || path_starts_with(prefix, Path::new(target))
+        })
     }
 
     fn action_path(&self, raw: &str, workspace: &Path) -> Option<(String, PathBuf)> {
@@ -1416,5 +1457,131 @@ mod tests {
         let loaded = Permissions::load(&state, "proj-one").unwrap();
         assert_eq!(loaded.rules.len(), 1);
         assert_eq!(loaded.folders, vec![PathBuf::from("src")]);
+    }
+
+    #[test]
+    fn search_tools_default_to_the_root_and_honor_overlapping_read_denies() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        let open = Permissions {
+            mode: Mode::Ask,
+            ..Default::default()
+        };
+        for tool in ["grep", "glob"] {
+            for arguments in [
+                json!({"pattern":"x"}),
+                json!({"pattern":"x","path":null}),
+                json!({"pattern":"x","path":"src"}),
+            ] {
+                assert_eq!(
+                    open.evaluate_action(tool, &arguments, &workspace, &[]),
+                    Decision::Allow,
+                    "{tool} {arguments}"
+                );
+            }
+            for path in [json!("../outside"), json!(".git"), json!(7), json!("/etc")] {
+                assert_eq!(
+                    open.evaluate_action(
+                        tool,
+                        &json!({"pattern":"x","path":path}),
+                        &workspace,
+                        &[]
+                    ),
+                    Decision::Deny,
+                    "{tool} {path}"
+                );
+            }
+        }
+
+        let denied = Permissions {
+            mode: Mode::Ask,
+            rules: vec![Rule::new(Effect::Deny, "read_file", Some("src/secrets.rs"))],
+            ..Default::default()
+        };
+        let grep = |path: Option<&str>| {
+            let arguments = match path {
+                Some(path) => json!({"pattern":"key","path":path}),
+                None => json!({"pattern":"key"}),
+            };
+            denied.evaluate_action("grep", &arguments, &workspace, &[])
+        };
+        assert_eq!(grep(None), Decision::Deny);
+        assert_eq!(grep(Some(".")), Decision::Deny);
+        assert_eq!(grep(Some("src")), Decision::Deny);
+        assert_eq!(grep(Some("src/secrets.rs")), Decision::Deny);
+        assert_eq!(grep(Some("tests")), Decision::Allow);
+        assert_eq!(grep(Some("src/main.rs")), Decision::Allow);
+        // Listing names is not reading content.
+        assert_eq!(
+            denied.evaluate_action("glob", &json!({"pattern":"*.rs"}), &workspace, &[]),
+            Decision::Allow
+        );
+
+        let absolute = Permissions {
+            mode: Mode::Ask,
+            rules: vec![Rule::new(
+                Effect::Deny,
+                "list_dir",
+                Some(workspace.join("private").to_str().unwrap()),
+            )],
+            ..Default::default()
+        };
+        assert_eq!(
+            absolute.evaluate_action("glob", &json!({"pattern":"*"}), &workspace, &[]),
+            Decision::Deny
+        );
+        assert_eq!(
+            absolute.evaluate_action(
+                "glob",
+                &json!({"pattern":"*","path":"src"}),
+                &workspace,
+                &[]
+            ),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn git_changes_is_a_read_tool_that_honors_overlapping_read_and_list_denies() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        for mode in [Mode::ReadOnly, Mode::Ask, Mode::Auto] {
+            let policy = Permissions {
+                mode,
+                ..Default::default()
+            };
+            for arguments in [json!({}), json!({"path":"."}), json!({"staged":true})] {
+                assert_eq!(
+                    policy.evaluate_action("git_changes", &arguments, &workspace, &[]),
+                    Decision::Allow,
+                    "{mode:?} {arguments}"
+                );
+            }
+            for path in ["../outside", ".git", "/etc"] {
+                assert_eq!(
+                    policy.evaluate_action("git_changes", &json!({"path":path}), &workspace, &[]),
+                    Decision::Deny,
+                    "{mode:?} {path}"
+                );
+            }
+        }
+        for tool in ["read_file", "list_dir", "git_changes"] {
+            let denied = Permissions {
+                mode: Mode::Ask,
+                rules: vec![Rule::new(Effect::Deny, tool, Some("src/secrets.rs"))],
+                ..Default::default()
+            };
+            assert_eq!(
+                denied.evaluate_action("git_changes", &json!({}), &workspace, &[]),
+                Decision::Deny,
+                "{tool}"
+            );
+            assert_eq!(
+                denied.evaluate_action("git_changes", &json!({"path":"tests"}), &workspace, &[]),
+                Decision::Allow,
+                "{tool}"
+            );
+        }
     }
 }

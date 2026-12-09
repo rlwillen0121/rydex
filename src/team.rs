@@ -990,6 +990,12 @@ impl Team {
             );
             ensure!(valid_slug(&role.slug), "invalid slug {:?}", role.slug);
             ensure!(
+                !crate::workers::helpers::is_reserved(&role.slug),
+                "role slug {:?} uses the reserved {} prefix for built-in helpers",
+                role.slug,
+                crate::workers::helpers::PREFIX
+            );
+            ensure!(
                 !role.name.trim().is_empty(),
                 "role {:?} has an empty name",
                 role.slug
@@ -1332,6 +1338,47 @@ mod tests {
                 .collect::<Vec<_>>(),
             (1..=16).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn built_in_helper_slugs_are_reserved() {
+        let mut team = Team::default();
+        team.set(Role::root("lead", "Lead")).unwrap();
+        let mut helper = Role::new("builtin-explore", "Explorer");
+        helper.reports_to = Some("lead".into());
+        let error = team.set(helper).unwrap_err().to_string();
+        assert!(error.contains("reserved"), "{error}");
+    }
+
+    #[test]
+    fn test_team_agent_team_round_trips_and_authorizes_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut team = Team::default();
+        team.set(Role::root("lead", "Lead")).unwrap();
+        let mut engineer = Role::new("engineer", "Engineer");
+        engineer.reports_to = Some("lead".into());
+        engineer.instructions = "Implement the change and report progress.".into();
+        team.set(engineer).unwrap();
+        let mut reviewer = Role::new("reviewer", "Reviewer");
+        reviewer.reports_to = Some("lead".into());
+        reviewer.read_only = true;
+        team.set(reviewer).unwrap();
+        team.validate().unwrap();
+
+        save_template(dir.path(), "test-team", &team).unwrap();
+        assert_eq!(load_template(dir.path(), "test-team").unwrap(), team);
+        let project = "e".repeat(64);
+        save(dir.path(), &project, &team).unwrap();
+        assert_eq!(load(dir.path(), &project).unwrap(), team);
+
+        team.authorize_message("engineer", "lead", false).unwrap();
+        team.authorize_message("lead", "reviewer", false).unwrap();
+        assert!(
+            team.authorize_message("engineer", "reviewer", false)
+                .is_err()
+        );
+        team.authorize_message("engineer", "reviewer", true)
+            .unwrap();
     }
 
     #[test]

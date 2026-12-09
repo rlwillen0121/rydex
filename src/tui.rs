@@ -28,9 +28,10 @@ use crate::tui_view::{
     sanitize_terminal,
 };
 
-mod context_capacity;
+mod catalog;
 mod local_shell;
 mod metrics;
+pub(crate) mod model_picker;
 pub(crate) mod session_menu;
 mod sidebar;
 use session_menu::{MenuAction, SessionMenu};
@@ -42,6 +43,9 @@ struct CommandSpec {
     description: &'static str,
     aliases: &'static [&'static str],
 }
+
+/// Reasoning levels accepted by `/effort` even when a model does not list them.
+const KNOWN_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
@@ -107,7 +111,7 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         command: "/model",
         usage: "/model [id]",
-        description: "Show or select the model",
+        description: "Search models for the next message (F2)",
         aliases: &[],
     },
     CommandSpec {
@@ -190,8 +194,8 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         command: "/effort",
-        usage: "/effort",
-        description: "Show the active model effort",
+        usage: "/effort [level]",
+        description: "Choose reasoning effort for the next message (F3)",
         aliases: &[],
     },
     CommandSpec {
@@ -424,6 +428,7 @@ enum InfoPane {
 enum Panel {
     Team(TeamMenu),
     Sessions(SessionMenu),
+    Model(model_picker::ModelPicker),
     Info { page: InfoPane, scroll: u16 },
 }
 
@@ -492,6 +497,13 @@ impl TeamMenu {
         self.delegated = self.enabled || !self.reports.is_empty();
     }
 
+    /// Whether the lead has configured direct reports, not only built-in helpers.
+    fn has_configured_reports(&self) -> bool {
+        self.roles
+            .iter()
+            .any(|role| role.slug != self.lead && !crate::workers::helpers::is_reserved(&role.slug))
+    }
+
     fn report(&self, slug: &str) -> Option<&RunRecord> {
         self.reports
             .iter()
@@ -523,8 +535,14 @@ impl TeamMenu {
                 text: if role.slug == self.lead {
                     lead_status
                 } else {
-                    self.report(&role.slug)
-                        .map_or("configured", |run| crate::cli::label(run.status))
+                    self.report(&role.slug).map_or(
+                        if crate::workers::helpers::is_reserved(&role.slug) {
+                            "on demand"
+                        } else {
+                            "configured"
+                        },
+                        |run| crate::cli::label(run.status),
+                    )
                 },
             })
             .collect()
@@ -556,15 +574,26 @@ impl TeamMenu {
                 role.effort.as_deref().unwrap_or(effort),
             )
         };
+        let helper = crate::workers::helpers::is_reserved(&role.slug);
         let status = if lead {
             lead_status
         } else {
-            report.map_or("configured", |record| crate::cli::label(record.status))
+            report.map_or(if helper { "on demand" } else { "configured" }, |record| {
+                crate::cli::label(record.status)
+            })
         };
         let mut details = format!(
             "{} - {}\nRole    {} ({})\n\nStatus  {status}\nModel   {model}\nEffort  {effort}\nAccess  {}",
             crate::brand::NAME,
-            if lead { "team lead" } else { "team role" },
+            if lead && self.has_configured_reports() {
+                "team lead"
+            } else if lead {
+                "assistant"
+            } else if helper {
+                "built-in helper"
+            } else {
+                "team role"
+            },
             role.name,
             role.slug,
             if role.read_only {
@@ -719,10 +748,12 @@ struct Display {
     history_unavailable: bool,
     command_selection: usize,
     panel: Option<Panel>,
+    catalog: catalog::Catalog,
     drafts: BTreeMap<Option<String>, (String, usize)>,
     launcher_scope: Option<std::path::PathBuf>,
     mode: DisplayMode,
     metrics: Option<crate::model::TurnMetrics>,
+    running_route: Option<(String, String)>,
 }
 
 fn byte_offset_at_column(text: &str, start: usize, end: usize, column: usize) -> usize {
@@ -776,10 +807,14 @@ impl Display {
             history_unavailable: false,
             command_selection: 0,
             panel: None,
+            catalog: catalog::Catalog::default(),
             drafts: BTreeMap::new(),
             launcher_scope: None,
             mode: DisplayMode::Color,
             metrics: None,
+            running_route: previous
+                .filter(|r| r.status == RunStatus::Running)
+                .map(|r| (r.model.clone(), r.effort.clone())),
         };
         if let Some(run) = previous {
             display.push("you", run.prompt.clone());
@@ -884,6 +919,133 @@ impl Display {
         arg_count >= required && !confirm_prefix
     }
 
+    fn route_queued(&self, options: &Options) -> bool {
+        self.running_route
+            .as_ref()
+            .is_some_and(|(model, effort)| model != &options.model || effort != &options.effort)
+    }
+
+    fn open_model_picker(
+        &mut self,
+        app: &App,
+        options: &Options,
+        focus: model_picker::PickerFocus,
+    ) {
+        let _ = app;
+        let connection = options.connection_id.clone().or_else(|| {
+            reqwest::Url::parse(&options.base_url)
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_owned))
+        });
+        self.catalog.select(options, true);
+        let mut picker = model_picker::ModelPicker::open(
+            &options.model,
+            &options.effort,
+            options.protocol,
+            connection,
+            focus,
+        );
+        picker.set_catalog(&self.catalog.models, self.catalog.state());
+        self.panel = Some(Panel::Model(picker));
+    }
+
+    fn refresh_picker(&mut self) {
+        if let Some(Panel::Model(picker)) = &mut self.panel {
+            picker.set_catalog(&self.catalog.models, self.catalog.state());
+        }
+    }
+
+    /// Apply a model/effort choice to the next message and say exactly when it
+    /// takes effect. The draft in the composer is never touched.
+    fn apply_route(
+        &mut self,
+        app: &App,
+        options: &mut Options,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<()> {
+        let before = (options.model.clone(), options.effort.clone());
+        // A typed level must be one this model offers or a known level; a
+        // typo such as `hihg` must not be saved and sent to the provider.
+        let target_model = model.map_or(options.model.as_str(), str::trim);
+        let offered = self.offered_efforts(options, target_model);
+        let mut caveat = None;
+        if let Some(level) = effort.map(|e| e.trim().to_ascii_lowercase()) {
+            if !offered.contains(&level) {
+                ensure!(
+                    KNOWN_EFFORTS.contains(&level.as_str()),
+                    "Unknown effort “{}”. Choose one of: {}.",
+                    sanitize_terminal(&level),
+                    offered.join(", ")
+                );
+                caveat = Some(format!(
+                    "{level} is not listed for {target_model}; the provider may reject it."
+                ));
+            }
+        } else if model.is_some() && !offered.contains(&options.effort) {
+            caveat = Some(format!(
+                "{} effort is not listed for {target_model} (offers {}). Use F3 to change it.",
+                options.effort,
+                offered.join(", ")
+            ));
+        }
+        let selection = app.select_route(options, model, effort)?;
+        let after = (selection.model.clone(), selection.effort.clone());
+        if before.0 != options.model && self.running_route.is_none() {
+            // Metrics belong to the model that produced them; a running reply
+            // keeps reporting its own until it finishes.
+            self.metrics = None;
+        }
+        let route = format!("{} · {} effort", selection.model, selection.effort);
+        let mut text = match &self.running_route {
+            _ if before == after => format!("Already using {route}."),
+            Some(running) if *running == after => {
+                format!("Back to {route}; nothing changes after the current reply.")
+            }
+            Some((model, effort)) => {
+                format!("Next message: {route}. The current reply finishes on {model} · {effort}.")
+            }
+            None => format!("Next message: {route}."),
+        };
+        if before != after && selection.saved_to_session.is_some() {
+            text.push_str(" Saved for this session.");
+        }
+        if let Some(caveat) = caveat {
+            text.push(' ');
+            text.push_str(&caveat);
+        }
+        self.note_route(text);
+        Ok(())
+    }
+
+    /// Effort levels the catalog advertises for `model`, else the protocol's
+    /// defaults. The active effort is always offered for the active model.
+    fn offered_efforts(&self, options: &Options, model: &str) -> Vec<String> {
+        let mut offered = self
+            .catalog
+            .entry(options, model)
+            .and_then(|entry| entry.effort_levels.clone())
+            .unwrap_or_else(|| {
+                model_picker::default_efforts(options.protocol)
+                    .iter()
+                    .map(|level| (*level).to_owned())
+                    .collect()
+            });
+        if model == options.model && !offered.contains(&options.effort) {
+            offered.push(options.effort.clone());
+        }
+        offered
+    }
+
+    /// Show a route confirmation at the end of the conversation, replacing an
+    /// immediately preceding one so repeated changes don't pile up.
+    fn note_route(&mut self, text: String) {
+        match self.rows.last_mut() {
+            Some((label, current)) if label == "model" => *current = text,
+            _ => self.push("model", text),
+        }
+    }
+
     fn open_team(&mut self, app: &App, options: &Options) {
         match TeamMenu::open(app, options, self.active_run_id.as_deref()) {
             Ok(menu) => self.panel = Some(Panel::Team(menu)),
@@ -923,6 +1085,20 @@ impl Display {
         options: &mut Options,
         history: &mut Vec<Value>,
     ) {
+        if let Some(Panel::Model(picker)) = &mut self.panel {
+            match picker.key(key) {
+                model_picker::PickerAction::Stay => {}
+                model_picker::PickerAction::Close => self.panel = None,
+                model_picker::PickerAction::Apply { model, effort } => {
+                    self.panel = None;
+                    if let Err(error) = self.apply_route(app, options, Some(&model), Some(&effort))
+                    {
+                        self.push("model", format!("{error:#}"));
+                    }
+                }
+            }
+            return;
+        }
         let action = match &mut self.panel {
             Some(Panel::Sessions(menu)) => menu.key(key),
             Some(Panel::Team(menu)) => {
@@ -946,7 +1122,7 @@ impl Display {
                 }
                 MenuAction::Stay
             }
-            None => MenuAction::Stay,
+            Some(Panel::Model(_)) | None => MenuAction::Stay,
         };
         match action {
             MenuAction::Stay => {}
@@ -1153,9 +1329,19 @@ impl Display {
             .as_ref()
             .map(|team| team.lead_slug.as_str())
             .or(options.role_slug.as_deref());
-        let tasks_changed =
-            self.sidebar
-                .refresh_from_runs(&reports, attempt, &role_definitions, lead_slug);
+        // Delegated work cannot continue once the lead attempt has ended.
+        let lead_finished = !reports.is_empty()
+            && app
+                .runs
+                .load(attempt)
+                .is_ok_and(|lead| !matches!(lead.status, RunStatus::Running | RunStatus::Paused));
+        let tasks_changed = self.sidebar.refresh_from_runs(
+            &reports,
+            attempt,
+            &role_definitions,
+            lead_slug,
+            lead_finished,
+        );
         if let Some(Panel::Team(menu)) = &mut self.panel {
             menu.refresh_from_runs(&reports, Some(attempt));
         }
@@ -1429,16 +1615,24 @@ impl Display {
             }
             Event::Tool { name, running, ok } => {
                 self.current_answer = None;
-                if !running && ok && matches!(name.as_str(), "activate_team" | "spawn_report") {
+                if !running
+                    && ok
+                    && matches!(name.as_str(), "activate_team" | "delegate" | "spawn_report")
+                {
                     self.team_monitor = true;
                 }
-                if !running && ok && name == "spawn_report" {
+                if !running && ok && matches!(name.as_str(), "delegate" | "spawn_report") {
                     self.sidebar.auto_open_for_delegation();
                 }
                 self.status = if running {
                     match name.as_str() {
                         "read_file" => "reading file".into(),
                         "list_dir" => "listing files".into(),
+                        "grep" => "searching code".into(),
+                        "glob" => "finding files".into(),
+                        "git_changes" => "reviewing changes".into(),
+                        "delegate" => "starting helpers".into(),
+                        "wait_report" => "waiting for helpers".into(),
                         "edit_file" => "editing file".into(),
                         "write_file" => "creating file".into(),
                         "run_check" => "checking project".into(),
@@ -1847,13 +2041,12 @@ pub async fn open_with_prompt(
         (!plain && !reduced_motion && previous.is_none() && display.composer.is_empty())
             .then(Instant::now);
     let mut last_startup_frame = None;
-    let mut context_window = metrics::ContextWindow::default();
     while !quit || busy {
         let show_activity = (busy || display.observing_run)
             && display.pending_approval.is_none()
             && display.pending_decision.is_none();
         tokio::select! {
-            _ = context_window.receive(), if context_window.pending() => { dirty = true; }
+            _ = display.catalog.receive(), if display.catalog.pending() => { display.refresh_picker(); dirty = true; }
 
             _ = team_watch.tick(), if display.team_monitor || display.sidebar.has_active_tasks() || display.team_menu().is_some() => {
                 dirty |= display.refresh_active_team_roles(&app, &options).unwrap_or(false);
@@ -1880,7 +2073,7 @@ pub async fn open_with_prompt(
                 }
                 last_startup_frame = startup_frame;
                 if display.metrics.as_ref().is_some_and(|m| m.context_tokens.is_some()) {
-                    context_window.select(&options);
+                    display.catalog.select(&options, false);
                 }
                 let transcript = display.rows.iter().map(|(label, text)| Entry { label, text }).collect::<Vec<_>>();
                 let session_label = display.active_session_id.as_deref()
@@ -1914,6 +2107,8 @@ pub async fn open_with_prompt(
                 } else {
                     Vec::new()
                 };
+                let helpers_on_demand = options.delegation_mode != crate::agent::DelegationMode::Single
+                    && options.team.as_ref().is_some_and(|plan| plan.helpers);
                 let team_entries = display.team_menu().map(|menu| menu.entries(&display.status));
                 let team_details = display.team_menu().map(|menu| menu.details(&options, &display.status));
                 let team = display.team_menu().zip(team_entries.as_deref()).zip(team_details.as_deref())
@@ -1923,6 +2118,7 @@ pub async fn open_with_prompt(
                         details,
                         scroll: menu.scroll,
                         delegated: menu.delegated,
+                        helpers: helpers_on_demand,
                     });
                 let configured_roles = options.team.as_ref().map_or_else(Vec::new, |plan| {
                     plan.roster
@@ -1935,12 +2131,14 @@ pub async fn open_with_prompt(
                         .collect()
                 });
                 let sidebar_tasks = display.sidebar.tasks_for_view();
+                let delegates = display.sidebar.active_counts();
                 let sidebar = display.sidebar.visible()
                     .then(|| display.sidebar.view(&sidebar_tasks));
                 let activity;
                 let panel = match &display.panel {
                     Some(Panel::Team(_)) => team.map(PanelView::Team),
                     Some(Panel::Sessions(menu)) => Some(PanelView::Sessions(menu)),
+                    Some(Panel::Model(menu)) => Some(PanelView::Model(menu)),
                     Some(Panel::Info { page, scroll }) => {
                         let content = match page {
                             InfoPane::Keys => InfoContent::Help,
@@ -1961,18 +2159,26 @@ pub async fn open_with_prompt(
                 let spinner = (show_activity && !plain && !reduced_motion).then(|| {
                     (activity_clock.elapsed().as_millis() / u128::from(ACTIVITY_FRAME_MS)) as usize
                 });
+                let queued = (busy || display.observing_run) && display.route_queued(&options);
+                let next_route = queued.then(|| {
+                    format!("{}{}{}", options.model, if plain { " | " } else { " · " }, options.effort)
+                });
+                let (shown_model, shown_effort) = match (&display.running_route, queued) {
+                    (Some((model, effort)), true) => (model.as_str(), effort.as_str()),
+                    _ => (options.model.as_str(), options.effort.as_str()),
+                };
                 terminal.draw(|frame| {
                     limit = draw(frame, &View {
                         workspace: &options.workspace, registered: options.project_scope.is_some(),
                         session: &session_label, attempt: display.active_run_number,
-                        model: &options.model, effort: &options.effort, permission_mode: options.permissions.as_ref().map_or(crate::permissions::Mode::Ask, |p| p.mode),
+                        model: shown_model, effort: shown_effort, next_route: next_route.as_deref(), permission_mode: options.permissions.as_ref().map_or(crate::permissions::Mode::Ask, |p| p.mode),
                         status: &display.status, busy, observing: display.observing_run,
                         spinner, startup_frame, elapsed_seconds,
                         prompt: &display.composer, cursor: display.cursor,
                         transcript: &transcript, approval: display.pending_approval.as_ref(), approval_choice: display.approval_choice, approval_scroll: display.approval_scroll, notice: notice.as_ref(), plan: &display.plan, commands: &commands,
                         sidebar,
-                        metrics: display.metrics.as_ref(), context_window: context_window.tokens,
-                        configured_roles: &configured_roles,
+                        metrics: display.metrics.as_ref(), context_window: display.catalog.entry(&options, shown_model).and_then(|m| m.context_tokens),
+                        configured_roles: &configured_roles, helpers: helpers_on_demand, delegates: &delegates,
                         command_palette_open: palette_open,
                         command_selection: display.command_selection, panel,
                         scroll: display.transcript_scroll(), plain,
@@ -2044,6 +2250,10 @@ pub async fn open_with_prompt(
                 };
                 match input? {
                     Input::Resize(_, _) => dirty = true,
+                    Input::Paste(text) if matches!(display.panel, Some(Panel::Model(_))) => {
+                        if let Some(Panel::Model(menu)) = &mut display.panel { menu.paste(&text); }
+                        dirty = true;
+                    }
                     Input::Paste(text) if matches!(display.panel, Some(Panel::Sessions(_))) => {
                         if let Some(Panel::Sessions(menu)) = &mut display.panel {
                             menu.paste(&text);
@@ -2114,6 +2324,8 @@ pub async fn open_with_prompt(
                                 quit = true;
                                 stop(&mut cancel);
                             }
+                            KeyCode::Esc if matches!(display.panel, Some(Panel::Model(_))) =>
+                                display.handle_panel_key(key, &app, &mut options, &mut history),
                             KeyCode::Esc if display.panel.is_some() => display.panel = None,
                             KeyCode::Esc if display.sidebar.focused() => display.sidebar.leave_focus(),
                             KeyCode::Esc if command_palette_open(&display.composer, display.cursor, false) => {
@@ -2140,6 +2352,10 @@ pub async fn open_with_prompt(
                                 } else {
                                     display.open_sessions(&app, &options);
                                 }
+                            }
+                            KeyCode::F(2) | KeyCode::F(3) if approval.is_none() => {
+                                let focus = if key.code == KeyCode::F(2) { model_picker::PickerFocus::Model } else { model_picker::PickerFocus::Effort };
+                                display.open_model_picker(&app, &options, focus);
                             }
                             KeyCode::F(1) if approval.is_none() => display.show_info(InfoPane::Keys),
                             KeyCode::Char('l') if key.modifiers == KeyModifiers::CONTROL && approval.is_none() =>
@@ -2337,6 +2553,7 @@ pub async fn open_with_prompt(
                                 display.status = "working".into();
                                 display.history_unavailable = false;
                                 display.attempt_started_ms = Some(crate::run_store::now_ms());
+                                display.running_route = Some((options.model.clone(), options.effort.clone()));
                                 busy = true;
                                 let (request_stop, receive_stop) = oneshot::channel();
                                 cancel = Some(request_stop);
@@ -2470,6 +2687,7 @@ pub async fn open_with_prompt(
                         }
                         display.current_answer = None;
                         display.attempt_started_ms = None;
+                        display.running_route = None;
                         busy = false;
                         cancel = None;
                         approval = None;
@@ -2495,6 +2713,8 @@ fn busy_command(input: &str) -> bool {
         input.split_whitespace().next(),
         Some(
             "/theme"
+                | "/model"
+                | "/effort"
                 | "/sidebar"
                 | "/diff"
                 | "/approvals"
@@ -2586,12 +2806,24 @@ fn command(
                 );
             }
         }
+        "/model" | "/effort" if argument.is_empty() && display.mode == DisplayMode::Inline => {
+            let levels = model_picker::default_efforts(options.protocol).join(", ");
+            display.push(
+                "model",
+                format!(
+                    "{} · {} effort on {}\n\nChange the next message with /model <id> or /effort <level> ({levels}).",
+                    options.model,
+                    options.effort,
+                    options.connection_id.as_deref().unwrap_or(&options.base_url),
+                ),
+            );
+        }
         "/model" => {
-            if !argument.is_empty() {
-                app.use_connection(options, None, Some(argument))?;
-                display.metrics = None;
+            if argument.is_empty() {
+                display.open_model_picker(app, options, model_picker::PickerFocus::Model);
+            } else {
+                display.apply_route(app, options, Some(argument), None)?;
             }
-            display.push("model", format!("{}  {}", options.model, options.effort));
         }
         "/open" | "/resume" => {
             ensure!(
@@ -3155,13 +3387,11 @@ fn command(
             ));
         }
         "/effort" => {
-            display.push(
-                "effort",
-                format!(
-                    "{}  model:{}  protocol:{:?}",
-                    options.effort, options.model, options.protocol
-                ),
-            );
+            if argument.is_empty() {
+                display.open_model_picker(app, options, model_picker::PickerFocus::Effort);
+            } else {
+                display.apply_route(app, options, None, Some(argument))?;
+            }
         }
         "/settings" => display.push("settings", serde_json::to_string_pretty(&app.settings)?),
         "/save-project" | "/save" => {
@@ -3575,7 +3805,7 @@ fn observe_activity(app: &App, run: &RunRecord, display: &mut Display) -> Result
             row["event"] == "tool_result"
                 && matches!(
                     row["data"]["name"].as_str(),
-                    Some("activate_team" | "spawn_report")
+                    Some("activate_team" | "delegate" | "spawn_report")
                 )
                 && row["data"]["result"].is_object()
                 && crate::agent::tool_succeeded(&row["data"]["result"])
@@ -3613,7 +3843,7 @@ fn valid_mailbox_id(value: &str) -> bool {
 }
 
 fn saved_mcp_servers(app: &App, options: &Options) -> Result<Vec<crate::mcp::Server>> {
-    let scope = if let Some(team) = &options.team {
+    let scope = if let Some(team) = options.team.as_ref().filter(|team| team.registered) {
         Some(team.project_id.clone())
     } else {
         registered_project(app, options)?.map(|project| project.id)
@@ -4151,6 +4381,8 @@ mod tests {
             depth: 0,
             max_concurrent: 1,
             staffing_mode: Default::default(),
+            helpers: false,
+            registered: true,
         });
         assert!(options_for_prompt(&read_only, "test").check.is_empty());
     }
@@ -4313,6 +4545,30 @@ mod tests {
         assert!(reviewer_details.contains("Role    Reviewer (reviewer)"));
         assert!(reviewer_details.contains("Reports to  Assistant"));
         assert!(reviewer_details.contains("Instructions\nInspect the test coverage"));
+    }
+
+    #[test]
+    fn a_solo_lead_with_built_in_helpers_is_not_called_a_team_lead() {
+        let (_data, workspace, app, _run, _owner) = run_fixture(RunStatus::Completed, None);
+        let options = app.options(workspace.path().to_owned());
+        let menu = TeamMenu {
+            roles: vec![
+                crate::team::Role::new("assistant", "Assistant"),
+                crate::workers::helpers::HelperKind::Explore.role("assistant"),
+            ],
+            reports: Vec::new(),
+            lead: "assistant".into(),
+            enabled: false,
+            selected: 0,
+            scroll: 0,
+            delegated: false,
+        };
+        let details = menu.details(&options, "ready");
+        assert!(
+            details.starts_with(&format!("{} - assistant\n", crate::brand::NAME)),
+            "{details}"
+        );
+        assert!(!details.contains("team lead"), "{details}");
     }
 
     #[test]

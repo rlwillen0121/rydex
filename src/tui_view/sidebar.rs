@@ -159,7 +159,7 @@ fn content_lines(
         }) {
             lines.push(task_compact_line(
                 task,
-                &bounded_summary(task.summary, plain),
+                &bounded_summary(task.title, plain),
                 width,
                 plain,
                 sidebar.focused && sidebar.focused_task == Some(index),
@@ -196,18 +196,45 @@ fn content_lines(
         for (index, task) in sidebar.tasks.iter().enumerate() {
             let focused = sidebar.focused && sidebar.focused_task == Some(index);
             lines.push(task_heading(task, width, plain, focused));
-            let summary = bounded_summary(task.summary, plain);
-            if !summary.is_empty() {
-                let depth = task.depth.clamp(1, 4);
-                let indent = "  ".repeat(depth + 1);
+            let indent = "  ".repeat(task.depth.clamp(1, 4) + 1);
+            // The selected task shows its whole brief; others a short title.
+            let title = if focused {
+                full_text(task.brief)
+            } else {
+                bounded_summary(task.title, plain)
+            };
+            if !title.is_empty() {
                 lines.extend(wrapped_lines(
-                    &summary,
+                    &title,
                     width,
                     &indent,
                     &indent,
                     foreground(MUTED, plain),
                     foreground(TEXT, plain),
                 ));
+            }
+            let outcome = bounded_summary(task.outcome, plain);
+            if outcome.is_empty() {
+                continue;
+            }
+            if focused {
+                lines.extend(wrapped_lines(
+                    &outcome,
+                    width,
+                    &indent,
+                    &indent,
+                    foreground(MUTED, plain),
+                    foreground(status_color(task.status), plain),
+                ));
+            } else {
+                let room = width.saturating_sub(Line::from(indent.as_str()).width());
+                lines.push(Line::from(vec![
+                    Span::styled(indent.clone(), foreground(MUTED, plain)),
+                    Span::styled(
+                        super::fit_label(&outcome, room, plain),
+                        foreground(MUTED, plain),
+                    ),
+                ]));
             }
         }
         lines.push(Line::default());
@@ -506,6 +533,13 @@ impl SidebarTaskStatus {
     }
 }
 
+fn full_text(text: &str) -> String {
+    sanitize_terminal(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn bounded_summary(text: &str, plain: bool) -> String {
     let clean = sanitize_terminal(text);
     let one_line = clean.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -633,7 +667,9 @@ mod tests {
 
         let tasks = [SidebarTask {
             role: "Reviewer",
-            summary: "Review the generated artifacts and report blockers",
+            title: "Review the generated artifacts and report blockers",
+            outcome: "",
+            brief: "",
             status: SidebarTaskStatus::Blocked,
             depth: 1,
         }];
@@ -655,7 +691,9 @@ mod tests {
     fn task_and_plan_summaries_wrap_with_aligned_continuations() {
         let tasks = [SidebarTask {
             role: "Builder",
-            summary: "Reproduce the issue and implement the narrow UI correction while preserving unrelated terminal state",
+            title: "Reproduce the issue",
+            outcome: "",
+            brief: "Reproduce the issue and implement the narrow UI correction while preserving unrelated terminal state",
             status: SidebarTaskStatus::Active,
             depth: 2,
         }];
@@ -688,5 +726,55 @@ mod tests {
             leading_spaces(first_summary),
             leading_spaces(continued_summary)
         );
+    }
+
+    #[test]
+    fn helper_rows_show_distinct_titles_outcomes_and_the_selected_brief() {
+        let tasks = [
+            SidebarTask {
+                role: "Explore",
+                title: "Find every place permission modes are checked",
+                outcome: "",
+                brief: "Survey the workspace. Goal: find every place permission modes are checked and cite file:line.",
+                status: SidebarTaskStatus::Active,
+                depth: 1,
+            },
+            SidebarTask {
+                role: "Explore",
+                title: "List all TUI keyboard shortcuts",
+                outcome: "",
+                brief: "Survey the workspace. Goal: list all TUI keyboard shortcuts.",
+                status: SidebarTaskStatus::Active,
+                depth: 1,
+            },
+            SidebarTask {
+                role: "Review",
+                title: "[src/budget.rs] Review the settle change",
+                outcome: "model turn ended with \"length\"",
+                brief: "Review the settle change.",
+                status: SidebarTaskStatus::Failed,
+                depth: 1,
+            },
+        ];
+        let mut sidebar = SidebarView {
+            active_role: None,
+            tasks: &tasks,
+            focused: false,
+            focused_task: None,
+            focused_plan_step: None,
+            scroll: 0,
+        };
+        let text = rendered(Rect::new(0, 0, 36, 18), &sidebar, &[], false);
+        assert!(text.contains("Find every place"), "{text}");
+        assert!(text.contains("List all TUI keyboard"), "{text}");
+        assert!(text.contains("[src/budget.rs] Review"), "{text}");
+        assert!(text.contains("model turn ended"), "{text}");
+        assert!(!text.contains("Survey the workspace"), "{text}");
+
+        sidebar.focused = true;
+        sidebar.focused_task = Some(1);
+        let text = rendered(Rect::new(0, 0, 36, 18), &sidebar, &[], false);
+        assert!(text.contains("Survey the workspace. Goal:"), "{text}");
+        assert!(text.contains("list all TUI keyboard"), "{text}");
     }
 }

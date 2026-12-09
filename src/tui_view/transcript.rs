@@ -684,6 +684,11 @@ fn tool_label(name: &str) -> String {
         "write_file" => "File write",
         "edit_file" => "File edit",
         "list_dir" => "Directory listing",
+        "grep" => "Code search",
+        "glob" => "File search",
+        "git_changes" => "Change review",
+        "delegate" => "Helpers",
+        "wait_report" => "Helper report",
         "update_plan" => "Plan update",
         _ => return name.replace('_', " "),
     }
@@ -708,9 +713,12 @@ fn is_short_plain_prompt(text: &str) -> bool {
 }
 
 fn action_summary_line(actions: &[(String, usize)], plain: bool) -> Line<'static> {
-    let explored = actions
-        .iter()
-        .all(|(name, _)| matches!(name.as_str(), "read_file" | "list_dir"));
+    let explored = actions.iter().all(|(name, _)| {
+        matches!(
+            name.as_str(),
+            "read_file" | "list_dir" | "grep" | "glob" | "git_changes"
+        )
+    });
     let details = actions
         .iter()
         .map(|(name, count)| action_phrase(name, *count))
@@ -729,6 +737,11 @@ fn action_phrase(name: &str, count: usize) -> String {
     let (singular, plural) = match name {
         "read_file" => ("file read", "file reads"),
         "list_dir" => ("directory listing", "directory listings"),
+        "grep" => ("code search", "code searches"),
+        "glob" => ("file search", "file searches"),
+        "git_changes" => ("change review", "change reviews"),
+        "delegate" => ("helper launch", "helper launches"),
+        "wait_report" => ("helper report", "helper reports"),
         "run_check" => ("project check", "project checks"),
         "update_plan" => ("plan update", "plan updates"),
         "knowledge_search" => ("knowledge search", "knowledge searches"),

@@ -10,16 +10,25 @@ use crate::app::App;
 use crate::run_store::{Outcome, RunRecord, RunStatus};
 use crate::team::Role;
 use crate::tui_view::{SidebarTask, SidebarTaskStatus, SidebarView};
+use crate::workers::helpers::HelperKind;
 use serde_json::Value;
 
-const SUMMARY_CHARS: usize = 112;
+const TITLE_CHARS: usize = 96;
+const OUTCOME_CHARS: usize = 112;
+const BRIEF_CHARS: usize = 2_000;
+const SCOPE_CHARS: usize = 48;
 const ROLE_CHARS: usize = 32;
 const REFRESH_INTERVAL: Duration = Duration::from_millis(750);
+/// Separator the `delegate` tool uses to append a helper's scope paths to its brief.
+const SCOPE_MARKER: &str = "\n\nScope (workspace paths to focus on): ";
 
 struct Task {
+    id: String,
     role_slug: String,
     role: String,
-    summary: String,
+    title: String,
+    outcome: String,
+    brief: String,
     status: SidebarTaskStatus,
     depth: usize,
     updated_ms: u64,
@@ -137,56 +146,68 @@ impl SidebarState {
         self.refreshed_at = None;
     }
 
+    /// Rebuild the task list from the attempt's delegated runs.
+    ///
+    /// `lead_finished` marks the lead attempt as over: work it left running or
+    /// paused can no longer continue, so it reads as interrupted or stopped
+    /// instead of active.
     pub(super) fn refresh_from_runs(
         &mut self,
         runs: &[RunRecord],
         attempt: &str,
         roles: &[Role],
         lead_slug: Option<&str>,
+        lead_finished: bool,
     ) -> bool {
         let selected_identity = self.focused_task.and_then(|index| {
             self.tasks
                 .get(index)
-                .map(|task| (task.role_slug.clone(), task.summary.clone()))
+                .map(|task| (task.id.clone(), task.role_slug.clone()))
         });
         let mut matching = runs
             .iter()
             .filter(|run| run.team_run_id.as_deref() == Some(attempt))
             .collect::<Vec<_>>();
         matching.sort_by(|left, right| {
-            let left_active = left.status == RunStatus::Running;
-            let right_active = right.status == RunStatus::Running;
+            let left_active = task_status(left, lead_finished) == SidebarTaskStatus::Active;
+            let right_active = task_status(right, lead_finished) == SidebarTaskStatus::Active;
             right_active
                 .cmp(&left_active)
                 .then_with(|| right.updated_ms.cmp(&left.updated_ms))
                 .then_with(|| right.created_ms.cmp(&left.created_ms))
         });
+        let briefs = matching
+            .iter()
+            .map(|run| split_brief(&run.prompt).0)
+            .collect::<Vec<_>>();
 
         let next = matching
-            .into_iter()
-            .map(|run| {
+            .iter()
+            .enumerate()
+            .map(|(index, run)| {
                 let role_slug = run.role.as_deref().unwrap_or("worker");
-                let configured_role = roles.iter().find(|role| role.slug == role_slug);
-                let role = configured_role.map_or(role_slug, |role| role.name.as_str());
-                let summary = match run.status {
-                    RunStatus::Running => Some(run.prompt.as_str()),
-                    RunStatus::Completed => run.answer.as_deref().or(Some(run.prompt.as_str())),
-                    RunStatus::Failed
-                    | RunStatus::Paused
-                    | RunStatus::Stopped
-                    | RunStatus::Interrupted => run
-                        .error
-                        .as_deref()
-                        .or(run.answer.as_deref())
-                        .or(Some(run.prompt.as_str())),
-                }
-                .unwrap_or_default();
-
+                let role = roles
+                    .iter()
+                    .find(|role| role.slug == role_slug)
+                    .map(|role| role.name.as_str())
+                    .or_else(|| HelperKind::from_slug(role_slug).map(HelperKind::name))
+                    .unwrap_or(role_slug);
+                let (brief, scope) = split_brief(&run.prompt);
+                let siblings = briefs
+                    .iter()
+                    .enumerate()
+                    .filter(|(other, _)| *other != index)
+                    .map(|(_, brief)| *brief)
+                    .collect::<Vec<_>>();
+                let status = task_status(run, lead_finished);
                 Task {
+                    id: run.id.clone(),
                     role_slug: role_slug.to_owned(),
                     role: super::compact_field(role, ROLE_CHARS),
-                    summary: super::compact_field(summary, SUMMARY_CHARS),
-                    status: task_status(run),
+                    title: task_title(brief, &scope, &siblings),
+                    outcome: super::compact_field(&task_outcome(run, status), OUTCOME_CHARS),
+                    brief: bounded_brief(brief),
+                    status,
                     depth: task_depth(role_slug, roles, lead_slug),
                     updated_ms: run.updated_ms,
                 }
@@ -207,13 +228,9 @@ impl SidebarState {
         if self.focused && self.focused_plan_step.is_none() {
             self.focused_task = selected_identity
                 .as_ref()
-                .and_then(|(role_slug, summary)| {
-                    self.tasks
-                        .iter()
-                        .position(|task| task.role_slug == *role_slug && task.summary == *summary)
-                })
+                .and_then(|(id, _)| self.tasks.iter().position(|task| task.id == *id))
                 .or_else(|| {
-                    selected_identity.as_ref().and_then(|(role_slug, _)| {
+                    selected_identity.as_ref().and_then(|(_, role_slug)| {
                         self.tasks
                             .iter()
                             .position(|task| task.role_slug == *role_slug)
@@ -321,11 +338,29 @@ impl SidebarState {
             .iter()
             .map(|task| SidebarTask {
                 role: &task.role,
-                summary: &task.summary,
+                title: &task.title,
+                outcome: &task.outcome,
+                brief: &task.brief,
                 status: task.status,
                 depth: task.depth,
             })
             .collect()
+    }
+
+    /// Live delegated work grouped by role, in first-seen order, for the header.
+    pub(super) fn active_counts(&self) -> Vec<(&str, usize)> {
+        let mut counts: Vec<(&str, usize)> = Vec::new();
+        for task in self
+            .tasks
+            .iter()
+            .filter(|task| task.status == SidebarTaskStatus::Active)
+        {
+            match counts.iter_mut().find(|(role, _)| *role == task.role) {
+                Some((_, count)) => *count += 1,
+                None => counts.push((&task.role, 1)),
+            }
+        }
+        counts
     }
 
     pub(super) fn view<'a>(&'a self, tasks: &'a [SidebarTask<'a>]) -> SidebarView<'a> {
@@ -340,8 +375,10 @@ impl SidebarState {
     }
 }
 
-fn task_status(run: &RunRecord) -> SidebarTaskStatus {
+fn task_status(run: &RunRecord, lead_finished: bool) -> SidebarTaskStatus {
     match run.status {
+        RunStatus::Running if lead_finished => SidebarTaskStatus::Interrupted,
+        RunStatus::Paused if lead_finished => SidebarTaskStatus::Stopped,
         RunStatus::Running => SidebarTaskStatus::Active,
         RunStatus::Completed => SidebarTaskStatus::Done,
         RunStatus::Failed if run.outcome == Some(Outcome::Blocked) => SidebarTaskStatus::Blocked,
@@ -349,6 +386,195 @@ fn task_status(run: &RunRecord) -> SidebarTaskStatus {
         RunStatus::Paused => SidebarTaskStatus::Paused,
         RunStatus::Stopped => SidebarTaskStatus::Stopped,
         RunStatus::Interrupted => SidebarTaskStatus::Interrupted,
+    }
+}
+
+/// Split a delegated prompt into its brief and the scope paths appended by `delegate`.
+fn split_brief(prompt: &str) -> (&str, Vec<&str>) {
+    match prompt.rfind(SCOPE_MARKER) {
+        Some(index) => (
+            prompt[..index].trim(),
+            prompt[index + SCOPE_MARKER.len()..]
+                .split(", ")
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .collect(),
+        ),
+        None => (prompt.trim(), Vec::new()),
+    }
+}
+
+/// A short, distinguishing title: scope paths first, then the brief's goal.
+///
+/// Helpers started together often share boilerplate ("Survey the Rust
+/// codebase at the workspace root…"), so leading clauses and sentences that a
+/// sibling brief repeats are skipped before the first remaining sentence is
+/// used.
+fn task_title(brief: &str, scope: &[&str], siblings: &[&str]) -> String {
+    let goal = goal_sentence(brief, siblings);
+    let goal = super::compact_field(&goal, TITLE_CHARS);
+    if scope.is_empty() {
+        return goal;
+    }
+    let scope = super::compact_field(&scope.join(", "), SCOPE_CHARS);
+    if goal.is_empty() {
+        scope
+    } else {
+        format!("[{scope}] {goal}")
+    }
+}
+
+fn goal_sentence(brief: &str, siblings: &[&str]) -> String {
+    let words = brief.split_whitespace().collect::<Vec<_>>();
+    if words.is_empty() {
+        return String::new();
+    }
+    let siblings = siblings
+        .iter()
+        .map(|brief| brief.split_whitespace().collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+
+    // Drop a leading clause every word of which a sibling repeats.
+    let shared = siblings
+        .iter()
+        .map(|other| common_prefix(&words, other))
+        .max()
+        .unwrap_or_default();
+    let mut start = (1..=shared)
+        .rev()
+        .find(|&end| ends_clause(words[end - 1]))
+        .filter(|&end| end < words.len())
+        .unwrap_or(0);
+
+    // Then skip whole sentences that closely repeat a sibling's sentence.
+    for _ in 0..4 {
+        let end = sentence_end(&words, start);
+        if end >= words.len() {
+            break;
+        }
+        let length = end - start;
+        let repeated = siblings.iter().any(|other| {
+            sentence_starts(other).any(|from| {
+                let shared = common_prefix(&words[start..end], &other[from..]);
+                shared >= 3 && shared * 5 >= length * 3
+            })
+        });
+        if !repeated {
+            break;
+        }
+        start = end;
+    }
+
+    // A shared lead-in without punctuation that ends in a connector
+    // ("Survey this codebase and …") is dropped too, if a real goal follows.
+    if start == 0
+        && shared >= 3
+        && shared + 3 <= words.len()
+        && matches!(
+            words[shared - 1].to_ascii_lowercase().as_str(),
+            "and" | "to" | "then" | "that" | "so"
+        )
+    {
+        start = shared;
+    }
+
+    // "Goal: find …" reads better as "Find …".
+    if start + 1 < words.len() && is_label(words[start]) {
+        start += 1;
+    }
+    let end = sentence_end(&words, start);
+    let mut title = words[start..end].join(" ");
+    while title.ends_with(['.', ':', ';', ',']) {
+        title.pop();
+    }
+    let mut characters = title.chars();
+    match characters.next() {
+        Some(first) => first.to_uppercase().chain(characters).collect(),
+        None => String::new(),
+    }
+}
+
+fn common_prefix(left: &[&str], right: &[&str]) -> usize {
+    left.iter()
+        .zip(right)
+        .take_while(|(left, right)| left.eq_ignore_ascii_case(right))
+        .count()
+}
+
+fn ends_clause(word: &str) -> bool {
+    ends_sentence(word) || word.ends_with([',', ':', ';'])
+}
+
+fn ends_sentence(word: &str) -> bool {
+    let trimmed = word.trim_end_matches(['"', '\'', ')', ']', '`']);
+    if !trimmed.ends_with(['.', '!', '?']) {
+        return false;
+    }
+    let stem = trimmed
+        .trim_start_matches(['(', '[', '"', '\''])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    !matches!(
+        stem.as_str(),
+        "e.g" | "i.e" | "etc" | "vs" | "cf" | "approx"
+    )
+}
+
+/// One past the last word of the sentence that starts at `start`.
+fn sentence_end(words: &[&str], start: usize) -> usize {
+    words[start..]
+        .iter()
+        .position(|word| ends_sentence(word))
+        .map_or(words.len(), |offset| start + offset + 1)
+}
+
+fn sentence_starts<'a>(words: &'a [&'a str]) -> impl Iterator<Item = usize> + 'a {
+    std::iter::once(0).chain(
+        words
+            .iter()
+            .enumerate()
+            .filter(|(index, word)| ends_sentence(word) && index + 1 < words.len())
+            .map(|(index, _)| index + 1),
+    )
+}
+
+fn is_label(word: &str) -> bool {
+    word.strip_suffix(':').is_some_and(|label| {
+        (2..=12).contains(&label.len()) && label.chars().all(|ch| ch.is_ascii_alphabetic())
+    })
+}
+
+/// The result, problem, or stop reason shown under the title.
+fn task_outcome(run: &RunRecord, status: SidebarTaskStatus) -> String {
+    let error = run.error.as_deref().filter(|text| !text.trim().is_empty());
+    let answer = run.answer.as_deref().filter(|text| !text.trim().is_empty());
+    let text = match run.status {
+        RunStatus::Running if status != SidebarTaskStatus::Active => {
+            Some("The lead attempt ended before this finished")
+        }
+        RunStatus::Running => None,
+        RunStatus::Completed => answer,
+        RunStatus::Failed | RunStatus::Paused | RunStatus::Stopped | RunStatus::Interrupted => {
+            error.or(answer)
+        }
+    };
+    let text = text.unwrap_or_default();
+    // Markdown emphasis and list markers are noise in a one-line preview.
+    text.split_whitespace()
+        .filter(|word| !matches!(*word, "-" | "*" | "•"))
+        .map(|word| word.trim_matches('*'))
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn bounded_brief(brief: &str) -> String {
+    let mut chars = brief.chars();
+    let prefix = chars.by_ref().take(BRIEF_CHARS).collect::<String>();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
     }
 }
 
@@ -380,9 +606,10 @@ fn task_depth(role_slug: &str, roles: &[Role], lead_slug: Option<&str>) -> usize
 
 fn same_tasks(left: &[Task], right: &[Task]) -> bool {
     left.iter().zip(right).all(|(left, right)| {
-        left.role_slug == right.role_slug
+        left.id == right.id
             && left.role == right.role
-            && left.summary == right.summary
+            && left.title == right.title
+            && left.outcome == right.outcome
             && left.status == right.status
             && left.depth == right.depth
             && left.updated_ms == right.updated_ms
@@ -503,7 +730,7 @@ mod tests {
             run("specialist", RunStatus::Running, 10),
         ];
         let mut sidebar = SidebarState::default();
-        sidebar.refresh_from_runs(&runs, "root-run", &roles, Some("lead"));
+        sidebar.refresh_from_runs(&runs, "root-run", &roles, Some("lead"), false);
 
         let tasks = sidebar.tasks_for_view();
         assert_eq!(tasks[0].role, "Specialist");
@@ -514,7 +741,7 @@ mod tests {
         assert!(
             tasks
                 .iter()
-                .all(|task| task.summary.chars().count() <= SUMMARY_CHARS)
+                .all(|task| task.title.chars().count() <= TITLE_CHARS + 1)
         );
     }
 
@@ -529,7 +756,7 @@ mod tests {
             run("reviewer", RunStatus::Running, 10),
             run("builder", RunStatus::Completed, 20),
         ];
-        sidebar.refresh_from_runs(&first, "root-run", &roles, None);
+        sidebar.refresh_from_runs(&first, "root-run", &roles, None, false);
         sidebar.toggle_focus(0);
         sidebar.move_focus(true, 0);
         assert_eq!(sidebar.selected_role(), Some("Builder"));
@@ -538,8 +765,134 @@ mod tests {
             run("reviewer", RunStatus::Completed, 30),
             run("builder", RunStatus::Running, 40),
         ];
-        sidebar.refresh_from_runs(&reordered, "root-run", &roles, None);
+        sidebar.refresh_from_runs(&reordered, "root-run", &roles, None, false);
         assert_eq!(sidebar.selected_role(), Some("Builder"));
+    }
+
+    fn helper(id: &str, kind: &str, prompt: &str, status: RunStatus) -> RunRecord {
+        let mut run = run(kind, status, 10);
+        run.id = id.to_owned();
+        run.prompt = prompt.to_owned();
+        run
+    }
+
+    #[test]
+    fn helper_titles_skip_shared_boilerplate_and_lead_with_scope() {
+        let runs = [
+            helper(
+                "a",
+                "builtin-explore",
+                "Survey the Rust codebase at the workspace root (src/ directory, plus tests/ if relevant). Goal: find EVERY place where 'permissions modes' are checked.",
+                RunStatus::Running,
+            ),
+            helper(
+                "b",
+                "builtin-explore",
+                "Survey the Rust codebase at the workspace root (src/ directory). Goal: list ALL TUI keyboard shortcuts / keybindings. Look in src/tui.rs.",
+                RunStatus::Running,
+            ),
+            helper(
+                "c",
+                "builtin-explore",
+                "Survey the Rust codebase at the workspace root (src/ directory, plus tests/ if relevant). Goal: find EVERY place where 'model effort' (e.g. reasoning effort) is validated.",
+                RunStatus::Running,
+            ),
+            helper(
+                "d",
+                "builtin-build",
+                "In src/prices.rs, add a doc comment above `pub fn load`. Read the body first.\n\nScope (workspace paths to focus on): src/prices.rs",
+                RunStatus::Running,
+            ),
+        ];
+        let mut sidebar = SidebarState::default();
+        sidebar.refresh_from_runs(&runs, "root-run", &[], Some("assistant"), false);
+        let tasks = sidebar.tasks_for_view();
+        let titles = tasks.iter().map(|task| task.title).collect::<Vec<_>>();
+        assert!(
+            titles.contains(&"Find EVERY place where 'permissions modes' are checked"),
+            "{titles:?}"
+        );
+        assert!(
+            titles.contains(&"List ALL TUI keyboard shortcuts / keybindings"),
+            "{titles:?}"
+        );
+        assert!(
+            titles.contains(
+                &"Find EVERY place where 'model effort' (e.g. reasoning effort) is validated"
+            ),
+            "{titles:?}"
+        );
+        assert!(
+            titles.contains(
+                &"[src/prices.rs] In src/prices.rs, add a doc comment above `pub fn load`"
+            ),
+            "{titles:?}"
+        );
+        assert!(tasks.iter().any(|task| task.role == "Explore"));
+        assert!(tasks.iter().any(|task| task.role == "Build"));
+        let build = tasks.iter().find(|task| task.role == "Build").unwrap();
+        assert_eq!(
+            build.brief,
+            "In src/prices.rs, add a doc comment above `pub fn load`. Read the body first."
+        );
+        assert_eq!(sidebar.active_counts(), vec![("Explore", 3), ("Build", 1)]);
+    }
+
+    #[test]
+    fn unpunctuated_shared_lead_ins_are_dropped_from_titles() {
+        let first = "Survey this codebase and list all TUI keyboard shortcuts / keybindings.";
+        let second = "Survey this codebase and find every place where model effort is validated.";
+        assert_eq!(
+            task_title(first, &[], &[second]),
+            "List all TUI keyboard shortcuts / keybindings"
+        );
+        assert_eq!(
+            task_title(second, &[], &[first]),
+            "Find every place where model effort is validated"
+        );
+        // A lone brief keeps its full opening.
+        assert_eq!(
+            task_title(first, &[], &[]),
+            "Survey this codebase and list all TUI keyboard shortcuts / keybindings"
+        );
+    }
+
+    #[test]
+    fn shared_leading_clauses_are_dropped_from_titles() {
+        let siblings = ["In the Rust workspace at the root, list ALL TUI keyboard shortcuts."];
+        assert_eq!(
+            goal_sentence(
+                "In the Rust workspace at the root, find every place the model 'effort' value is validated. Report file:line.",
+                &siblings
+            ),
+            "Find every place the model 'effort' value is validated"
+        );
+        assert_eq!(
+            goal_sentence("Map the parser entry points.", &[]),
+            "Map the parser entry points"
+        );
+        assert_eq!(goal_sentence("   ", &[]), "");
+    }
+
+    #[test]
+    fn work_left_behind_by_a_finished_lead_is_not_active() {
+        let mut paused = run("builtin-build", RunStatus::Paused, 20);
+        paused.error = Some("run needs a question decision".into());
+        let runs = [run("builtin-explore", RunStatus::Running, 10), paused];
+        let mut sidebar = SidebarState::default();
+        sidebar.refresh_from_runs(&runs, "root-run", &[], None, false);
+        assert!(sidebar.has_active_tasks());
+
+        sidebar.refresh_from_runs(&runs, "root-run", &[], None, true);
+        assert!(!sidebar.has_active_tasks());
+        assert!(sidebar.active_counts().is_empty());
+        let tasks = sidebar.tasks_for_view();
+        let explore = tasks.iter().find(|task| task.role == "Explore").unwrap();
+        assert_eq!(explore.status, SidebarTaskStatus::Interrupted);
+        assert!(explore.outcome.contains("lead attempt ended"));
+        let build = tasks.iter().find(|task| task.role == "Build").unwrap();
+        assert_eq!(build.status, SidebarTaskStatus::Stopped);
+        assert_eq!(build.outcome, "run needs a question decision");
     }
 
     #[test]
