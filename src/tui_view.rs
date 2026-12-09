@@ -97,6 +97,7 @@ pub(crate) const BORDER: Color = Color::Indexed(240);
 pub(crate) fn accent() -> Color {
     use crate::theme::Theme;
     match Theme::current() {
+        Theme::Pink => Color::Rgb(255, 79, 184),
         Theme::Copper => Color::Rgb(239, 152, 111),
         Theme::Glacier => Color::Rgb(130, 201, 255),
         Theme::Chartreuse => Color::Rgb(194, 230, 107),
@@ -1201,7 +1202,7 @@ mod tests {
     }
 
     #[test]
-    fn rich_header_uses_the_copper_r_badge_and_plain_header_uses_wordmark_only() {
+    fn rich_header_uses_the_accent_r_badge_and_plain_header_uses_wordmark_only() {
         let view = sample(false);
         assert_eq!(header_brand_width(false), 10);
         assert_eq!(header_brand_width(true), crate::brand::NAME.len());

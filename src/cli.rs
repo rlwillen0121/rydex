@@ -46,7 +46,7 @@ struct Cli {
         global = true,
         value_enum,
         env = "RYDEX_THEME",
-        default_value = "copper"
+        default_value = crate::theme::Theme::default().name()
     )]
     theme: crate::theme::Theme,
     #[arg(long, global = true)]

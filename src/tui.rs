@@ -3115,6 +3115,8 @@ mod tests {
 
     #[test]
     fn theme_can_change_on_the_welcome_screen_without_starting_a_conversation() {
+        let previous = Theme::current();
+        assert_eq!(Theme::default(), Theme::Pink);
         let (_data, workspace, app, _run, _owner) = run_fixture(RunStatus::Completed, None);
         let mut options = app.options(workspace.path().to_owned());
         let mut history = Vec::new();
@@ -3123,6 +3125,7 @@ mod tests {
             ("glacier", Theme::Glacier),
             ("chartreuse", Theme::Chartreuse),
             ("lagoon", Theme::Lagoon),
+            ("pink", Theme::Pink),
         ] {
             let prompt = format!("/theme {name}");
             command(&app, &mut options, &prompt, &mut history, &mut display).unwrap();
@@ -3139,7 +3142,7 @@ mod tests {
             )
             .is_err()
         );
-        assert_eq!(Theme::current(), Theme::Lagoon);
+        assert_eq!(Theme::current(), Theme::Pink);
         display.mode = DisplayMode::Plain;
         command(
             &app,
@@ -3151,6 +3154,7 @@ mod tests {
         .unwrap();
         assert!(display.rows[0].1.contains("Selected copper"));
         assert!(history.is_empty());
+        previous.select();
     }
 
     #[test]

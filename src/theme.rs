@@ -5,8 +5,11 @@ use clap::ValueEnum;
 /// Accent palette used by the terminal interface.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Theme {
-    /// Warm copper accents.
+    /// Neon pink accents.
     #[default]
+    #[value(alias = "neon-pink")]
+    Pink,
+    /// Warm copper accents.
     Copper,
     /// Cool glacier accents.
     Glacier,
@@ -17,11 +20,11 @@ pub(crate) enum Theme {
 }
 
 thread_local! {
-    static CURRENT: Cell<Theme> = const { Cell::new(Theme::Copper) };
+    static CURRENT: Cell<Theme> = const { Cell::new(Theme::Pink) };
 }
 
 impl Theme {
-    /// Returns the theme selected for this thread, defaulting to copper.
+    /// Returns the theme selected for this thread.
     pub(crate) fn current() -> Self {
         CURRENT.with(Cell::get)
     }
@@ -34,6 +37,7 @@ impl Theme {
     /// Returns the CLI spelling of this theme.
     pub(crate) const fn name(self) -> &'static str {
         match self {
+            Self::Pink => "pink",
             Self::Copper => "copper",
             Self::Glacier => "glacier",
             Self::Chartreuse => "chartreuse",

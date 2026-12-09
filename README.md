@@ -46,9 +46,9 @@ In the composer, Alt+Enter or Ctrl+J inserts a new line. Multiline paste stays i
 
 ### Try an accent color
 
-![Rydex marks in Glacier blue, Chartreuse green, and Lagoon teal](assets/accents.svg)
+![Rydex accent samples: Neon Pink default, Glacier, Chartreuse, and Lagoon](assets/accents.svg)
 
-Launch with `rydex --theme lagoon`. In the same session, enter `/theme glacier`, `/theme chartreuse`, or `/theme copper` to compare. Copper is the default. To use a favorite in future terminals, add a line such as `export RYDEX_THEME=lagoon` to your shell profile.
+Neon Pink is the default. Launch with `rydex --theme pink` or enter `/theme pink` in a session. Copper remains selectable with `--theme copper` or `/theme copper`. To save a preference, add `export RYDEX_THEME=lagoon` to your shell profile.
 
 ## Work headlessly
 
