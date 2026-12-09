@@ -1,6 +1,6 @@
-# Workflow coverage
+# Rydex workflow coverage
 
-The harness covers local terminal and headless workflows with direct provider APIs. Runtime state and tool decisions live in the harness data directory. The terminal and headless runner share a single binary and the same engine.
+Rydex covers local terminal and headless workflows with direct provider APIs. Runtime state and tool decisions live in the harness data directory. The terminal and headless runner share a single binary and the same engine.
 
 | Surface | Implemented | Remaining |
 | --- | --- | --- |

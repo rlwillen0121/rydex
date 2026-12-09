@@ -1,62 +1,91 @@
-# Toolrest
+# <img src="assets/rydex.svg" width="36" height="36" alt=""> Rydex
 
-A native terminal workspace and headless runner for coding agents. One binary handles streaming, tools, session history, and project configuration. The default route is the local Qwen4 endpoint at `http://127.0.0.1:8296/v1`.
+Rydex is Ryanware’s terminal workspace for coding agents. Start a conversation in a checkout, follow the tools your agent uses, and review its work with your team. The interactive terminal and headless CLI use the same Rust binary. Rydex talks directly to model providers over HTTP.
 
-## Run it
+![Rydex welcome screen showing the workspace, model, team, and prompt](assets/welcome.png)
+
+## Try Rydex
+
+From the repository root, build and open the current checkout.
 
 ```sh
-cargo build --release --locked
-harness="$PWD/target/release/rust-agent-harness"
-
-cd /path/to/checkout
-"$harness" init . --name my-project
-"$harness" tui
+cargo run --locked --release -- tui
 ```
 
-Run the same engine headlessly, with editing and a specific test command:
+To use the command in other projects, install it from this checkout and open a session in the folder you want to work on.
 
 ```sh
-"$harness" exec --allow-edits \
+cargo install --path . --locked
+cd /path/to/your/project
+rydex
+```
+
+The welcome screen shows a copper R mark. If your shell sets `NO_COLOR`, launch with `env -u NO_COLOR rydex` to see the color theme. Press F1 to check the version of the running TUI.
+
+Rydex uses local Qwen4 at `http://127.0.0.1:8296/v1` by default. If you use a different model server, follow the provider setup below. Register a folder with `rydex init .` for project settings and a saved team.
+
+| In the terminal | Action |
+| --- | --- |
+| `/` | Browse commands |
+| `Ctrl+T` | Inspect the agent team |
+| `Ctrl+O` | Find and reopen a session |
+| `Ctrl+L` | Inspect tool activity |
+| `F1` | Show keyboard help |
+| `Esc` | Close a panel or stop active work |
+| `/quit` | Exit Rydex |
+
+In the fullscreen terminal, type `/` to open commands above the message field. Type to filter or use ↑ and ↓ to highlight a command. Enter selects it. Tab fills in the name so you can add arguments. Ctrl+O opens saved sessions by their opening prompt, even after follow-ups. Type to filter, Ctrl+U clears the filter, and Enter opens the selected conversation. Rydex keeps a separate draft for each session while the terminal is open.
+
+![Saved sessions listed by prompt title, with the status and attempt number on the right](assets/sessions.png)
+
+PgUp holds your place in a streaming conversation. PgDn moves toward the newest messages, and Ctrl+End jumps straight to the live reply.
+
+In the fullscreen terminal, type `test` by itself in a folder with `Cargo.toml` to request `cargo test`. That prompt uses the session’s permissions. An explicit `--check` command takes precedence. The conversation groups file reads and directory listings. Ctrl+L opens the individual actions, and `/plan` shows every step of the current plan.
+
+In the composer, Alt+Enter or Ctrl+J inserts a new line. Multiline paste stays in the draft until you press Enter. While work is active, Esc stops it. When approval is pending, Ctrl+Y allows it once and Ctrl+N denies it.
+
+## Work headlessly
+
+Give Rydex an editing task and a command to verify the result.
+
+```sh
+rydex exec --allow-edits \
   --check '["python3","-m","unittest","-q"]' \
   'Fix the failing test and verify the change.'
-"$harness" sessions list
-"$harness" exec --continue 'Summarize the change.'
+rydex sessions list
+rydex exec --continue 'Summarize the change.'
 ```
 
 Use `--prompt-file -` to read the task from stdin. When `exec` receives both a positional task and piped input, it includes the pipe as delimited context. `--output-format json` emits the final attempt record, and `--output-format stream-json` emits live events. Use `tui --inline` for scrollback or `tui --ax-screen-reader` for a line-oriented interface.
 
-In the fullscreen terminal, type `/` to see commands, use ↑ and ↓ to browse, and press Tab to complete the highlighted command. Ctrl+O opens saved sessions in the current workspace. Type to filter, then press Enter to open the selected conversation. Toolrest keeps a separate draft for each session while the terminal is open.
-
-Use `/team` or Ctrl+T to inspect roles and recent worker activity, Ctrl+L for recent tool activity, and F1 for keyboard help. Esc closes a panel. In the composer, Alt+Enter or Ctrl+J inserts a new line. Multiline paste stays in the draft until you press Enter. While work is active, Esc stops it. When approval is pending, Ctrl+Y allows it once and Ctrl+N denies it.
-
 Add `--portable-output` to `exec` or `resume --exec` to use portable JSON result and event envelopes. The native JSON output also records the execution outcome in `exec_outcome`.
 
-Project state defaults to `~/.local/state/rust-agent-harness`. Use `--data-dir` or `HARNESS_DATA_DIR` for a separate state directory outside the checkout. The optional test command runs with the local user's access in the workspace. Named connections accept environment variable references. To store a credential, initialize `secrets init` and use `connections set-secret --stdin`. macOS uses Keychain by default. An owner-only key file is available through `secrets init --key-file`.
+Fresh installs store state under `$XDG_STATE_HOME/rydex` (normally `~/.local/state/rydex`). If only the previous default directory exists, Rydex opens it in place so saved sessions and credentials stay accessible. Use `--data-dir` or `RYDEX_DATA_DIR` to select a separate directory outside the checkout. The optional test command runs with the local user's access in the workspace. Named connections accept environment variable references. To store a credential, initialize `secrets init` and use `connections set-secret --stdin`. macOS uses Keychain by default. An owner-only key file is available through `secrets init --key-file`.
 
 ## Configure a provider
 
-The harness sends HTTP requests directly for OpenAI-compatible Chat Completions, OpenAI Responses, and Anthropic Messages. `connections presets` lists the first-party defaults.
+For a local OpenAI-compatible server, set `RYDEX_BASE_URL` and `RYDEX_MODEL` before starting Rydex. The default route also accepts `RYDEX_API_KEY` when the endpoint requires authentication. For named connections, `rydex connections presets` lists direct Chat Completions, Responses, and Anthropic Messages options.
 
 ```sh
-"$harness" connections connect openai --preset openai \
+rydex connections connect openai --preset openai \
   --model "$OPENAI_MODEL" --key-env OPENAI_API_KEY
-"$harness" connections test openai
-"$harness" projects set --connection openai
+rydex connections test openai
+rydex projects set --connection openai
 ```
 
-`connections login` and `connections status` use the installed official Codex or Claude Code CLI for subscription account management. Direct API requests use the credential configured for the harness connection. HTTP MCP servers can authorize independently through `mcp auth`; stored credentials stay scoped to the selected registry and server URL.
+`connections login` and `connections status` use the installed official Codex or Claude Code CLI for subscription account management. Direct API requests use the credential configured for that connection. HTTP MCP servers can authorize independently through `mcp auth`. Stored credentials stay scoped to the selected registry and server URL.
 
 ## Resume or inspect a session
 
 ```sh
-"$harness" sessions list
-"$harness" sessions pause A1
-"$harness" resume A1 --now
-"$harness" sessions attempts A1
-"$harness" usage roles
+rydex sessions list
+rydex sessions pause A1
+rydex resume A1 --now
+rydex sessions attempts A1
+rydex usage roles
 ```
 
-Attempt numbers are scoped to a project. Continuations keep the session ID and save each attempt separately. `sessions stop` and `sessions pause` address a live local harness process. Use `--wait-for-reset` to retry a provider rate limit with a `Retry-After` value within the deadline. For unattended sessions, `exec --help` lists policies for handling decisions.
+Attempt numbers are scoped to a project. Continuations keep the session ID and save each attempt separately. `sessions stop` and `sessions pause` address a live Rydex process. Use `--wait-for-reset` to retry a provider rate limit with a `Retry-After` value within the deadline. For unattended sessions, `exec --help` lists policies for handling decisions.
 
 If a session pauses for a question, `sessions show A1` includes its saved decision in JSON. Answer with `sessions decide A1 answer 'Use the test fixture'`, then continue with `resume A1 --now`. Use `usage --range week show --overview` to inspect recorded spend for a time window.
 
@@ -66,9 +95,13 @@ During a registered project session, the lead can register an artifact it produc
 
 ## Work with a team
 
+Press Ctrl+T to browse the roster. Selecting a role shows its model, permissions, reporting manager, and most recent task or result.
+
+![Rydex team panel showing the roster and selected role](assets/team.png)
+
 ```sh
-"$harness" team role add Reviewer --reports-to assistant --read-only
-"$harness" exec --team default 'Ask Reviewer to inspect the tests and summarize the result.'
+rydex team role add Reviewer --reports-to assistant --read-only
+rydex exec --team default 'Ask Reviewer to inspect the tests and summarize the result.'
 ```
 
 Read-only reports share the checkout. A write-enabled role uses a managed Git worktree when the lead can edit files. Inspect branch readiness with `worktrees preflight` and the patch with `worktrees diff`. Pass `--snapshot` to `worktrees merge` to commit reviewed uncommitted changes before the fast-forward. `exec --allow-unmerged` lets a session finish with changes awaiting manual review. The estimated budget set with `--max-budget` is shared across the lead and its reports. Use `--team single` to run one agent.

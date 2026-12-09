@@ -1,13 +1,13 @@
-# Rust coding harness
+# Rydex coding harness
 
-Build the agent loop in Rust and compare it with stock Pi. A run succeeds when a trusted grader accepts the resulting patch.
+Build the agent loop in Rust and compare it with stock Pi. An attempt succeeds when a trusted grader accepts the resulting patch.
 
 ## First slice
 
 - OpenAI-compatible streaming, one agent, one workspace, and explicit model, reasoning effort, and endpoint.
 - Bounded workspace tools for listing, reading, and editing files. A user-configured argument vector enables a single verification command.
 - Record request start, first content or tool delta, stream end, tool intent, tool result, and actual response usage. Preserve tool call IDs and provider reasoning required for subsequent turns.
-- Write a versioned JSONL trace outside the workspace. Flush intent before carrying out a tool. An interrupted action is left for inspection on a fresh run.
+- Write a versioned JSONL trace outside the workspace. Flush intent before carrying out a tool. An interrupted action is left for inspection in a fresh session.
 
 Astra reviewed the plan before implementation and recommended making the first slice one independently graded patch. Session resume, compaction, and multiple workers follow that milestone. Later experiments can measure role settings and delegation receipts.
 
