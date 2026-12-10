@@ -1,3 +1,7 @@
+// Checks are confined with the macOS sandbox; other platforms build the
+// shared setup but never launch through it.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
