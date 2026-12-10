@@ -118,6 +118,8 @@ fn rail<'a>(tasks: &'a [SidebarTask<'a>], focused_task: Option<usize>) -> Option
         focused_task,
         focused_plan_step: None,
         scroll: 0,
+        elapsed_seconds: None,
+        eta_seconds: None,
     })
 }
 
@@ -340,6 +342,9 @@ fn snapshot_scenes() {
             brief: "List each function that adds a key hint to the footer, with its width guard.",
             status: SidebarTaskStatus::Active,
             depth: 1,
+            target: "",
+            seconds: None,
+            activity: "",
         },
         SidebarTask {
             role: "Explore",
@@ -348,6 +353,9 @@ fn snapshot_scenes() {
             brief: "Collect every width passed to render() in the view tests.",
             status: SidebarTaskStatus::Done,
             depth: 1,
+            target: "",
+            seconds: None,
+            activity: "",
         },
         SidebarTask {
             role: "Review",
@@ -356,6 +364,9 @@ fn snapshot_scenes() {
             brief: "Review the metrics change for overflow at 60 columns.",
             status: SidebarTaskStatus::Failed,
             depth: 1,
+            target: "",
+            seconds: None,
+            activity: "",
         },
     ];
     let delegates = [("Explore", 1)];
@@ -754,4 +765,96 @@ fn snapshot_scenes() {
     shoot("sidebar-focused-narrow", 96, 40, &view);
     view.plain = true;
     shoot("sidebar-plain", 150, 44, &view);
+
+    // A swarm: six helpers, some finished, with elapsed time and an estimate.
+    let swarm = [
+        SidebarTask {
+            role: "Explore",
+            title: "[src/workers.rs] Audit the Rust file src/workers.rs in the workspace root",
+            outcome: "",
+            brief: "Audit src/workers.rs: say what it does and name its two riskiest functions.",
+            status: SidebarTaskStatus::Active,
+            depth: 1,
+            target: "src/workers.rs",
+            seconds: Some(46),
+            activity: "reading src/workers.rs",
+        },
+        SidebarTask {
+            role: "Explore",
+            title: "[src/budget.rs] Audit the Rust file src/budget.rs in the workspace root",
+            outcome: "Tracks spend against a shared cap; riskiest: reserve and tighten",
+            brief: "Audit src/budget.rs: say what it does and name its two riskiest functions.",
+            status: SidebarTaskStatus::Done,
+            depth: 1,
+            target: "src/budget.rs",
+            seconds: Some(31),
+            activity: "",
+        },
+        SidebarTask {
+            role: "Explore",
+            title: "[src/permissions.rs] Audit the Rust file src/permissions.rs in the workspace root",
+            outcome: "",
+            brief: "Audit src/permissions.rs: say what it does and name its two riskiest functions.",
+            status: SidebarTaskStatus::Active,
+            depth: 1,
+            target: "src/permissions.rs",
+            seconds: Some(46),
+            activity: "searching fn evaluate_",
+        },
+        SidebarTask {
+            role: "Explore",
+            title: "[src/run_store.rs] Audit the Rust file src/run_store.rs in the workspace root",
+            outcome: "Owns attempt records and owner locks; riskiest: start and read_meta",
+            brief: "Audit src/run_store.rs: say what it does and name its two riskiest functions.",
+            status: SidebarTaskStatus::Done,
+            depth: 1,
+            target: "src/run_store.rs",
+            seconds: Some(38),
+            activity: "",
+        },
+        SidebarTask {
+            role: "Explore",
+            title: "[src/agent.rs] Audit the Rust file src/agent.rs in the workspace root",
+            outcome: "",
+            brief: "Audit src/agent.rs: say what it does and name its two riskiest functions.",
+            status: SidebarTaskStatus::Active,
+            depth: 1,
+            target: "src/agent.rs",
+            seconds: Some(46),
+            activity: "reading src/agent.rs",
+        },
+        SidebarTask {
+            role: "Explore",
+            title: "[src/tools.rs] Audit the Rust file src/tools.rs in the workspace root",
+            outcome: "The provider returned 429 twice",
+            brief: "Audit src/tools.rs: say what it does and name its two riskiest functions.",
+            status: SidebarTaskStatus::Failed,
+            depth: 1,
+            target: "src/tools.rs",
+            seconds: Some(12),
+            activity: "",
+        },
+    ];
+    let swarm_rail = SidebarView {
+        active_role: Some("Explore"),
+        tasks: &swarm,
+        focused: false,
+        focused_task: None,
+        focused_plan_step: None,
+        scroll: 0,
+        elapsed_seconds: Some(46),
+        eta_seconds: Some(20),
+    };
+    let mut view = base();
+    view.transcript = &chat[..3];
+    view.busy = true;
+    view.spinner = Some(5);
+    view.elapsed_seconds = Some(46);
+    view.output_tokens = Some(2_400);
+    view.status = "waiting for helpers 3/6 · ~20s left";
+    view.swarm = true;
+    view.delegates = &[("Explore", 3)];
+    view.sidebar = Some(swarm_rail);
+    shoot("swarm-rail-wide", 150, 36, &view);
+    shoot("swarm-rail-narrow", 96, 30, &view);
 }

@@ -124,17 +124,59 @@ fn content_lines(
     let width = usize::from(width.max(1));
     let mut lines = Vec::new();
     let task_count = sidebar.tasks.len();
-    lines.push(Line::from(vec![
-        Span::styled("Agents", strong(TEXT, plain)),
-        Span::styled(
-            if task_count == 0 {
-                "  solo".to_owned()
+    let finished = sidebar
+        .tasks
+        .iter()
+        .filter(|task| task.status != SidebarTaskStatus::Active)
+        .count();
+    lines.push(agents_heading(sidebar, finished, width, plain));
+    if task_count > 0 {
+        lines.push(progress_bar(sidebar.tasks, width, plain));
+    }
+    // A short rail with helpers and no selection: one row per helper, live
+    // ones first, then the plan's current step if there is a plan.
+    if compact && task_count > 0 && !sidebar.focused {
+        let dot = if plain { " - " } else { " · " };
+        // Five rows in all: leave one for "+N more" or the plan step.
+        let rows = if plan.is_empty() && task_count <= 3 {
+            3
+        } else {
+            2
+        };
+        for task in sidebar.tasks.iter().take(rows) {
+            let detail = if task.activity.is_empty() {
+                task.outcome
             } else {
-                format!("  {task_count} delegated")
-            },
-            foreground(MUTED, plain),
-        ),
-    ]));
+                task.activity
+            };
+            let subject = match (task.target.is_empty(), detail.is_empty()) {
+                (false, false) => format!("{}{dot}{detail}", task.target),
+                (false, true) => task.target.to_owned(),
+                (true, false) => detail.to_owned(),
+                (true, true) => task.title.to_owned(),
+            };
+            let row = SidebarTask {
+                target: &bounded_summary(&subject, plain),
+                depth: 0,
+                ..*task
+            };
+            lines.push(task_heading(&row, width, plain, false));
+        }
+        if task_count > rows && plan.is_empty() {
+            lines.push(Line::styled(
+                format!("  +{} more (Ctrl+T shows all)", task_count - rows),
+                foreground(MUTED, plain),
+            ));
+        }
+        if let Some(step) = plan
+            .iter()
+            .find(|step| step.status == StepStatus::InProgress)
+            .or_else(|| plan.iter().find(|step| step.status == StepStatus::Pending))
+        {
+            lines.extend(plan_step_lines(step, width, plain, true, false));
+        }
+        return lines;
+    }
 
     // A stacked rail is short: a solo lead is already implied by "solo".
     let lead_implied = compact
@@ -152,7 +194,12 @@ fn content_lines(
         ));
     }
 
-    if let Some(role) = sidebar.active_role.filter(|role| *role != lead_role) {
+    // The task rows below already show who is working.
+    let listed = task_count > 0 && !compact;
+    if let Some(role) = sidebar
+        .active_role
+        .filter(|role| *role != lead_role && !listed)
+    {
         lines.push(active_role_line(
             role,
             width,
@@ -211,15 +258,40 @@ fn content_lines(
     if task_count > 0 {
         for (index, task) in sidebar.tasks.iter().enumerate() {
             let focused = sidebar.focused && sidebar.focused_task == Some(index);
-            lines.push(Line::default());
+            if index == 0 || focused {
+                lines.push(Line::default());
+            }
             lines.push(task_heading(task, width, plain, focused));
             let indent = "  ".repeat(task.depth.clamp(1, 4) + 1);
-            // The selected task shows its whole brief; others a short title.
-            let title = if focused {
-                full_text(task.brief)
-            } else {
-                bounded_summary(task.title, plain)
-            };
+            if !focused {
+                // One quiet row: what a live task is doing right now, or
+                // what a finished one found; its goal until either exists.
+                let goal = task
+                    .title
+                    .strip_prefix(&format!("[{}] ", task.target))
+                    .unwrap_or(task.title);
+                let (text, tone) = if !task.activity.is_empty() {
+                    (task.activity, MUTED)
+                } else if !task.outcome.is_empty() {
+                    (task.outcome, outcome_color(task.status))
+                } else {
+                    (goal, MUTED)
+                };
+                let text = bounded_summary(text, plain);
+                if !text.is_empty() {
+                    let room = width.saturating_sub(Line::from(indent.as_str()).width());
+                    lines.push(Line::from(vec![
+                        Span::styled(indent.clone(), foreground(MUTED, plain)),
+                        Span::styled(
+                            super::fit_label(&text, room, plain),
+                            foreground(tone, plain),
+                        ),
+                    ]));
+                }
+                continue;
+            }
+            // The selected task shows its whole brief.
+            let title = full_text(task.brief);
             if !title.is_empty() {
                 lines.extend(wrapped_lines(
                     &title,
@@ -255,6 +327,10 @@ fn content_lines(
             }
         }
     }
+    // An empty plan says nothing next to a list of agents.
+    if plan.is_empty() && task_count > 0 {
+        return lines;
+    }
     lines.push(Line::default());
 
     let done = plan
@@ -272,6 +348,77 @@ fn content_lines(
         ));
     }
     lines
+}
+
+/// `Agents  2/6 done · 46s · ~40s left`, dropping the tail that does not fit.
+fn agents_heading(
+    sidebar: &SidebarView<'_>,
+    finished: usize,
+    width: usize,
+    plain: bool,
+) -> Line<'static> {
+    let total = sidebar.tasks.len();
+    let dot = if plain { " - " } else { " · " };
+    let mut note = if total == 0 {
+        "solo".to_owned()
+    } else {
+        format!("{finished}/{total} done")
+    };
+    if total > 0 {
+        let extras = [
+            sidebar.elapsed_seconds.map(super::duration_label),
+            sidebar
+                .eta_seconds
+                .filter(|_| finished < total)
+                .map(super::eta_label),
+        ];
+        for extra in extras.into_iter().flatten() {
+            if "Agents  ".len() + note.chars().count() + dot.chars().count() + extra.chars().count()
+                <= width
+            {
+                note.push_str(dot);
+                note.push_str(&extra);
+            }
+        }
+    }
+    Line::from(vec![
+        Span::styled("Agents", strong(TEXT, plain)),
+        Span::styled(format!("  {note}"), foreground(MUTED, plain)),
+    ])
+}
+
+/// One cell per share of the tasks: finished ones filled, failed ones in the
+/// warning colour, live ones in the accent, the rest dim.
+fn progress_bar(tasks: &[SidebarTask<'_>], width: usize, plain: bool) -> Line<'static> {
+    let cells = width.clamp(1, 36);
+    let total = tasks.len().max(1);
+    let count = |wanted: fn(SidebarTaskStatus) -> bool| {
+        tasks.iter().filter(|task| wanted(task.status)).count()
+    };
+    let done = count(|status| status == SidebarTaskStatus::Done);
+    let live = count(|status| status == SidebarTaskStatus::Active);
+    let failed = total
+        .saturating_sub(done + live)
+        .min(tasks.len() - done - live);
+    let share = |part: usize| part * cells / total;
+    let (done_cells, failed_cells) = (share(done), share(failed));
+    let live_cells = cells - done_cells - failed_cells;
+    if plain {
+        return Line::styled(
+            format!(
+                "[{}{}{}]",
+                "#".repeat(done_cells),
+                "x".repeat(failed_cells),
+                "-".repeat(live_cells)
+            ),
+            foreground(MUTED, plain),
+        );
+    }
+    Line::from(vec![
+        Span::styled("━".repeat(done_cells), foreground(DONE, plain)),
+        Span::styled("━".repeat(failed_cells), foreground(WARNING, plain)),
+        Span::styled("━".repeat(live_cells), foreground(BORDER, plain)),
+    ])
 }
 
 fn focused_task<'view, 'data>(
@@ -348,28 +495,62 @@ fn task_heading(task: &SidebarTask<'_>, width: usize, plain: bool, focused: bool
         status_symbol(task.status, plain)
     };
     let marker_width = Line::from(marker).width();
-    let status = task.status.label();
-    let status_width = Line::from(status).width() + 2;
-    let role_width = width
+    // Right edge: how long it has run, or how it ended when not cleanly.
+    let clean = matches!(
+        task.status,
+        SidebarTaskStatus::Active | SidebarTaskStatus::Done
+    );
+    let status = match task.seconds {
+        Some(seconds) if clean => super::duration_label(seconds),
+        _ => task.status.label().to_owned(),
+    };
+    let status_width = Line::from(status.as_str()).width() + 2;
+    let room = width
         .saturating_sub(indent_width + marker_width + status_width)
         .max(1);
     let role = super::fit_label(
         &sanitize_terminal(task.role).replace('\n', " "),
-        role_width,
+        room,
         plain,
     );
+    // The scope path names the task far better than its role does.
+    let target_room = room.saturating_sub(Line::from(role.as_str()).width() + 2);
+    let target = if task.target.is_empty() || target_room < 6 {
+        String::new()
+    } else {
+        super::fit_label(
+            &sanitize_terminal(task.target).replace('\n', " "),
+            target_room,
+            plain,
+        )
+    };
+    let used = Line::from(role.as_str()).width()
+        + if target.is_empty() {
+            0
+        } else {
+            Line::from(target.as_str()).width() + 2
+        };
+    let gap = room.saturating_sub(used) + 2;
     let tone = if focused {
         accent()
     } else {
         status_color(task.status)
     };
-    let mut line = Line::from(vec![
+    let mut spans = vec![
         Span::styled(indent, foreground(MUTED, plain)),
         Span::styled(marker, strong(tone, plain)),
         Span::styled(role, strong(if focused { accent() } else { TEXT }, plain)),
-        Span::styled("  ", foreground(MUTED, plain)),
-        Span::styled(status, foreground(status_word_color(task.status), plain)),
-    ]);
+    ];
+    if !target.is_empty() {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(target, foreground(TEXT, plain)));
+    }
+    spans.push(Span::raw(" ".repeat(gap)));
+    spans.push(Span::styled(
+        status,
+        foreground(status_word_color(task.status), plain),
+    ));
+    let mut line = Line::from(spans);
     if focused && !plain {
         line.style = Style::default().bg(FOCUS_BG);
     }
@@ -715,6 +896,8 @@ mod tests {
             focused_task: None,
             focused_plan_step: None,
             scroll: 0,
+            elapsed_seconds: None,
+            eta_seconds: None,
         };
         let empty_text = rendered(Rect::new(0, 0, 36, 14), &empty, &[], false);
         assert!(empty_text.contains("Agents"));
@@ -730,6 +913,9 @@ mod tests {
             brief: "",
             status: SidebarTaskStatus::Blocked,
             depth: 1,
+            target: "",
+            seconds: None,
+            activity: "",
         }];
         let blocked = SidebarView {
             active_role: Some("Coordinator"),
@@ -738,6 +924,8 @@ mod tests {
             focused_task: None,
             focused_plan_step: None,
             scroll: 0,
+            elapsed_seconds: None,
+            eta_seconds: None,
         };
         let blocked_text = rendered(Rect::new(0, 0, 38, 16), &blocked, &[], false);
         assert!(blocked_text.contains("Reviewer"));
@@ -754,6 +942,9 @@ mod tests {
             brief: "Reproduce the issue and implement the narrow UI correction while preserving unrelated terminal state",
             status: SidebarTaskStatus::Active,
             depth: 2,
+            target: "",
+            seconds: None,
+            activity: "",
         }];
         let sidebar = SidebarView {
             active_role: Some("Lead"),
@@ -762,6 +953,8 @@ mod tests {
             focused_task: Some(0),
             focused_plan_step: None,
             scroll: 0,
+            elapsed_seconds: None,
+            eta_seconds: None,
         };
         let plan = [PlanStep {
             task: "Inspect the sidebar layout, then verify narrow and wide widths".into(),
@@ -796,6 +989,9 @@ mod tests {
                 brief: "Survey the workspace. Goal: find every place permission modes are checked and cite file:line.",
                 status: SidebarTaskStatus::Active,
                 depth: 1,
+                target: "",
+                seconds: None,
+                activity: "",
             },
             SidebarTask {
                 role: "Explore",
@@ -804,6 +1000,9 @@ mod tests {
                 brief: "Survey the workspace. Goal: list all TUI keyboard shortcuts.",
                 status: SidebarTaskStatus::Active,
                 depth: 1,
+                target: "",
+                seconds: None,
+                activity: "",
             },
             SidebarTask {
                 role: "Review",
@@ -812,6 +1011,9 @@ mod tests {
                 brief: "Review the settle change.",
                 status: SidebarTaskStatus::Failed,
                 depth: 1,
+                target: "src/budget.rs",
+                seconds: None,
+                activity: "",
             },
         ];
         let mut sidebar = SidebarView {
@@ -821,11 +1023,16 @@ mod tests {
             focused_task: None,
             focused_plan_step: None,
             scroll: 0,
+            elapsed_seconds: None,
+            eta_seconds: None,
         };
         let text = rendered(Rect::new(0, 0, 36, 18), &sidebar, &[], false);
         assert!(text.contains("Find every place"), "{text}");
         assert!(text.contains("List all TUI keyboard"), "{text}");
-        assert!(text.contains("[src/budget.rs] Review"), "{text}");
+        // The scope names the task on its heading row, not in brackets.
+        assert!(text.contains("Review  src/budget.rs"), "{text}");
+        assert!(!text.contains("[src/budget.rs]"), "{text}");
+        assert!(text.contains("Agents  1/3 done"), "{text}");
         assert!(text.contains("model turn ended"), "{text}");
         assert!(!text.contains("Survey the workspace"), "{text}");
 
@@ -882,6 +1089,8 @@ mod tests {
             focused_task: None,
             focused_plan_step: None,
             scroll: 0,
+            elapsed_seconds: None,
+            eta_seconds: None,
         }
     }
 
@@ -894,6 +1103,9 @@ mod tests {
             brief: "",
             status: SidebarTaskStatus::Failed,
             depth: 1,
+            target: "",
+            seconds: None,
+            activity: "",
         }];
         let sidebar = view(&tasks);
         let terminal = cells(Rect::new(0, 0, 40, 16), &sidebar, &[], false);
@@ -945,6 +1157,9 @@ mod tests {
             brief: "",
             status: SidebarTaskStatus::Done,
             depth: 1,
+            target: "",
+            seconds: None,
+            activity: "",
         }];
         let plan = [
             PlanStep {

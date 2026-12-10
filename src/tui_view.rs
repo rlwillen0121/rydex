@@ -51,6 +51,7 @@ pub enum SidebarTaskStatus {
     Failed,
 }
 
+#[derive(Clone, Copy)]
 pub struct SidebarTask<'a> {
     pub role: &'a str,
     /// A short distinguishing title: scope paths, then the brief's goal.
@@ -61,6 +62,30 @@ pub struct SidebarTask<'a> {
     pub brief: &'a str,
     pub status: SidebarTaskStatus,
     pub depth: usize,
+    /// The workspace paths the task is scoped to, if any.
+    pub target: &'a str,
+    /// Seconds the task has run, or ran before it ended.
+    pub seconds: Option<u64>,
+    /// What a live task is doing right now, e.g. `reading src/agent.rs`.
+    pub activity: &'a str,
+}
+
+/// `~40s left`, or `finishing` once the estimate has run out.
+pub(crate) fn eta_label(seconds: u64) -> String {
+    if seconds == 0 {
+        "finishing".to_owned()
+    } else {
+        format!("~{} left", duration_label(seconds))
+    }
+}
+
+/// `46s`, `1m 05s`, `1h 02m`.
+pub(crate) fn duration_label(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m {:02}s", seconds / 60, seconds % 60),
+        _ => format!("{}h {:02}m", seconds / 3600, seconds % 3600 / 60),
+    }
 }
 
 pub struct SidebarView<'a> {
@@ -70,6 +95,11 @@ pub struct SidebarView<'a> {
     pub focused_task: Option<usize>,
     pub focused_plan_step: Option<usize>,
     pub scroll: u16,
+    /// Seconds since the first delegated task started.
+    pub elapsed_seconds: Option<u64>,
+    /// Estimated seconds until the live tasks finish, from how long finished
+    /// ones took. `None` until there is something to base it on.
+    pub eta_seconds: Option<u64>,
 }
 
 pub enum InfoContent<'a> {
@@ -2650,6 +2680,9 @@ mod tests {
                 brief: "Find every place permission modes are checked.",
                 status: SidebarTaskStatus::Active,
                 depth: 1,
+                target: "",
+                seconds: None,
+                activity: "",
             },
             SidebarTask {
                 role: "Explore",
@@ -2658,6 +2691,9 @@ mod tests {
                 brief: "List all TUI keyboard shortcuts.",
                 status: SidebarTaskStatus::Active,
                 depth: 1,
+                target: "",
+                seconds: None,
+                activity: "",
             },
             SidebarTask {
                 role: "Review",
@@ -2666,6 +2702,9 @@ mod tests {
                 brief: "Review the settle change.",
                 status: SidebarTaskStatus::Active,
                 depth: 1,
+                target: "",
+                seconds: None,
+                activity: "",
             },
         ]
     }
@@ -2693,6 +2732,8 @@ mod tests {
             focused_task: None,
             focused_plan_step: None,
             scroll: 0,
+            elapsed_seconds: None,
+            eta_seconds: None,
         });
         let text = render(120, 20, &view);
         let header = text.lines().next().unwrap();
@@ -2752,6 +2793,8 @@ mod tests {
             focused_task: None,
             focused_plan_step: None,
             scroll: 0,
+            elapsed_seconds: None,
+            eta_seconds: None,
         });
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).expect("test backend");
         terminal
@@ -2775,13 +2818,7 @@ mod tests {
         let header = incremental.lines().next().unwrap();
         assert!(header.contains(crate::brand::NAME), "{header}");
         assert!(!header.contains("Agents"), "{header}");
-        assert!(
-            incremental
-                .lines()
-                .nth(1)
-                .unwrap()
-                .contains("Agents  3 delegated")
-        );
+        assert!(incremental.lines().nth(1).unwrap().contains("Agents  "));
         assert!(incremental.contains("Allow this tool call?"));
     }
 

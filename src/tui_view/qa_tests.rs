@@ -155,6 +155,9 @@ fn whole_view_never_panics_or_leaks_non_ascii_in_plain_mode() {
         brief: "find hints",
         status: SidebarTaskStatus::Active,
         depth: 0,
+        target: "",
+        seconds: None,
+        activity: "",
     }];
     let cards = prompts();
     for plain in [false, true] {
@@ -176,6 +179,8 @@ fn whole_view_never_panics_or_leaks_non_ascii_in_plain_mode() {
                         focused_task: None,
                         focused_plan_step: None,
                         scroll: 0,
+                        elapsed_seconds: None,
+                        eta_seconds: None,
                     });
                     view.approval = card;
                     view.approval_choice = card.map(|_| ApprovalChoice::Once);

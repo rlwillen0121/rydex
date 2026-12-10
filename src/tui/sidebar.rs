@@ -19,6 +19,8 @@ const BRIEF_CHARS: usize = 2_000;
 const SCOPE_CHARS: usize = 48;
 const ROLE_CHARS: usize = 32;
 const REFRESH_INTERVAL: Duration = Duration::from_millis(750);
+/// Finished helpers remembered for time estimates.
+const DURATION_SAMPLES: usize = 64;
 /// Separator the `delegate` tool uses to append a helper's scope paths to its brief.
 const SCOPE_MARKER: &str = "\n\nScope (workspace paths to focus on): ";
 
@@ -32,6 +34,11 @@ struct Task {
     status: SidebarTaskStatus,
     depth: usize,
     updated_ms: u64,
+    created_ms: u64,
+    /// Scope paths, shown as the task's target.
+    target: String,
+    /// What a live task is doing, read from the tail of its trace.
+    activity: String,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -54,6 +61,9 @@ pub(super) struct SidebarState {
     active_role: Option<String>,
     refreshed_attempt: Option<String>,
     refreshed_at: Option<Instant>,
+    /// How long finished helpers took this session, by role, newest last.
+    /// Estimates for live work come from here.
+    durations: Vec<(String, String, u64)>,
 }
 
 impl SidebarState {
@@ -210,6 +220,14 @@ impl SidebarState {
                     status,
                     depth: task_depth(role_slug, roles, lead_slug),
                     updated_ms: run.updated_ms,
+                    created_ms: run.created_ms,
+                    target: super::compact_field(&scope.join(", "), SCOPE_CHARS),
+                    activity: self
+                        .tasks
+                        .iter()
+                        .find(|task| task.id == run.id)
+                        .map(|task| task.activity.clone())
+                        .unwrap_or_default(),
                 }
             })
             .collect::<Vec<_>>();
@@ -218,6 +236,20 @@ impl SidebarState {
             .find(|task| task.status == SidebarTaskStatus::Active)
             .map(|task| task.role.clone());
         let changed = !same_tasks(&self.tasks, &next) || self.active_role != active_role;
+        for task in next
+            .iter()
+            .filter(|task| task.status == SidebarTaskStatus::Done)
+        {
+            if !self.durations.iter().any(|(id, _, _)| *id == task.id) {
+                self.durations.push((
+                    task.id.clone(),
+                    task.role_slug.clone(),
+                    task.updated_ms.saturating_sub(task.created_ms) / 1000,
+                ));
+            }
+        }
+        let overflow = self.durations.len().saturating_sub(DURATION_SAMPLES);
+        self.durations.drain(..overflow);
         self.tasks = next;
         self.active_role = active_role;
         self.refreshed_attempt = Some(attempt.to_owned());
@@ -333,10 +365,87 @@ impl SidebarState {
             .map(|task| task.role_slug.as_str())
     }
 
+    /// Read what each live task is doing from the tail of its trace.
+    pub(super) fn refresh_activity(&mut self, app: &App) -> bool {
+        let mut changed = false;
+        for task in &mut self.tasks {
+            let activity = if task.status == SidebarTaskStatus::Active {
+                app.runs
+                    .trace_path(&task.id)
+                    .ok()
+                    .and_then(|path| latest_activity(&path))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            changed |= activity != task.activity;
+            task.activity = activity;
+        }
+        changed
+    }
+
+    fn task_seconds(task: &Task, now_ms: u64) -> u64 {
+        let end = if task.status == SidebarTaskStatus::Active {
+            now_ms
+        } else {
+            task.updated_ms
+        };
+        end.saturating_sub(task.created_ms) / 1000
+    }
+
+    /// Seconds since the first delegated task of this attempt started; while
+    /// work is live it runs to now, afterwards to the last update.
+    fn elapsed_seconds(&self, now_ms: u64) -> Option<u64> {
+        let start = self.tasks.iter().map(|task| task.created_ms).min()?;
+        let end = if self.has_active_tasks() {
+            now_ms
+        } else {
+            self.tasks.iter().map(|task| task.updated_ms).max()?
+        };
+        Some(end.saturating_sub(start) / 1000)
+    }
+
+    /// Seconds until the live tasks should finish: each is expected to take
+    /// as long as finished helpers of its role did (any role as a fallback),
+    /// and they run in parallel, so the slowest one decides. `None` when no
+    /// helper has finished yet this session or nothing is running.
+    fn eta_seconds(&self, now_ms: u64) -> Option<u64> {
+        let typical = |role: &str| {
+            let mut samples = self
+                .durations
+                .iter()
+                .filter(|(_, slug, _)| slug == role)
+                .map(|(_, _, seconds)| *seconds)
+                .collect::<Vec<_>>();
+            if samples.is_empty() {
+                samples = self.durations.iter().map(|(_, _, s)| *s).collect();
+            }
+            samples.sort_unstable();
+            // The upper quartile: a helper still running is more often one
+            // of the slow ones than a typical one.
+            samples
+                .get(samples.len().saturating_sub(1) * 3 / 4)
+                .copied()
+        };
+        self.tasks
+            .iter()
+            .filter(|task| task.status == SidebarTaskStatus::Active)
+            .map(|task| {
+                typical(&task.role_slug)
+                    .map(|expected| expected.saturating_sub(Self::task_seconds(task, now_ms)))
+            })
+            .collect::<Option<Vec<_>>>()
+            .and_then(|remaining| remaining.into_iter().max())
+    }
+
     pub(super) fn tasks_for_view(&self) -> Vec<SidebarTask<'_>> {
+        let now_ms = crate::run_store::now_ms();
         self.tasks
             .iter()
             .map(|task| SidebarTask {
+                target: &task.target,
+                seconds: Some(Self::task_seconds(task, now_ms)),
+                activity: &task.activity,
                 role: &task.role,
                 title: &task.title,
                 outcome: &task.outcome,
@@ -371,8 +480,73 @@ impl SidebarState {
             focused: self.focused,
             focused_task: self.focused_task,
             focused_plan_step: self.focused_plan_step,
+            elapsed_seconds: self.elapsed_seconds(crate::run_store::now_ms()),
+            eta_seconds: self.eta_seconds(crate::run_store::now_ms()),
         }
     }
+
+    /// `2/6 done · ~40s left` for the status line while the lead waits.
+    pub(super) fn progress_note(&self) -> Option<String> {
+        if self.tasks.is_empty() {
+            return None;
+        }
+        let done = self
+            .tasks
+            .iter()
+            .filter(|task| task.status != SidebarTaskStatus::Active)
+            .count();
+        let mut note = format!("{done}/{}", self.tasks.len());
+        if let Some(eta) = self.eta_seconds(crate::run_store::now_ms()) {
+            note.push_str(&format!(" · {}", crate::tui_view::eta_label(eta)));
+        }
+        Some(note)
+    }
+}
+
+/// The most recent tool a helper started, as a short phrase.
+fn latest_activity(path: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    const TAIL: u64 = 16 * 1024;
+    let mut file = File::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(length.saturating_sub(TAIL)))
+        .ok()?;
+    let mut tail = Vec::new();
+    file.take(TAIL).read_to_end(&mut tail).ok()?;
+    let tail = String::from_utf8_lossy(&tail);
+    tail.lines().rev().find_map(|line| {
+        if !line.contains("\"tool_intent\"") {
+            return None;
+        }
+        let row = serde_json::from_str::<Value>(line).ok()?;
+        if row["event"] != "tool_intent" {
+            return None;
+        }
+        let name = row["data"]["name"].as_str()?;
+        let arguments = row["data"]["arguments"]
+            .as_str()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+            .unwrap_or(Value::Null);
+        let subject = ["path", "pattern", "command", "query"]
+            .iter()
+            .find_map(|key| arguments[key].as_str())
+            .unwrap_or_default();
+        let verb = match name {
+            "read_file" => "reading",
+            "list_dir" => "listing",
+            "grep" => "searching",
+            "glob" => "finding",
+            "edit_file" | "write_file" => "editing",
+            "run_check" => "running the check",
+            "bash" => "running",
+            "git_changes" => "reviewing changes",
+            other => other,
+        };
+        Some(super::compact_field(
+            format!("{verb} {subject}").trim(),
+            OUTCOME_CHARS,
+        ))
+    })
 }
 
 fn task_status(run: &RunRecord, lead_finished: bool) -> SidebarTaskStatus {
@@ -613,6 +787,7 @@ fn same_tasks(left: &[Task], right: &[Task]) -> bool {
             && left.status == right.status
             && left.depth == right.depth
             && left.updated_ms == right.updated_ms
+            && left.target == right.target
     }) && left.len() == right.len()
 }
 
@@ -674,6 +849,68 @@ mod tests {
 
     use crate::agent::StepStatus;
     use serde_json::json;
+
+    #[test]
+    fn estimates_come_from_how_long_finished_helpers_took() {
+        let now = crate::run_store::now_ms();
+        let helper = |id: &str, status: RunStatus, started_ago: u64, ran: u64| {
+            let mut record = run("builtin-explore", status, 0);
+            record.id = id.to_owned();
+            record.created_ms = now - started_ago * 1000;
+            record.updated_ms = record.created_ms + ran * 1000;
+            record
+        };
+        let mut sidebar = SidebarState::default();
+        // Nothing has finished yet: no estimate to give.
+        let mut runs = vec![
+            helper("a", RunStatus::Running, 10, 0),
+            helper("b", RunStatus::Running, 10, 0),
+        ];
+        sidebar.refresh_from_runs(&runs, "root-run", &[], None, false);
+        assert_eq!(sidebar.eta_seconds(now), None);
+        assert_eq!(sidebar.progress_note().as_deref(), Some("0/2"));
+
+        // One finished in 30s; the other, 10s in, should need about 20 more.
+        runs[0] = helper("a", RunStatus::Completed, 30, 30);
+        sidebar.refresh_from_runs(&runs, "root-run", &[], None, false);
+        assert_eq!(sidebar.eta_seconds(now), Some(20));
+        assert_eq!(sidebar.progress_note().as_deref(), Some("1/2 · ~20s left"));
+        let tasks = sidebar.tasks_for_view();
+        let view = sidebar.view(&tasks);
+        assert_eq!(view.eta_seconds, Some(20));
+        assert!(view.elapsed_seconds.is_some_and(|seconds| seconds >= 30));
+
+        // Past the estimate it says so instead of counting below zero.
+        assert_eq!(sidebar.eta_seconds(now + 60_000), Some(0));
+        assert_eq!(crate::tui_view::eta_label(0), "finishing");
+        assert_eq!(crate::tui_view::duration_label(125), "2m 05s");
+
+        // The next attempt keeps what it learned.
+        sidebar.clear_attempt();
+        let next = vec![helper("c", RunStatus::Running, 5, 0)];
+        sidebar.refresh_from_runs(&next, "root-run", &[], None, false);
+        assert_eq!(sidebar.eta_seconds(now), Some(25));
+    }
+
+    #[test]
+    fn a_helpers_latest_tool_call_becomes_its_activity() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("trace.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"data":{"arguments":"{\"path\": \"src/a.rs\"}","name":"read_file"},"event":"tool_intent"}"#,
+                "\n",
+                r#"{"data":{"name":"read_file"},"event":"tool_result"}"#,
+                "\n",
+                r#"{"data":{"arguments":"{\"pattern\": \"fn main\"}","name":"grep"},"event":"tool_intent"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(latest_activity(&path).as_deref(), Some("searching fn main"));
+        assert_eq!(latest_activity(&folder.path().join("missing")), None);
+    }
 
     fn run(role: &str, status: RunStatus, updated_ms: u64) -> RunRecord {
         let mut run = RunRecord::pending(

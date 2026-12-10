@@ -1382,6 +1382,7 @@ impl Display {
         if let Some(Panel::Team(menu)) = &mut self.panel {
             menu.refresh_from_runs(&reports, Some(attempt));
         }
+        let tasks_changed = self.sidebar.refresh_activity(app) || tasks_changed;
         Ok(roles_changed || tasks_changed)
     }
 
@@ -2314,11 +2315,17 @@ pub async fn open_with_prompt(
                     _ => (options.model.as_str(), options.effort.as_str()),
                 };
                 terminal.draw(|frame| {
+                    let waiting = display.status == "waiting for helpers";
+                    let helper_status = display
+                        .sidebar
+                        .progress_note()
+                        .filter(|_| waiting)
+                        .map(|note| format!("waiting for helpers {note}"));
                     limit = draw(frame, &View {
                         workspace: &options.workspace, registered: options.project_scope.is_some(),
                         session: &session_label, attempt: display.active_run_number,
                         model: shown_model, effort: shown_effort, next_route: next_route.as_deref(), permission_mode: options.permissions.as_ref().map_or(crate::permissions::Mode::Ask, |p| p.mode),
-                        status: &display.status, busy, observing: display.observing_run,
+                        status: helper_status.as_deref().unwrap_or(&display.status), busy, observing: display.observing_run,
                         spinner, startup_frame, mode_flare, swarm: options.swarm, swarm_cap: options.swarm_cap.filter(|_| options.swarm), elapsed_seconds, output_tokens,
                         prompt: &display.composer, cursor: display.cursor,
                         transcript: &transcript, approval: display.pending_approval.as_ref(), approval_choice: display.approval_choice, approval_scroll: display.approval_scroll, notice: notice.as_ref(), plan: &display.plan, commands: &commands,
