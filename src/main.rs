@@ -96,6 +96,7 @@ async fn main() -> Result<()> {
         .or_else(|| env_preferred("RYDEX_MODEL", "HARNESS_MODEL"))
         .ok_or_else(|| anyhow::anyhow!("provide --model or RYDEX_MODEL"))?;
     let agent = Agent::new(Options {
+        steering: None,
         workspace: args.workspace,
         base_url,
         model,

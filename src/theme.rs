@@ -17,6 +17,8 @@ pub(crate) enum Theme {
     Chartreuse,
     /// Deep lagoon accents.
     Lagoon,
+    /// Soft pale moonlight accents.
+    Lite,
 }
 
 thread_local! {
@@ -42,6 +44,7 @@ impl Theme {
             Self::Glacier => "glacier",
             Self::Chartreuse => "chartreuse",
             Self::Lagoon => "lagoon",
+            Self::Lite => "lite",
         }
     }
 }

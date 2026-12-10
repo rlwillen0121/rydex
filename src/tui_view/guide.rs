@@ -3,32 +3,34 @@
 use crate::agent::{PlanStep, StepStatus};
 use ratatui::text::{Line, Span};
 
-use super::{MUTED, TEXT, WARNING, accent, foreground, sanitize_terminal, strong};
+use super::{MUTED, TEXT, accent, foreground, sanitize_terminal, strong};
+
+/// Widest usage text that shares the aligned key column of the help panel.
+const MAX_KEY_COLUMN: usize = 26;
 
 /// Format the keyboard controls and commands registered by the TUI.
 pub(super) fn help(width: u16, plain: bool) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    append_section(
-        &mut lines,
+    let mut sections: Vec<(&str, Vec<(&str, &str)>)> = vec![(
         "Panels",
-        &[
+        vec![
             ("Ctrl+O", "Browse saved sessions"),
             ("Ctrl+T", "Open the agent team"),
             ("Ctrl+B", "Show or hide the task sidebar"),
-            ("Shift+Tab", "Focus the sidebar or return to the composer"),
+            ("F4", "Focus the sidebar or return to the composer"),
+            (
+                "Shift+Tab",
+                "Switch permission mode: Read Only, Ask, Auto, Yolo",
+            ),
             ("Ctrl+L", "Inspect recent activity"),
             ("F1", "Open keyboard help"),
             ("F2", "Choose a model for the next message"),
             ("F3", "Change reasoning effort for the next message"),
             ("Esc", "Close the panel"),
         ],
-        width,
-        plain,
-    );
-    append_section(
-        &mut lines,
+    )];
+    sections.push((
         "Edit the draft",
-        &[
+        vec![
             ("Enter", "Send a message or select a command"),
             ("!command", "Execute in your terminal"),
             ("!", "Open a shell in this checkout"),
@@ -44,13 +46,10 @@ pub(super) fn help(width: u16, plain: bool) -> Vec<Line<'static>> {
             ("Ctrl+C", "Clear the draft, or quit if it is empty"),
             ("Ctrl+D", "Quit"),
         ],
-        width,
-        plain,
-    );
-    append_section(
-        &mut lines,
+    ));
+    sections.push((
         "Transcript and panel navigation",
-        &[
+        vec![
             ("Up / Down", "Browse commands, history, or panel items"),
             (
                 "PgUp / PgDn",
@@ -58,25 +57,33 @@ pub(super) fn help(width: u16, plain: bool) -> Vec<Line<'static>> {
             ),
             ("Ctrl+End", "Jump to the latest transcript message"),
         ],
-        width,
-        plain,
-    );
-    append_section(
-        &mut lines,
+    ));
+    sections.push((
         "Live approvals",
-        &[
+        vec![
             ("Ctrl+Y", "Allow this tool call once"),
             ("1 / 2 / 3 / 4", "Choose once, session, project, or deny"),
             ("Ctrl+N", "Deny this tool call"),
             ("Esc", "Stop the active session"),
         ],
-        width,
-        plain,
-    );
+    ));
 
     let commands: Vec<_> = crate::tui::command_guide().collect();
     if !commands.is_empty() {
-        append_section(&mut lines, "Commands", &commands, width, plain);
+        sections.push(("Commands", commands));
+    }
+    // One key column for every section keeps descriptions aligned; keys too
+    // long for it stack above their description instead.
+    let key_width = sections
+        .iter()
+        .flat_map(|(_, entries)| entries.iter())
+        .map(|(usage, _)| Line::from(*usage).width())
+        .filter(|width| *width <= MAX_KEY_COLUMN)
+        .max()
+        .unwrap_or(0);
+    let mut lines = Vec::new();
+    for (title, entries) in &sections {
+        append_section(&mut lines, title, entries, key_width, width, plain);
     }
     lines
 }
@@ -85,7 +92,7 @@ pub(super) fn help(width: u16, plain: bool) -> Vec<Line<'static>> {
 pub(super) fn plan(
     steps: &[PlanStep],
     status: &str,
-    width: u16,
+    _width: u16,
     plain: bool,
 ) -> Vec<Line<'static>> {
     if steps.is_empty() {
@@ -97,40 +104,38 @@ pub(super) fn plan(
         .iter()
         .filter(|step| step.status == StepStatus::Done)
         .count();
-    let progress_tone = if done == total { accent() } else { MUTED };
+    let progress_tone = if done == total { accent() } else { TEXT };
     let mut lines = vec![Line::styled(
         format!("{done} of {total} complete"),
         strong(progress_tone, plain),
     )];
 
-    let labels: Vec<_> = steps
-        .iter()
-        .map(|step| crate::tui::plan_step_label(step, status))
-        .collect();
-    let label_width = labels.iter().map(|label| label.len()).max().unwrap_or(0);
-    let inline = usize::from(width) >= label_width + 4 + 18;
-    for (step, label) in steps.iter().zip(labels) {
-        let tone = match label {
-            "done" | "working" => accent(),
-            "unfinished" => WARNING,
-            _ => MUTED,
+    // The same glyphs as the task rail; unfinished and paused work says so.
+    for step in steps {
+        let label = crate::tui::plan_step_label(step, status);
+        let (glyph, tone) = match (label, plain) {
+            ("done", false) => ("✓ ", super::transcript::DIFF_GREEN),
+            ("done", true) => ("+ ", TEXT),
+            ("working", false) => ("◐ ", accent()),
+            ("working", true) => ("* ", TEXT),
+            ("unfinished" | "paused", false) => ("◐ ", MUTED),
+            ("unfinished" | "paused", true) => ("* ", TEXT),
+            (_, false) => ("○ ", MUTED),
+            (_, true) => ("o ", TEXT),
         };
         let task = sanitize_terminal(&step.task).replace('\n', " ");
-        if inline {
-            let badge = format!("[{label}]");
-            let badge_width = label_width + 2;
-            lines.push(Line::from(vec![
-                Span::styled(format!("{badge:<badge_width$}"), strong(tone, plain)),
-                Span::raw("  "),
-                Span::styled(task, foreground(TEXT, plain)),
-            ]));
-        } else {
-            lines.push(Line::styled(format!("[{label}]"), strong(tone, plain)));
-            lines.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(task, foreground(TEXT, plain)),
-            ]));
+        let task_tone = if label == "done" { MUTED } else { TEXT };
+        let mut spans = vec![
+            Span::styled(glyph, foreground(tone, plain)),
+            Span::styled(task, foreground(task_tone, plain)),
+        ];
+        if matches!(label, "unfinished" | "paused") {
+            spans.push(Span::styled(
+                format!(" ({label})"),
+                foreground(MUTED, plain),
+            ));
         }
+        lines.push(Line::from(spans));
     }
     lines
 }
@@ -139,34 +144,30 @@ fn append_section(
     lines: &mut Vec<Line<'static>>,
     title: &str,
     entries: &[(&str, &str)],
+    key_width: usize,
     width: u16,
     plain: bool,
 ) {
     if !lines.is_empty() {
         lines.push(Line::default());
     }
-    lines.push(Line::styled(title.to_owned(), strong(accent(), plain)));
-    let usage_width = entries
-        .iter()
-        .map(|(usage, _)| Line::from(*usage).width())
-        .max()
-        .unwrap_or(0);
-    let wide = usize::from(width) >= usage_width + 3 + 20;
+    lines.push(Line::styled(title.to_owned(), strong(TEXT, plain)));
+    let wide = usize::from(width) >= key_width + 3 + 20;
 
     for (usage, description) in entries {
         let usage = sanitize_terminal(usage);
         let description = sanitize_terminal(description).replace('\n', " ");
-        if wide {
+        if wide && Line::from(usage.as_str()).width() <= key_width {
             lines.push(Line::from(vec![
-                Span::styled(format!("{usage:<usage_width$}"), strong(accent(), plain)),
+                Span::styled(format!("{usage:<key_width$}"), strong(TEXT, plain)),
                 Span::raw("   "),
-                Span::styled(description, foreground(TEXT, plain)),
+                Span::styled(description, foreground(MUTED, plain)),
             ]));
         } else {
-            lines.push(Line::styled(usage, strong(accent(), plain)));
+            lines.push(Line::styled(usage, strong(TEXT, plain)));
             lines.push(Line::from(vec![
                 Span::raw("  "),
-                Span::styled(description, foreground(TEXT, plain)),
+                Span::styled(description, foreground(MUTED, plain)),
             ]));
         }
     }
@@ -247,7 +248,69 @@ mod tests {
         let contents = lines.join("\n");
         assert!(contents.find("first").unwrap() < contents.find("current task").unwrap());
         assert!(contents.find("current task").unwrap() < contents.find("last").unwrap());
-        assert!(contents.contains("[unfinished]"));
-        assert!(contents.contains("[pending]"));
+        assert!(contents.contains("current task (unfinished)"));
+        assert!(contents.contains("o last"));
+        assert!(contents.contains("+ first"));
+    }
+
+    #[test]
+    fn help_titles_are_not_accent_and_plan_progress_is_accent_only_when_done() {
+        let lines = help(80, false);
+        assert_eq!(lines[0].style.fg, Some(TEXT));
+        let step = |status| PlanStep {
+            task: "t".into(),
+            status,
+        };
+        let partial = plan(
+            &[step(StepStatus::Done), step(StepStatus::Pending)],
+            "",
+            80,
+            false,
+        );
+        assert_eq!(partial[0].style.fg, Some(TEXT));
+        let all = plan(&[step(StepStatus::Done)], "", 80, false);
+        assert_eq!(all[0].style.fg, Some(accent()));
+    }
+
+    #[test]
+    fn help_descriptions_share_one_column_across_sections() {
+        let lines = text(&help(120, true));
+        let columns: Vec<_> = ["Ctrl+O", "Enter  ", "Up / Down", "Ctrl+Y"]
+            .iter()
+            .map(|key| {
+                let row = lines.iter().find(|line| line.starts_with(key)).unwrap();
+                row.find("   ")
+                    .map(|at| at + row[at..].find(|c| c != ' ').unwrap())
+            })
+            .collect();
+        assert!(
+            columns.windows(2).all(|pair| pair[0] == pair[1]),
+            "{columns:?}"
+        );
+    }
+
+    #[test]
+    fn plain_help_and_plan_carry_no_colour() {
+        let step = PlanStep {
+            task: "t".into(),
+            status: StepStatus::Done,
+        };
+        for lines in [help(80, true), plan(&[step], "", 80, true)] {
+            for line in &lines {
+                assert_eq!(line.style.fg, None);
+                assert!(line.spans.iter().all(|span| span.style.fg.is_none()));
+            }
+        }
+    }
+
+    #[test]
+    fn help_key_labels_are_text_not_accent() {
+        let lines = help(120, false);
+        assert!(
+            lines
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .all(|span| span.style.fg != Some(accent()))
+        );
     }
 }

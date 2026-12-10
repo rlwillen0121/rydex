@@ -5,10 +5,22 @@ use std::collections::HashMap;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use super::{Entry, MUTED, TEXT, WARNING, accent, foreground, sanitize_terminal, strong};
+use super::{
+    Entry, MUTED, SURFACE_TEXT, TEXT, WARNING, accent, code_tone, fit_label, foreground,
+    sanitize_terminal, strong,
+};
 
-pub(super) const USER_BAND: Color = Color::Rgb(55, 58, 67);
-const USER_TEXT: Color = Color::Rgb(232, 233, 237);
+pub(super) const USER_BAND: Color = super::SURFACE;
+const USER_TEXT: Color = SURFACE_TEXT;
+
+/// How a transcript is turned into lines. `width` is the pane width when known
+/// and `pad_user` adds the composer-style blank band rows around user messages.
+#[derive(Clone, Copy)]
+pub(super) struct LineOpts {
+    pub plain: bool,
+    pub width: Option<u16>,
+    pub pad_user: bool,
+}
 
 /// Let the terminal wrap the message body in its own column. The speaker marker
 /// stays in the gutter even when the first visible row is halfway through a turn.
@@ -27,23 +39,54 @@ pub(super) fn draw_history(
         return 0;
     }
     let mut total = 0usize;
-    let rows: Vec<_> = lines(entries, plain)
+    let opts = LineOpts {
+        plain,
+        width: Some(area.width),
+        pad_user: !plain && area.height >= 10 && area.width >= 12,
+    };
+    let rows: Vec<_> = lines_with(entries, opts)
         .into_iter()
         .map(|mut line| {
             let band = line.style.bg == Some(USER_BAND);
             let has_marker = !plain
                 && area.width > 3
+                && line.spans.first().is_some_and(|s| {
+                    matches!(s.content.as_ref(), "› " | "• " | "  " | "✗ " | "✓ " | "! ")
+                });
+            let mut marker = has_marker.then(|| Line::from(line.spans.remove(0)));
+            // A gutter bar or list marker right after the gutter hangs
+            // wrapped text under the content, not under the marker.
+            let hang = if has_marker
                 && line
                     .spans
                     .first()
-                    .is_some_and(|s| matches!(s.content.as_ref(), "› " | "• " | "  "));
-            let marker = has_marker.then(|| line.spans.remove(0));
-            let inset = if has_marker { 2 } else { 0 };
+                    .is_some_and(|span| is_hang_marker(span.content.as_ref()))
+            {
+                let span = line.spans.remove(0);
+                let width = span.width() as u16;
+                if let Some(marker) = marker.as_mut() {
+                    marker.spans.push(span);
+                }
+                width
+            } else {
+                0
+            };
+            // Band rows copy the composer: one column of padding on each side.
+            let padded = band && area.width >= 12;
+            let (lead, inset, right) = if padded {
+                (1, 3, 1)
+            } else if has_marker {
+                (0, 2 + hang, 0)
+            } else {
+                (0, 0, 0)
+            };
             let text = Paragraph::new(line).wrap(Wrap { trim: false });
-            let count = text.line_count(area.width - inset).max(1);
+            let count = text
+                .line_count(area.width.saturating_sub(inset + right).max(1))
+                .max(1);
             let start = total;
             total += count;
-            (start, count, inset, band, marker, text)
+            (start, count, (lead, inset, right), band, marker, text)
         })
         .collect();
     let limit = super::scroll_limit(total, area.height);
@@ -54,7 +97,7 @@ pub(super) fn draw_history(
         usize::from(area.height).saturating_sub(total + 1)
     };
     let bottom = top + usize::from(area.height) - gap;
-    for (start, count, inset, band, marker, text) in rows {
+    for (start, count, (lead, inset, right), band, marker, text) in rows {
         let first = start.max(top);
         let end = (start + count).min(bottom);
         if first >= end {
@@ -71,18 +114,61 @@ pub(super) fn draw_history(
         if first == start
             && let Some(marker) = marker
         {
-            frame.render_widget(marker, Rect::new(area.x, y, inset, 1));
+            frame.render_widget(
+                marker,
+                Rect::new(area.x + lead, y, inset.saturating_sub(lead), 1),
+            );
         }
         frame.render_widget(
             text.scroll(((first - start).min(usize::from(u16::MAX)) as u16, 0)),
-            Rect::new(area.x + inset, y, area.width - inset, height),
+            Rect::new(
+                area.x + inset,
+                y,
+                area.width.saturating_sub(inset + right),
+                height,
+            ),
         );
     }
     limit
 }
 
+/// Markers whose text should hang beside them when wrapped: the diff and
+/// code gutter bar, quotes, and bullet or numbered list markers.
+fn is_hang_marker(content: &str) -> bool {
+    if content == "│ " || content == "> " {
+        return true;
+    }
+    let Some(token) = content.strip_suffix(' ') else {
+        return false;
+    };
+    matches!(token, "-" | "*" | "+")
+        || token
+            .strip_suffix(['.', ')'])
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Format transcript entries as owned lines suitable for rendering and scrolling.
+#[allow(dead_code)]
 pub(super) fn lines(entries: &[Entry<'_>], plain: bool) -> Vec<Line<'static>> {
+    lines_with(
+        entries,
+        LineOpts {
+            plain,
+            width: None,
+            pad_user: false,
+        },
+    )
+}
+
+/// Like [`lines`], with width and band-padding options.
+pub(super) fn lines_with(entries: &[Entry<'_>], opts: LineOpts) -> Vec<Line<'static>> {
+    let LineOpts {
+        plain,
+        pad_user,
+        width,
+    } = opts;
+    // Text columns left once the 2-cell gutter marker is peeled off a row.
+    let row_width = width.map(|width| usize::from(width).saturating_sub(if plain { 0 } else { 2 }));
     let mut visible = entries
         .iter()
         .filter_map(|entry| {
@@ -97,6 +183,11 @@ pub(super) fn lines(entries: &[Entry<'_>], plain: bool) -> Vec<Line<'static>> {
 
     let mut output = Vec::new();
     let mut previous_was_tool = false;
+    // An allowed approval waits here for the action it allowed, so the pair
+    // reads as one row instead of repeating the command or path.
+    let mut grant: Option<String> = None;
+    // The last remembered-grant note shown: a repeat of it stays silent.
+    let mut noted: Option<String> = None;
 
     while let Some((entry, speaker, safe_text)) = visible.next() {
         if successful_tool_completion(entry.label, &safe_text).is_some_and(|name| {
@@ -109,10 +200,43 @@ pub(super) fn lines(entries: &[Entry<'_>], plain: bool) -> Vec<Line<'static>> {
             continue;
         }
 
-        let is_tool = entry.label == "tool" || entry.label.starts_with("tool:");
+        let is_tool = entry.label == "tool"
+            || entry.label.starts_with("tool:")
+            || entry.label == "shell"
+            || entry.label == "approval"
+            || (entry.label.eq_ignore_ascii_case("error") && previous_was_tool);
+
+        // The allowed action never produced its own row: keep the decision.
+        let folds = entry.label == "shell" || entry.label.eq_ignore_ascii_case("diff");
+        if let Some(text) = grant.take_if(|_| !folds) {
+            if !output.is_empty() && !previous_was_tool {
+                output.push(Line::default());
+            }
+            output.push(approval_line(&text, plain));
+            previous_was_tool = true;
+        }
+
+        if entry.label == "approval" && !safe_text.starts_with("Denied") && visible.peek().is_some()
+        {
+            grant = Some(safe_text);
+            continue;
+        }
 
         if !output.is_empty() && !(previous_was_tool && is_tool) {
             output.push(Line::default());
+        }
+
+        if entry.label == "approval" {
+            output.push(approval_line(&safe_text, plain));
+            previous_was_tool = true;
+            continue;
+        }
+
+        if entry.label == "shell" {
+            output.extend(shell_rows(&safe_text, plain, row_width));
+            output.extend(grant_note(grant.take(), &mut noted, plain));
+            previous_was_tool = true;
+            continue;
         }
 
         if let Some(name) = successful_tool_completion(entry.label, &safe_text)
@@ -135,7 +259,7 @@ pub(super) fn lines(entries: &[Entry<'_>], plain: bool) -> Vec<Line<'static>> {
                 }
                 visible.next();
             }
-            output.push(action_summary_line(&actions, plain));
+            output.push(action_summary_line(&actions, plain, row_width));
             previous_was_tool = true;
             continue;
         }
@@ -154,20 +278,37 @@ pub(super) fn lines(entries: &[Entry<'_>], plain: bool) -> Vec<Line<'static>> {
                 )]));
                 append_message_body(&mut output, &safe_text, plain, TEXT, accent(), name);
             } else {
+                let padded = pad_user && name == "You";
+                if padded {
+                    output.push(message_line(Line::default(), name, false));
+                }
+                let body_start = output.len();
                 append_message_body(
                     &mut output,
                     &safe_text,
                     false,
                     if name == "You" { USER_TEXT } else { TEXT },
-                    if name == "You" { USER_TEXT } else { accent() },
+                    if name == "You" {
+                        USER_TEXT
+                    } else {
+                        code_tone()
+                    },
                     name,
                 );
+                if padded {
+                    if output.len() == body_start {
+                        output.pop();
+                    } else {
+                        output.push(message_line(Line::default(), name, false));
+                    }
+                }
             }
         } else {
             if entry.label.eq_ignore_ascii_case("diff")
                 || entry.label.eq_ignore_ascii_case("worktree diff")
             {
                 let is_worktree = entry.label.eq_ignore_ascii_case("worktree diff");
+                let heading_row = output.len();
                 append_diff_entry(
                     &mut output,
                     if is_worktree {
@@ -179,7 +320,11 @@ pub(super) fn lines(entries: &[Entry<'_>], plain: bool) -> Vec<Line<'static>> {
                     plain,
                     !is_worktree && !plain,
                     !is_worktree && !plain,
+                    true,
                 );
+                if let Some(note) = grant_note(grant.take(), &mut noted, plain) {
+                    output.insert(heading_row + 1, note);
+                }
                 previous_was_tool = false;
                 continue;
             }
@@ -196,44 +341,86 @@ pub(super) fn lines(entries: &[Entry<'_>], plain: bool) -> Vec<Line<'static>> {
             };
             if is_error {
                 for (line_index, text) in safe_text.split('\n').enumerate() {
+                    let marker = match (plain, line_index == 0) {
+                        (true, true) => "!  ",
+                        (true, false) => "   ",
+                        (false, true) => "! ",
+                        (false, false) => "  ",
+                    };
+                    // Advice under the headline is secondary: quiet it.
+                    let tone = if line_index == 0 { TEXT } else { MUTED };
                     output.push(Line::from(vec![
-                        Span::styled(
-                            if line_index == 0 {
-                                "!  ".to_owned()
-                            } else {
-                                "   ".to_owned()
-                            },
-                            strong(WARNING, plain),
-                        ),
-                        Span::styled(text.to_owned(), foreground(TEXT, plain)),
+                        Span::styled(marker, strong(WARNING, plain)),
+                        Span::styled(text.to_owned(), foreground(tone, plain)),
                     ]));
                 }
             } else if let Some((name, "failed")) = tool_completion(entry.label, &safe_text) {
                 output.push(Line::from(vec![
-                    Span::styled("!  ", strong(WARNING, plain)),
-                    Span::styled(
-                        format!("{} failed", tool_label(name)),
-                        foreground(TEXT, plain),
-                    ),
+                    Span::styled(if plain { "x " } else { "✗ " }, strong(WARNING, plain)),
+                    Span::styled(tool_label(name), strong(MUTED, plain)),
+                    Span::styled("  failed", foreground(MUTED, plain)),
                 ]));
             } else if let Some((name, status)) = tool_completion(entry.label, &safe_text) {
-                output.push(Line::from(vec![
-                    Span::styled(tool_label(name), strong(label_tone, plain)),
-                    Span::styled(format!("  {status}"), foreground(TEXT, plain)),
-                ]));
+                output.push(bulleted(
+                    vec![
+                        Span::styled(tool_label(name), strong(label_tone, plain)),
+                        Span::styled(format!("  {status}"), foreground(MUTED, plain)),
+                    ],
+                    plain,
+                ));
             } else {
-                for (line_index, text) in safe_text.split('\n').enumerate() {
-                    output.push(Line::from(vec![
-                        Span::styled(
-                            if line_index == 0 {
-                                format!("{label}  ")
-                            } else {
-                                "  ".to_owned()
-                            },
-                            strong(label_tone, plain),
-                        ),
-                        Span::styled(text.to_owned(), foreground(TEXT, plain)),
-                    ]));
+                let label = if plain { label } else { title_case(&label) };
+                let body_tone = if label.eq_ignore_ascii_case("model") {
+                    MUTED
+                } else {
+                    TEXT
+                };
+                let mut rows = safe_text.split('\n');
+                let first = rows.next().unwrap_or_default();
+                let failed_check = label.eq_ignore_ascii_case("check") && check_failed(first);
+                let label_tone = if failed_check { WARNING } else { label_tone };
+                let mut spans = Vec::new();
+                if failed_check && !plain {
+                    spans.push(Span::styled("✗ ", strong(WARNING, false)));
+                } else if !plain {
+                    spans.push(Span::styled("• ", foreground(MUTED, false)));
+                }
+                spans.push(Span::styled(
+                    format!("{label}  "),
+                    strong(label_tone, plain),
+                ));
+                spans.push(Span::styled(first.to_owned(), foreground(body_tone, plain)));
+                output.push(Line::from(spans));
+                let rest: Vec<&str> = rows.collect();
+                for text in rest.iter().take(MAX_NOTE_ROWS) {
+                    let mut spans = Vec::new();
+                    if plain {
+                        spans.push(Span::raw("  "));
+                    } else {
+                        spans.push(Span::raw("    "));
+                        spans.push(Span::styled("│ ", foreground(MUTED, false)));
+                    }
+                    spans.push(Span::styled(
+                        (*text).to_owned(),
+                        foreground(if plain { TEXT } else { MUTED }, plain),
+                    ));
+                    output.push(Line::from(spans));
+                }
+                if rest.len() > MAX_NOTE_ROWS {
+                    let more = format!(
+                        "{} +{} more lines",
+                        if plain { "..." } else { "…" },
+                        rest.len() - MAX_NOTE_ROWS
+                    );
+                    let mut spans = Vec::new();
+                    if plain {
+                        spans.push(Span::raw("  "));
+                    } else {
+                        spans.push(Span::raw("    "));
+                        spans.push(Span::styled("│ ", foreground(MUTED, false)));
+                    }
+                    spans.push(Span::styled(more, foreground(MUTED, plain)));
+                    output.push(Line::from(spans));
                 }
             }
         }
@@ -260,6 +447,7 @@ pub(super) fn session_changes(entries: &[Entry<'_>], plain: bool) -> Vec<Line<'s
             plain,
             false,
             false,
+            false,
         );
     }
 
@@ -279,6 +467,7 @@ fn append_diff_entry(
     plain: bool,
     compact_long_patch: bool,
     summarize_files: bool,
+    bullet: bool,
 ) {
     let rows = text.split('\n').collect::<Vec<_>>();
     let summaries = summarize_files
@@ -305,35 +494,48 @@ fn append_diff_entry(
             hidden_file_headers[summary.new_header] = true;
         }
     } else {
-        output.push(Line::styled(heading.to_owned(), strong(MUTED, plain)));
+        let verb = vec![tool_verb(heading, MUTED, plain)];
+        output.push(if bullet {
+            bulleted(verb, plain)
+        } else {
+            Line::from(verb)
+        });
     }
 
     let mut diff_rows = DiffRows::default();
     let mut selected_rows = selected.iter().copied().peekable();
     let mut previous_selected = None;
+    let mut omitted = 0usize;
     for (index, row) in rows.iter().enumerate() {
         if selected_rows.peek() == Some(&index) {
             if previous_selected.is_some_and(|previous| index > previous + 1) {
-                push_diff_ellipsis(output, plain, "…");
+                push_diff_ellipsis(output, plain, if plain { "..." } else { "…" });
             }
             let file_metadata = summaries.is_some() && !diff_rows.in_hunk && is_diff_metadata(row);
             let style = diff_rows.row_style(row, plain);
             if !hidden_file_headers[index] && !file_metadata {
-                output.push(Line::from(vec![
-                    Span::styled(if plain { "" } else { "│  " }, foreground(MUTED, plain)),
-                    Span::styled(row.to_string(), style),
-                ]));
+                output.push(gutter_row(row, style, plain));
             }
             previous_selected = Some(index);
             selected_rows.next();
         } else {
             // Keep the patch state accurate while skipping the omitted rows.
+            let header = row.starts_with("@@")
+                || (!diff_rows.in_hunk && (is_diff_metadata(row) || is_diff_file_header(row)));
             diff_rows.row_style(row, plain);
+            if !header {
+                omitted += 1;
+            }
         }
     }
 
     if truncated {
-        push_diff_ellipsis(output, plain, "…  /diff to review");
+        let dots = if plain { "..." } else { "…" };
+        push_diff_ellipsis(
+            output,
+            plain,
+            &format!("{dots} +{omitted} more lines  /diff to review"),
+        );
     }
 }
 
@@ -442,18 +644,21 @@ fn push_file_summary(
     plain: bool,
 ) {
     let label = if file.created {
-        "Created  "
+        "Created "
     } else if file.deleted {
-        "Deleted  "
+        "Deleted "
     } else {
-        "Edited  "
+        "Edited "
     };
     let mut spans = vec![
-        Span::styled(label, strong(MUTED, plain)),
+        tool_verb(label, MUTED, plain),
         Span::styled(file.path.clone(), foreground(TEXT, plain)),
     ];
+    if !plain {
+        spans.insert(0, Span::styled("• ", foreground(MUTED, false)));
+    }
     if include_counts {
-        spans.push(Span::styled("   ", foreground(MUTED, plain)));
+        spans.push(Span::styled("  ", foreground(MUTED, plain)));
         if !file.deleted {
             spans.push(Span::styled(
                 format!("+{}", file.additions),
@@ -477,10 +682,19 @@ fn push_file_summary(
 }
 
 fn push_diff_ellipsis(output: &mut Vec<Line<'static>>, plain: bool, text: &str) {
-    output.push(Line::from(vec![
-        Span::styled(if plain { "" } else { "│  " }, foreground(MUTED, plain)),
-        Span::styled(text.to_owned(), foreground(MUTED, plain)),
-    ]));
+    output.push(gutter_row(text, foreground(MUTED, plain), plain));
+}
+
+/// `  │ text`: a diff or code row with its gutter bar at column 2 and the text
+/// at column 4 (plain mode has no gutter).
+fn gutter_row(text: &str, style: Style, plain: bool) -> Line<'static> {
+    let mut spans = Vec::new();
+    if !plain {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled("│ ", foreground(MUTED, false)));
+    }
+    spans.push(Span::styled(text.to_owned(), style));
+    Line::from(spans)
 }
 
 fn diff_preview_indices(rows: &[&str]) -> Vec<usize> {
@@ -550,45 +764,41 @@ fn append_message_body(
     for text in text.split('\n').skip_while(|line| line.trim().is_empty()) {
         if let Some(active) = fence {
             if closes_fence(text, active) {
-                let end = if plain { text } else { "╰─" };
-                output.push(message_line(
-                    Line::styled(end.to_owned(), foreground(MUTED, plain)),
-                    name,
-                    plain,
-                ));
+                if plain {
+                    output.push(message_line(
+                        Line::styled(text.to_owned(), foreground(MUTED, plain)),
+                        name,
+                        plain,
+                    ));
+                }
                 fence = None;
                 active_diff = false;
                 diff_rows = DiffRows::default();
             } else {
-                let indent = if plain { "" } else { "│  " };
+                let style = if active_diff {
+                    diff_rows.row_style(text, plain)
+                } else {
+                    foreground(if name == "You" { USER_TEXT } else { TEXT }, plain)
+                };
+                output.push(message_line(gutter_row(text, style, plain), name, plain));
+            }
+        } else if let Some(open) = opens_fence(text) {
+            let info = text.trim_start()[open.length..].trim();
+            // Rich mode shows only a quiet language label; the gutter marks the code.
+            if plain {
                 output.push(message_line(
-                    Line::from(vec![
-                        Span::styled(indent, foreground(MUTED, plain)),
-                        Span::styled(
-                            text.to_owned(),
-                            if active_diff {
-                                diff_rows.row_style(text, plain)
-                            } else {
-                                foreground(if name == "You" { USER_TEXT } else { TEXT }, plain)
-                            },
-                        ),
-                    ]),
+                    Line::styled(text.to_owned(), foreground(MUTED, plain)),
+                    name,
+                    plain,
+                ));
+            } else if !info.is_empty() {
+                output.push(message_line(
+                    Line::from(vec![Span::raw("  "), Span::raw(info.to_owned())])
+                        .style(foreground(MUTED, false)),
                     name,
                     plain,
                 ));
             }
-        } else if let Some(open) = opens_fence(text) {
-            let info = text.trim_start()[open.length..].trim();
-            let title = if plain {
-                text.to_owned()
-            } else {
-                format!("╭─ {}", if info.is_empty() { "Code" } else { info })
-            };
-            output.push(message_line(
-                Line::styled(title, foreground(MUTED, plain)),
-                name,
-                plain,
-            ));
             active_diff = is_diff_fence(info);
             diff_rows = DiffRows::default();
             fence = Some(open);
@@ -600,7 +810,7 @@ fn append_message_body(
                 let prefix = if name == "You" {
                     if marked { "  " } else { "› " }
                 } else if marked || is_structural_markdown(text) {
-                    if marked { "  " } else { "" }
+                    "  "
                 } else if !marked {
                     "• "
                 } else {
@@ -610,11 +820,7 @@ fn append_message_body(
                     marked = true;
                 }
                 if !prefix.is_empty() {
-                    let marker = if name == "You" {
-                        strong(accent(), false)
-                    } else {
-                        foreground(accent(), false)
-                    };
+                    let marker = foreground(accent(), false);
                     let mut spans = vec![Span::styled(prefix, marker)];
                     spans.append(&mut line.spans);
                     line = Line::from(spans);
@@ -676,9 +882,150 @@ fn successful_tool_completion<'a>(label: &'a str, text: &'a str) -> Option<&'a s
         .map(|(name, _)| name)
 }
 
+/// A tool-row verb (`Ran`, `Edited`, `Denied`): bold and quiet, or bold
+/// warning for a denial, so the verbs cannot drift apart.
+fn tool_verb(label: &str, tone: Color, plain: bool) -> Span<'static> {
+    Span::styled(label.to_owned(), strong(tone, plain))
+}
+
+/// `• Ran npm test` for a finished `bash` call. The row text is the one-line
+/// command, a newline, and its outcome. Success is silent; a failure marks the
+/// row and adds a tree row with the outcome. The command is cut to one row.
+fn shell_rows(text: &str, plain: bool, width: Option<usize>) -> Vec<Line<'static>> {
+    let (command, outcome) = text.split_once('\n').unwrap_or((text, ""));
+    let failed = !outcome.is_empty() && outcome != "exit 0";
+    // `width` is what is left after the peeled marker (plain mode peels none,
+    // but a failed row there still leads with `x `). "Ran " takes 4 more cells.
+    let command = match width {
+        Some(width) => {
+            let avail = width.saturating_sub(4 + usize::from(plain && failed) * 2);
+            if avail < 4 {
+                String::new()
+            } else {
+                fit_label(command, avail, plain)
+            }
+        }
+        None => command.to_owned(),
+    };
+    let marker = match (failed, plain) {
+        (true, true) => Some(Span::styled("x ", strong(WARNING, true))),
+        (true, false) => Some(Span::styled("✗ ", strong(WARNING, false))),
+        (false, true) => None,
+        (false, false) => Some(Span::styled("• ", foreground(MUTED, false))),
+    };
+    let mut spans: Vec<_> = marker.into_iter().collect();
+    if command.is_empty() && width.is_some() {
+        spans.push(tool_verb("Ran", MUTED, plain));
+    } else {
+        spans.push(tool_verb("Ran ", MUTED, plain));
+        spans.push(Span::styled(command, foreground(TEXT, plain)));
+    }
+    let mut rows = vec![Line::from(spans)];
+    if failed {
+        rows.push(tree_row(outcome, WARNING, plain));
+    }
+    rows
+}
+
+/// `  └ detail`: a quiet detail row hanging under the row above it.
+fn tree_row(text: &str, tone: Color, plain: bool) -> Line<'static> {
+    Line::from(vec![
+        Span::raw("  "),
+        Span::styled(if plain { "`- " } else { "└ " }, foreground(MUTED, plain)),
+        Span::styled(text.to_owned(), foreground(tone, plain)),
+    ])
+}
+
+/// A row led by the muted `• ` tool bullet (plain mode has no bullet).
+fn bulleted(mut spans: Vec<Span<'static>>, plain: bool) -> Line<'static> {
+    if !plain {
+        spans.insert(0, Span::styled("• ", foreground(MUTED, false)));
+    }
+    Line::from(spans)
+}
+
+const MAX_NOTE_ROWS: usize = 12;
+
+fn check_failed(first: &str) -> bool {
+    let lower = first.to_ascii_lowercase();
+    if ["failed", "error", "timed out"]
+        .iter()
+        .any(|word| lower.contains(word))
+    {
+        return true;
+    }
+    lower.find("exit ").is_some_and(|at| {
+        let code = lower[at + 5..]
+            .trim_start()
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap_or_default();
+        !code.is_empty() && code.parse::<u32>().is_ok_and(|code| code != 0)
+    })
+}
+
+fn title_case(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+/// `✓ Allowed once  src/main.rs` for a resolved approval. The row text is the
+/// decision, a newline, and a one-line subject.
+fn approval_line(text: &str, plain: bool) -> Line<'static> {
+    let (decision, subject) = text.split_once('\n').unwrap_or((text, ""));
+    let subject = subject.split('\n').next().unwrap_or_default();
+    let denied = decision.starts_with("Denied");
+    let (marker, tone) = match (denied, plain) {
+        (true, true) => ("x ", WARNING),
+        (true, false) => ("✗ ", WARNING),
+        (false, true) => ("+ ", DIFF_GREEN),
+        (false, false) => ("✓ ", DIFF_GREEN),
+    };
+    let mut spans = vec![
+        Span::styled(marker, strong(tone, plain)),
+        if denied {
+            tool_verb(decision, WARNING, plain)
+        } else {
+            Span::styled(decision.to_owned(), foreground(MUTED, plain))
+        },
+    ];
+    if !subject.is_empty() {
+        spans.push(Span::styled(
+            format!("  {subject}"),
+            foreground(if denied { MUTED } else { TEXT }, plain),
+        ));
+    }
+    Line::from(spans)
+}
+
+/// Note a remembered approval in a tree row under the action it allowed. A
+/// one-time "Allowed once" needs no note (the action running is the evidence)
+/// and a decision repeating the one noted just before it stays silent.
+fn grant_note(
+    grant: Option<String>,
+    noted: &mut Option<String>,
+    plain: bool,
+) -> Option<Line<'static>> {
+    let grant = grant?;
+    let decision = grant.split('\n').next().unwrap_or_default().to_lowercase();
+    if decision.is_empty() || decision == "allowed once" || decision.starts_with("denied") {
+        return None;
+    }
+    if noted.as_deref() == Some(decision.as_str()) {
+        return None;
+    }
+    let row = tree_row(&decision, MUTED, plain);
+    *noted = Some(decision);
+    Some(row)
+}
+
 fn tool_label(name: &str) -> String {
     match name {
         "run_check" => "Project check",
+        "bash" => "Shell command",
         "apply_patch" => "Patch",
         "read_file" => "File read",
         "write_file" => "File write",
@@ -712,7 +1059,11 @@ fn is_short_plain_prompt(text: &str) -> bool {
         && quote_prefix(text).is_none()
 }
 
-fn action_summary_line(actions: &[(String, usize)], plain: bool) -> Line<'static> {
+fn action_summary_line(
+    actions: &[(String, usize)],
+    plain: bool,
+    width: Option<usize>,
+) -> Line<'static> {
     let explored = actions.iter().all(|(name, _)| {
         matches!(
             name.as_str(),
@@ -723,14 +1074,19 @@ fn action_summary_line(actions: &[(String, usize)], plain: bool) -> Line<'static
         .iter()
         .map(|(name, count)| action_phrase(name, *count))
         .collect::<Vec<_>>()
-        .join(" · ");
-    Line::from(vec![
-        Span::styled(
-            if explored { "Explored  " } else { "Actions  " },
-            foreground(MUTED, plain),
-        ),
-        Span::styled(details, foreground(MUTED, plain)),
-    ])
+        .join(if plain { ", " } else { " · " });
+    let verb = if explored { "Explored  " } else { "Actions  " };
+    let details = match width {
+        Some(width) => fit_label(&details, width.saturating_sub(verb.len()), plain),
+        None => details,
+    };
+    bulleted(
+        vec![
+            tool_verb(verb, MUTED, plain),
+            Span::styled(details, foreground(MUTED, plain)),
+        ],
+        plain,
+    )
 }
 
 fn action_phrase(name: &str, count: usize) -> String {
@@ -743,6 +1099,7 @@ fn action_phrase(name: &str, count: usize) -> String {
         "delegate" => ("helper launch", "helper launches"),
         "wait_report" => ("helper report", "helper reports"),
         "run_check" => ("project check", "project checks"),
+        "bash" => ("shell command", "shell commands"),
         "update_plan" => ("plan update", "plan updates"),
         "knowledge_search" => ("knowledge search", "knowledge searches"),
         "knowledge_recall" => ("knowledge recall", "knowledge recalls"),
@@ -816,9 +1173,13 @@ fn markdown_line(
                 foreground(MUTED, plain),
             ));
         }
+        let mut heading = strong(content_tone, plain);
+        if !plain && marker_end - indent_end == 2 {
+            heading = heading.add_modifier(Modifier::UNDERLINED);
+        }
         spans.extend(inline_spans(
             &text[marker_end..],
-            strong(markup_tone, plain),
+            heading,
             markup_tone,
             plain,
         ));
@@ -962,8 +1323,12 @@ fn inline_spans(text: &str, base: Style, markup_tone: Color, plain: bool) -> Vec
                 inline_style(base, bold, italic),
             );
             let end = markers[close].start;
-            let code_style =
-                foreground(markup_tone, plain).add_modifier(base.add_modifier | Modifier::BOLD);
+            // Assistant code is a soft tone, never bold; the user band keeps bold.
+            let bold = plain || base.fg == Some(markup_tone);
+            let mut code_style = foreground(markup_tone, plain).add_modifier(base.add_modifier);
+            if bold {
+                code_style = code_style.add_modifier(Modifier::BOLD);
+            }
             push_styled(&mut spans, &text[marker.end..end], code_style);
             raw_start = markers[close].end;
             marker_index = close + 1;
@@ -1102,8 +1467,8 @@ fn pair_emphasis(text: &str, markers: &mut [InlineMarker]) {
     }
 }
 
-const DIFF_BLUE: Color = Color::Rgb(112, 180, 255);
-const DIFF_GREEN: Color = Color::Rgb(126, 218, 145);
+pub(super) const DIFF_BLUE: Color = Color::Rgb(112, 180, 255);
+pub(super) const DIFF_GREEN: Color = Color::Rgb(126, 218, 145);
 
 #[derive(Default)]
 struct DiffRows {
@@ -1132,7 +1497,7 @@ impl DiffRows {
                 .map(|(old, new)| (Some(old), Some(new)))
                 .unwrap_or((None, None));
             self.in_hunk = self.old_remaining != Some(0) || self.new_remaining != Some(0);
-            return foreground(DIFF_BLUE, plain);
+            return foreground(MUTED, plain);
         }
 
         let file_header = !self.in_hunk && is_diff_file_header(line);
@@ -1253,21 +1618,26 @@ mod tests {
             text: "# Summary\n- Use **bold**, *emphasis*, and `code`.\nUnsupported ~~markup~~ stays literal.",
         }];
         let lines = lines(&entries, false);
-        assert_eq!(content(&lines[0]), "Summary");
-        assert_eq!(content(&lines[1]), "- Use bold, emphasis, and code.");
+        assert_eq!(content(&lines[0]), "  Summary");
+        assert_eq!(content(&lines[1]), "  - Use bold, emphasis, and code.");
         assert_eq!(
             content(&lines[2]),
             "• Unsupported ~~markup~~ stays literal."
         );
         assert!(
-            lines[0].spans[0]
+            lines[0].spans[1]
                 .style
                 .add_modifier
                 .contains(Modifier::BOLD)
         );
+        assert_eq!(
+            lines[0].spans[1].style.fg,
+            Some(TEXT),
+            "headings are not accent"
+        );
         assert!(lines[1].spans.iter().any(|span| span.content == "code"
-            && span.style.fg == Some(accent())
-            && span.style.add_modifier.contains(Modifier::BOLD)));
+            && span.style.fg == Some(code_tone())
+            && !span.style.add_modifier.contains(Modifier::BOLD)));
         assert!(
             lines[1]
                 .spans
@@ -1323,10 +1693,10 @@ mod tests {
             [
                 "› Read the sample.",
                 "",
-                "Explored  2 file reads",
-                "!  File read failed",
-                "!  File read failed",
-                "Explored  1 file read",
+                "• Explored  2 file reads",
+                "✗ File read  failed",
+                "✗ File read  failed",
+                "• Explored  1 file read",
                 "",
                 "• First paragraph.",
                 "",
@@ -1384,20 +1754,18 @@ mod tests {
         assert_eq!(
             rendered,
             [
-                "Actions  2 file reads · 1 directory listing · 1 plan update",
-                "Patch  completed",
-                "Patch  completed",
-                "!  File read failed",
-                "!  File read failed",
-                "",
-                "!  Permission denied while opening src/private.rs",
-                "   Caused by policy.",
-                "",
-                "Explored  1 directory listing",
+                "• Actions  2 file reads · 1 directory listing · 1 plan update",
+                "• Patch  completed",
+                "• Patch  completed",
+                "✗ File read  failed",
+                "✗ File read  failed",
+                "! Permission denied while opening src/private.rs",
+                "  Caused by policy.",
+                "• Explored  1 directory listing",
             ]
         );
         assert_eq!(rendered_lines[4].spans[0].style.fg, Some(WARNING));
-        assert_eq!(rendered_lines[7].spans[0].style.fg, Some(WARNING));
+        assert_eq!(rendered_lines[5].spans[0].style.fg, Some(WARNING));
         assert!(
             rendered_lines[0]
                 .spans
@@ -1405,7 +1773,7 @@ mod tests {
                 .all(|span| span.style.fg == Some(MUTED))
         );
         assert!(
-            rendered_lines[9]
+            rendered_lines[7]
                 .spans
                 .iter()
                 .all(|span| span.style.fg == Some(MUTED))
@@ -1468,9 +1836,8 @@ mod tests {
         let rendered = lines(&rich, false);
         assert_eq!(content(&rendered[0]), "› Request");
         assert_eq!(content(&rendered[1]), "  - Keep the list and code.");
-        assert_eq!(content(&rendered[2]), "╭─ rust");
-        assert_eq!(content(&rendered[3]), "│      fn main() {}");
-        assert_eq!(content(&rendered[4]), "╰─");
+        assert_eq!(content(&rendered[2]), "  rust");
+        assert_eq!(content(&rendered[3]), "  │     fn main() {}");
         assert!(rendered.iter().all(|line| line.style.bg == Some(USER_BAND)));
     }
 
@@ -1521,16 +1888,80 @@ mod tests {
     }
 
     #[test]
+    fn inline_code_is_not_bold_accent() {
+        let entries = [Entry {
+            label: "assistant",
+            text: "Edit `src/main.rs` now",
+        }];
+        let rendered = lines(&entries, false);
+        let code = rendered[0]
+            .spans
+            .iter()
+            .find(|span| span.content == "src/main.rs")
+            .unwrap();
+        assert_eq!(code.style.fg, Some(code_tone()));
+        assert!(!code.style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn errors_use_a_two_column_gutter_with_muted_advice() {
+        let entries = [Entry {
+            label: "error",
+            text: "Stopped.\nSend a follow-up.",
+        }];
+        let rendered = lines(&entries, false);
+        assert_eq!(rendered[0].spans[0].content, "! ");
+        assert_eq!(rendered[1].spans[0].content, "  ");
+        assert_eq!(rendered[1].spans[1].style.fg, Some(MUTED));
+    }
+
+    #[test]
+    fn failed_check_gets_a_warning_marker_and_caps_output() {
+        let body = (0..20)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let text = format!("cargo test: 1 failed\n{body}");
+        let entries = [Entry {
+            label: "check",
+            text: &text,
+        }];
+        let rendered = lines(&entries, false);
+        assert_eq!(rendered[0].spans[0].content, "✗ ");
+        assert_eq!(rendered[0].spans[0].style.fg, Some(WARNING));
+        assert_eq!(rendered.len(), 1 + 12 + 1);
+        assert_eq!(content(&rendered[1]), "    │ line 0");
+        assert_eq!(content(&rendered[13]), "    │ … +8 more lines");
+        let ok = [Entry {
+            label: "model",
+            text: "Next message: x",
+        }];
+        let ok = lines(&ok, false);
+        assert_eq!(content(&ok[0]), "• Model  Next message: x");
+    }
+
+    #[test]
+    fn fences_are_indented_into_the_message_gutter() {
+        let entries = [Entry {
+            label: "assistant",
+            text: "```rust\nfn a() {}\n```",
+        }];
+        let rendered = lines(&entries, false);
+        assert_eq!(rendered[0].spans[0].content, "  ");
+        assert_eq!(rendered[1].spans[0].content, "  ");
+    }
+
+    #[test]
     fn incomplete_fence_keeps_code_indentation() {
         let entries = [Entry {
             label: "assistant",
             text: "```rust\n    println!(\"still streaming\");",
         }];
         let lines = lines(&entries, false);
-        assert_eq!(content(&lines[0]), "╭─ rust");
+        assert_eq!(content(&lines[0]), "  rust");
         assert_eq!(lines[0].style.fg, Some(MUTED));
         assert!(!lines[0].style.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(content(&lines[1]), "│      println!(\"still streaming\");");
+        assert_eq!(content(&lines[1]), "  │     println!(\"still streaming\");");
         let plain = super::lines(&entries, true);
         assert_eq!(content(&plain[1]), "```rust");
         assert_eq!(content(&plain[2]), "    println!(\"still streaming\");");
@@ -1543,12 +1974,11 @@ mod tests {
             text: "```rust\nlet count = 2;\n```",
         }];
         let rendered = lines(&entries, false);
-        assert_eq!(content(&rendered[0]), "╭─ rust");
+        assert_eq!(content(&rendered[0]), "  rust");
         assert_eq!(rendered[0].style.fg, Some(MUTED));
-        assert_eq!(content(&rendered[1]), "│  let count = 2;");
-        assert_eq!(rendered[1].spans[1].style.fg, Some(TEXT));
-        assert_eq!(content(&rendered[2]), "╰─");
-        assert_eq!(rendered[2].style.fg, Some(MUTED));
+        assert_eq!(content(&rendered[1]), "  │ let count = 2;");
+        assert_eq!(rendered[1].spans[2].style.fg, Some(TEXT));
+        assert_eq!(rendered.len(), 2, "the closing fence leaves no row");
     }
 
     #[test]
@@ -1558,24 +1988,24 @@ mod tests {
             text: "```diff\ndiff --git a/src/lib.rs b/src/lib.rs\nindex 123..456 100644\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old value\n+new value\n+++ counter\n same value\n```",
         }];
         let rendered = lines(&entries, false);
-        assert_eq!(content(&rendered[0]), "╭─ diff");
+        assert_eq!(content(&rendered[0]), "  diff");
         assert_eq!(
             content(&rendered[1]),
-            "│  diff --git a/src/lib.rs b/src/lib.rs"
+            "  │ diff --git a/src/lib.rs b/src/lib.rs"
         );
-        assert_eq!(content(&rendered[4]), "│  +++ b/src/lib.rs");
-        assert_eq!(content(&rendered[5]), "│  @@ -1,2 +1,2 @@");
-        assert_eq!(content(&rendered[6]), "│  -old value");
-        assert_eq!(content(&rendered[7]), "│  +new value");
-        assert_eq!(content(&rendered[8]), "│  +++ counter");
-        assert_eq!(content(&rendered[9]), "│   same value");
-        assert_eq!(rendered[1].spans[1].style.fg, Some(DIFF_BLUE));
-        assert_eq!(rendered[4].spans[1].style.fg, Some(DIFF_BLUE));
-        assert_eq!(rendered[5].spans[1].style.fg, Some(DIFF_BLUE));
-        assert_eq!(rendered[6].spans[1].style.fg, Some(DIFF_BLUE));
-        assert_eq!(rendered[7].spans[1].style.fg, Some(DIFF_GREEN));
-        assert_eq!(rendered[8].spans[1].style.fg, Some(DIFF_GREEN));
-        assert_eq!(rendered[9].spans[1].style.fg, Some(MUTED));
+        assert_eq!(content(&rendered[4]), "  │ +++ b/src/lib.rs");
+        assert_eq!(content(&rendered[5]), "  │ @@ -1,2 +1,2 @@");
+        assert_eq!(content(&rendered[6]), "  │ -old value");
+        assert_eq!(content(&rendered[7]), "  │ +new value");
+        assert_eq!(content(&rendered[8]), "  │ +++ counter");
+        assert_eq!(content(&rendered[9]), "  │  same value");
+        assert_eq!(rendered[1].spans[2].style.fg, Some(DIFF_BLUE));
+        assert_eq!(rendered[4].spans[2].style.fg, Some(DIFF_BLUE));
+        assert_eq!(rendered[5].spans[2].style.fg, Some(MUTED));
+        assert_eq!(rendered[6].spans[2].style.fg, Some(DIFF_BLUE));
+        assert_eq!(rendered[7].spans[2].style.fg, Some(DIFF_GREEN));
+        assert_eq!(rendered[8].spans[2].style.fg, Some(DIFF_GREEN));
+        assert_eq!(rendered[9].spans[2].style.fg, Some(MUTED));
 
         let plain = lines(&entries, true);
         assert_eq!(content(&plain[7]), "-old value");
@@ -1592,8 +2022,8 @@ mod tests {
             text: "```PATCH\n@@ -1 +1 @@\n-old\n+new\n```",
         }];
         let rendered = lines(&patch_fence, false);
-        assert_eq!(rendered[2].spans[1].style.fg, Some(DIFF_BLUE));
-        assert_eq!(rendered[3].spans[1].style.fg, Some(DIFF_GREEN));
+        assert_eq!(rendered[2].spans[2].style.fg, Some(DIFF_BLUE));
+        assert_eq!(rendered[3].spans[2].style.fg, Some(DIFF_GREEN));
     }
 
     #[test]
@@ -1603,14 +2033,14 @@ mod tests {
             text: "--- a/config.toml\n+++ b/config.toml\n@@ -1 +1 @@\n-enabled = false\n+enabled = true",
         }];
         let rendered = lines(&patch, false);
-        assert_eq!(content(&rendered[0]), "Edited  config.toml   +1 -1");
-        assert_eq!(content(&rendered[1]), "│  @@ -1 +1 @@");
-        assert_eq!(content(&rendered[2]), "│  -enabled = false");
-        assert_eq!(content(&rendered[3]), "│  +enabled = true");
-        assert_eq!(rendered[0].spans[3].style.fg, Some(DIFF_GREEN));
-        assert_eq!(rendered[0].spans[5].style.fg, Some(DIFF_BLUE));
-        assert_eq!(rendered[2].spans[1].style.fg, Some(DIFF_BLUE));
-        assert_eq!(rendered[3].spans[1].style.fg, Some(DIFF_GREEN));
+        assert_eq!(content(&rendered[0]), "• Edited config.toml  +1 -1");
+        assert_eq!(content(&rendered[1]), "  │ @@ -1 +1 @@");
+        assert_eq!(content(&rendered[2]), "  │ -enabled = false");
+        assert_eq!(content(&rendered[3]), "  │ +enabled = true");
+        assert_eq!(rendered[0].spans[4].style.fg, Some(DIFF_GREEN));
+        assert_eq!(rendered[0].spans[6].style.fg, Some(DIFF_BLUE));
+        assert_eq!(rendered[2].spans[2].style.fg, Some(DIFF_BLUE));
+        assert_eq!(rendered[3].spans[2].style.fg, Some(DIFF_GREEN));
         let plain = lines(&patch, true);
         assert_eq!(content(&plain[0]), "Patch");
         assert_eq!(content(&plain[1]), "--- a/config.toml");
@@ -1629,40 +2059,40 @@ mod tests {
             text: "--- a/first.rs\n+++ b/first.rs\n@@ -1 +1 @@\n-old\n+new\n--- a/second.rs\n+++ b/second.rs\n@@ -1 +1 @@\n-old again\n+new again",
         }];
         let rendered = lines(&multiple_files, false);
-        assert_eq!(content(&rendered[0]), "Edited  first.rs   +1 -1");
-        assert_eq!(content(&rendered[1]), "Edited  second.rs   +1 -1");
-        assert_eq!(rendered[5].spans[1].style.fg, Some(DIFF_BLUE));
-        assert_eq!(rendered[7].spans[1].style.fg, Some(DIFF_GREEN));
+        assert_eq!(content(&rendered[0]), "• Edited first.rs  +1 -1");
+        assert_eq!(content(&rendered[1]), "• Edited second.rs  +1 -1");
+        assert_eq!(rendered[5].spans[2].style.fg, Some(MUTED));
+        assert_eq!(rendered[7].spans[2].style.fg, Some(DIFF_GREEN));
 
         let created = [Entry {
             label: "diff",
             text: "--- /dev/null\n+++ b/new.rs\n@@ -0,0 +1,2 @@\n+fn main() {}\n+",
         }];
         let rendered = lines(&created, false);
-        assert_eq!(content(&rendered[0]), "Created  new.rs   +2");
-        assert_eq!(content(&rendered[1]), "│  @@ -0,0 +1,2 @@");
+        assert_eq!(content(&rendered[0]), "• Created new.rs  +2");
+        assert_eq!(content(&rendered[1]), "  │ @@ -0,0 +1,2 @@");
 
         let worktree = [Entry {
             label: "worktree diff",
             text: "1 modified file\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1 +1 @@\n-old\n+new\nUntracked files:\nnotes/new.txt",
         }];
         let rendered = lines(&worktree, false);
-        assert_eq!(content(&rendered[0]), "Worktree diff");
-        assert_eq!(content(&rendered[1]), "│  1 modified file");
-        assert_eq!(content(&rendered[6]), "│  +new");
-        assert_eq!(content(&rendered[7]), "│  Untracked files:");
-        assert_eq!(content(&rendered[8]), "│  notes/new.txt");
-        assert_eq!(rendered[8].spans[1].style.fg, Some(MUTED));
+        assert_eq!(content(&rendered[0]), "• Worktree diff");
+        assert_eq!(content(&rendered[1]), "  │ 1 modified file");
+        assert_eq!(content(&rendered[6]), "  │ +new");
+        assert_eq!(content(&rendered[7]), "  │ Untracked files:");
+        assert_eq!(content(&rendered[8]), "  │ notes/new.txt");
+        assert_eq!(rendered[8].spans[2].style.fg, Some(MUTED));
 
         let source = [Entry {
             label: "assistant",
             text: "```rust\n+increment\n-remove\n```",
         }];
         let rendered = lines(&source, false);
-        assert_eq!(content(&rendered[1]), "│  +increment");
-        assert_eq!(content(&rendered[2]), "│  -remove");
-        assert_eq!(rendered[1].spans[1].style.fg, Some(TEXT));
-        assert_eq!(rendered[2].spans[1].style.fg, Some(TEXT));
+        assert_eq!(content(&rendered[1]), "  │ +increment");
+        assert_eq!(content(&rendered[2]), "  │ -remove");
+        assert_eq!(rendered[1].spans[2].style.fg, Some(TEXT));
+        assert_eq!(rendered[2].spans[2].style.fg, Some(TEXT));
     }
 
     #[test]
@@ -1675,13 +2105,13 @@ mod tests {
 
         let preview = lines(&entries, false);
         let preview_text = preview.iter().map(content).collect::<Vec<_>>();
-        assert_eq!(preview_text[0], "Edited  src/main.rs");
-        assert!(preview_text.iter().any(|line| line == "│  -before"));
-        assert!(preview_text.iter().any(|line| line == "│  +after"));
+        assert_eq!(preview_text[0], "• Edited src/main.rs");
+        assert!(preview_text.iter().any(|line| line == "  │ -before"));
+        assert!(preview_text.iter().any(|line| line == "  │ +after"));
         assert!(
-            preview_text
-                .iter()
-                .any(|line| line == "│  …  /diff to review")
+            preview_text.iter().any(|line| line.starts_with("  │ … +")
+                && line.ends_with(" more lines  /diff to review")),
+            "{preview_text:?}"
         );
         assert!(!preview_text.iter().any(|line| line.contains("tail stays")));
 
@@ -1690,19 +2120,19 @@ mod tests {
         assert!(
             complete_text
                 .iter()
-                .any(|line| line == "│  --- a/src/main.rs")
+                .any(|line| line == "  │ --- a/src/main.rs")
         );
         assert!(
             complete_text
                 .iter()
-                .any(|line| line == "│  +++ b/src/main.rs")
+                .any(|line| line == "  │ +++ b/src/main.rs")
         );
-        assert!(complete_text.iter().any(|line| line == "│  -before"));
-        assert!(complete_text.iter().any(|line| line == "│  +after"));
+        assert!(complete_text.iter().any(|line| line == "  │ -before"));
+        assert!(complete_text.iter().any(|line| line == "  │ +after"));
         assert!(
             complete_text
                 .iter()
-                .any(|line| line == "│   tail stays in the complete patch")
+                .any(|line| line == "  │  tail stays in the complete patch")
         );
         assert!(
             !complete_text
@@ -1716,8 +2146,8 @@ mod tests {
         }];
         let worktree = lines(&worktree, false);
         let worktree_text = worktree.iter().map(content).collect::<Vec<_>>();
-        assert!(worktree_text.iter().any(|line| line == "│  context eight"));
-        assert!(worktree_text.iter().any(|line| line == "│  notes/new.txt"));
+        assert!(worktree_text.iter().any(|line| line == "  │ context eight"));
+        assert!(worktree_text.iter().any(|line| line == "  │ notes/new.txt"));
         assert!(
             !worktree_text
                 .iter()
@@ -1742,12 +2172,12 @@ mod tests {
         }];
         let incomplete = lines(&incomplete_patch, false);
         let incomplete_text = incomplete.iter().map(content).collect::<Vec<_>>();
-        assert_eq!(incomplete_text[0], "Patch");
-        assert_eq!(incomplete_text[1], "│  --- a/partial.rs");
+        assert_eq!(incomplete_text[0], "• Patch");
+        assert_eq!(incomplete_text[1], "  │ --- a/partial.rs");
         assert!(
             incomplete_text
                 .iter()
-                .any(|line| line == "│  … source truncated")
+                .any(|line| line == "  │ … source truncated")
         );
         assert!(!incomplete_text.iter().any(|line| line.contains("+1 -1")));
 
@@ -1765,7 +2195,7 @@ mod tests {
         assert!(
             !rendered
                 .iter()
-                .any(|line| content(line) == "File edit  completed")
+                .any(|line| content(line) == "• File edit  completed")
         );
 
         let edit_without_diff = [
@@ -1782,7 +2212,7 @@ mod tests {
         assert!(
             rendered
                 .iter()
-                .any(|line| content(line) == "File edit  completed")
+                .any(|line| content(line) == "• File edit  completed")
         );
 
         let patch_completion = [
@@ -1796,11 +2226,11 @@ mod tests {
             },
         ];
         let rendered = lines(&patch_completion, false);
-        assert_eq!(content(&rendered[0]), "Patch  completed");
+        assert_eq!(content(&rendered[0]), "• Patch  completed");
         assert!(
             rendered
                 .iter()
-                .any(|line| content(line) == "Edited  src/main.rs")
+                .any(|line| content(line) == "• Edited src/main.rs")
         );
     }
 
@@ -1813,5 +2243,331 @@ mod tests {
         let lines = lines(&entries, true);
         assert_eq!(content(&lines[0]), "read  ok    ready[2J");
         assert!(lines[0].spans.iter().all(|span| span.style.fg.is_none()));
+    }
+
+    #[test]
+    fn shell_commands_read_as_ran_with_their_exit_status() {
+        let entries = [
+            Entry {
+                label: "shell",
+                text: "npm test\nexit 0",
+            },
+            Entry {
+                label: "shell",
+                text: "cargo build\nexit 101",
+            },
+            Entry {
+                label: "tool",
+                text: "bash failed",
+            },
+        ];
+        let rendered = lines(&entries, false);
+        assert_eq!(content(&rendered[0]), "• Ran npm test", "success is silent");
+        assert_eq!(content(&rendered[1]), "✗ Ran cargo build");
+        assert_eq!(rendered[1].spans[0].style.fg, Some(WARNING));
+        assert_eq!(content(&rendered[2]), "  └ exit 101");
+        assert_eq!(rendered[2].spans[2].style.fg, Some(WARNING));
+        assert_eq!(content(&rendered[3]), "✗ Shell command  failed");
+        assert_eq!(rendered.len(), 4, "consecutive tool rows stay compact");
+    }
+
+    #[test]
+    fn resolved_approvals_are_one_row_not_the_whole_proposed_change() {
+        let entries = [
+            Entry {
+                label: "approval",
+                text: "Allowed once\ncomponents/theme-toggle.tsx",
+            },
+            Entry {
+                label: "approval",
+                text: "Denied\nrm -rf build",
+            },
+        ];
+        let rendered = lines(&entries, false);
+        assert_eq!(rendered.len(), 2, "consecutive decisions stay compact");
+        assert_eq!(
+            content(&rendered[0]),
+            "✓ Allowed once  components/theme-toggle.tsx"
+        );
+        assert_eq!(content(&rendered[1]), "✗ Denied  rm -rf build");
+        assert_eq!(rendered[1].spans[1].style.fg, Some(WARNING));
+    }
+
+    #[test]
+    fn allowed_approvals_fold_into_the_action_they_allowed() {
+        let entries = [
+            Entry {
+                label: "approval",
+                text: "Allowed in this project\ncargo check",
+            },
+            Entry {
+                label: "shell",
+                text: "cargo check\nexit 0",
+            },
+            Entry {
+                label: "approval",
+                text: "Allowed once\nsrc/new.rs",
+            },
+            Entry {
+                label: "tool",
+                text: "write_file completed",
+            },
+            Entry {
+                label: "diff",
+                text: "--- /dev/null\n+++ b/src/new.rs\n@@ -0,0 +1 @@\n+fn main() {}",
+            },
+            Entry {
+                label: "approval",
+                text: "Allowed for this session\nnpm test",
+            },
+        ];
+        let rendered = lines(&entries, false)
+            .iter()
+            .map(content)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rendered,
+            [
+                "• Ran cargo check",
+                "  └ allowed in this project",
+                "",
+                "• Created src/new.rs  +1",
+                "  │ @@ -0,0 +1 @@",
+                "  │ +fn main() {}",
+                "",
+                // Still running: the decision shows until its action lands.
+                "✓ Allowed for this session  npm test",
+            ]
+        );
+
+        // An approval whose action left no row of its own keeps its row.
+        let unfolded = [
+            Entry {
+                label: "approval",
+                text: "Allowed once\nStart 2 helpers",
+            },
+            Entry {
+                label: "assistant",
+                text: "Helpers are running.",
+            },
+        ];
+        let rendered = lines(&unfolded, false);
+        assert_eq!(content(&rendered[0]), "✓ Allowed once  Start 2 helpers");
+    }
+
+    #[test]
+    fn long_commands_are_cut_to_one_row_and_a_grant_is_noted_once() {
+        let command = "git status --short && git log --oneline -5 && git diff --stat HEAD~1";
+        let grant = "Allowed in this project\n";
+        let entries = [
+            Entry {
+                label: "approval",
+                text: &format!("{grant}{command}"),
+            },
+            Entry {
+                label: "shell",
+                text: &format!("{command}\nexit 0"),
+            },
+            Entry {
+                label: "approval",
+                text: &format!("{grant}ls"),
+            },
+            Entry {
+                label: "shell",
+                text: "ls\nexit 0",
+            },
+        ];
+        let opts = LineOpts {
+            plain: false,
+            width: Some(30),
+            pad_user: false,
+        };
+        let rendered = lines_with(&entries, opts)
+            .iter()
+            .map(content)
+            .collect::<Vec<_>>();
+        assert_eq!(rendered.len(), 3, "{rendered:?}");
+        assert!(rendered[0].starts_with("• Ran git status"));
+        assert!(rendered[0].ends_with('…'));
+        assert!(rendered[0].chars().count() <= 30);
+        assert_eq!(rendered[1], "  └ allowed in this project");
+        assert_eq!(
+            rendered[2], "• Ran ls",
+            "the repeated grant is not noted again"
+        );
+    }
+
+    #[test]
+    fn plain_failed_commands_use_an_ascii_tree_row() {
+        let entries = [Entry {
+            label: "shell",
+            text: "cargo test\nexit 101",
+        }];
+        let rendered = lines(&entries, true)
+            .iter()
+            .map(content)
+            .collect::<Vec<_>>();
+        assert_eq!(rendered, ["x Ran cargo test", "  `- exit 101"]);
+        assert!(rendered.iter().all(|row| row.is_ascii()));
+    }
+
+    fn long_command() -> &'static str {
+        "git status --short && git log --oneline -5 && git diff --stat HEAD~1 -- src/tui_view.rs src/tui_view/transcript.rs"
+    }
+
+    #[test]
+    fn long_commands_never_exceed_their_width() {
+        let text = format!("{}\nexit 0", long_command());
+        let failing = format!("{}\nexit 101", long_command());
+        let entries = [
+            Entry {
+                label: "shell",
+                text: &text,
+            },
+            Entry {
+                label: "shell",
+                text: &failing,
+            },
+            Entry {
+                label: "shell",
+                text: "echo 日本語日本語日本語日本語日本語日本語日本語日本語\nexit 0",
+            },
+        ];
+        for width in [11u16, 30, 60, 120] {
+            for plain in [false, true] {
+                let opts = LineOpts {
+                    plain,
+                    width: Some(width),
+                    pad_user: false,
+                };
+                for line in lines_with(&entries, opts) {
+                    if content(&line).contains("Ran") {
+                        assert!(
+                            line.width() <= usize::from(width),
+                            "{width} {plain}: {}",
+                            content(&line)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plain_tool_and_diff_rows_are_ascii() {
+        let patch = "diff --git a/src/main.rs b/src/main.rs\nindex 1..2 100644\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,10 +1,10 @@\n c1\n c2\n c3\n c4\n c5\n c6\n c7\n c8\n-before\n+after\n tail";
+        let denied = "Denied\nrm -rf build";
+        let grant = format!("Allowed in this project\n{}", long_command());
+        let ran = format!("{}\nexit 2", long_command());
+        let entries = [
+            Entry {
+                label: "approval",
+                text: &grant,
+            },
+            Entry {
+                label: "shell",
+                text: &ran,
+            },
+            Entry {
+                label: "approval",
+                text: denied,
+            },
+            Entry {
+                label: "tool",
+                text: "read_file completed",
+            },
+            Entry {
+                label: "diff",
+                text: patch,
+            },
+        ];
+        let opts = LineOpts {
+            plain: true,
+            width: Some(40),
+            pad_user: false,
+        };
+        for line in lines_with(&entries, opts) {
+            assert!(content(&line).is_ascii(), "{}", content(&line));
+        }
+    }
+
+    #[test]
+    fn a_failing_exit_gets_a_marker_and_a_tree_row_before_the_grant_note() {
+        let entries = [
+            Entry {
+                label: "approval",
+                text: "Allowed in this project\ncargo clippy",
+            },
+            Entry {
+                label: "shell",
+                text: "cargo clippy\nexit 101",
+            },
+            Entry {
+                label: "approval",
+                text: "Allowed in this project\ncargo test",
+            },
+            Entry {
+                label: "shell",
+                text: "cargo test\nexit 1",
+            },
+            Entry {
+                label: "shell",
+                text: "sleep 9\n",
+            },
+        ];
+        let rendered = lines(&entries, false)
+            .iter()
+            .map(content)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rendered,
+            [
+                "✗ Ran cargo clippy",
+                "  └ exit 101",
+                "  └ allowed in this project",
+                "✗ Ran cargo test",
+                "  └ exit 1",
+                "• Ran sleep 9",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_denied_row_is_warning_with_a_muted_subject() {
+        let entries = [Entry {
+            label: "approval",
+            text: "Denied\nrm -rf build",
+        }];
+        let rendered = lines(&entries, false);
+        assert_eq!(rendered[0].spans[0].content, "✗ ");
+        assert_eq!(rendered[0].spans[1].style.fg, Some(WARNING));
+        assert_eq!(rendered[0].spans[2].style.fg, Some(MUTED));
+    }
+
+    #[test]
+    fn long_patch_headings_hang_under_their_text_when_wrapped() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let entries = [Entry {
+            label: "diff",
+            text: "--- a/src/some/very/long/directory/name/that/keeps/going/file.rs\n+++ b/src/some/very/long/directory/name/that/keeps/going/file.rs\n@@ -1 +1 @@\n-a\n+b",
+        }];
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                draw_history(frame, area, &entries, false, None);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let row = |y: u16| -> String { (0..40).map(|x| buffer[(x, y)].symbol()).collect() };
+        let start = (0..10)
+            .find(|y| row(*y).starts_with("• Edited"))
+            .unwrap_or_else(|| panic!("no heading in {:?}", (0..10).map(row).collect::<Vec<_>>()));
+        let wrapped = row(start + 1);
+        assert!(
+            wrapped.starts_with("  ") && !wrapped.starts_with("   "),
+            "{wrapped:?}"
+        );
+        assert!(!wrapped.trim().is_empty());
     }
 }

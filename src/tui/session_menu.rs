@@ -10,7 +10,7 @@ use ratatui::widgets::{List, ListItem, ListState, Paragraph, Wrap};
 
 use crate::app::App;
 use crate::run_store::{RunRecord, RunStatus};
-use crate::tui_view::{MUTED, WARNING, accent, panel_block, sanitize_terminal, selected_style};
+use crate::tui_view::{MUTED, WARNING, panel_block, sanitize_terminal, selected_style};
 
 const MAX_SESSIONS: usize = 500;
 const MAX_FILTER_CHARS: usize = 160;
@@ -127,6 +127,33 @@ impl SessionMenu {
             filter: String::new(),
             selected_session,
         })
+    }
+
+    /// A menu over fixed rows, newest first, for rendering snapshot scenes.
+    #[cfg(test)]
+    pub(crate) fn fixture(rows: &[(&str, RunStatus, u64)], filter: &str) -> Self {
+        let sessions = rows
+            .iter()
+            .enumerate()
+            .map(|(index, (title, status, number))| Session {
+                key: format!("session-{index}"),
+                latest_attempt_id: format!("attempt-{index}"),
+                latest_number: Some(*number),
+                latest_created_ms: 0,
+                latest_updated_ms: 0,
+                status: *status,
+                title: (*title).to_owned(),
+                searchable: title.to_lowercase(),
+            })
+            .collect::<Vec<_>>();
+        let mut menu = Self {
+            selected_session: sessions.get(1).map(|session| session.key.clone()),
+            sessions,
+            matches: Vec::new(),
+            filter: filter.to_owned(),
+        };
+        menu.rebuild_matches();
+        menu
     }
 
     pub(super) fn key(&mut self, key: KeyEvent) -> MenuAction {
@@ -322,21 +349,23 @@ impl SessionMenu {
                 ]),
             ])
         } else {
-            let metadata = format!(
-                "{}{} {}",
-                if plain { " | " } else { " · " },
-                status,
-                attempt
-            );
+            // A fixed-width status column keeps the ids and states scannable.
+            let lead = if plain { " | " } else { "  " };
+            let status_cell = format!("{status:<11} ");
+            let attempt = format!("{attempt:>4}");
+            let metadata_width = Span::raw(lead).width()
+                + Span::raw(status_cell.as_str()).width()
+                + Span::raw(attempt.as_str()).width();
             let body_width = usize::from(width).saturating_sub(2);
-            let metadata_width = Span::raw(metadata.as_str()).width();
             let title_width = body_width.saturating_sub(metadata_width);
             let title = crate::tui_view::fit_label(title, title_width, plain);
             let gap = body_width.saturating_sub(Span::raw(title.as_str()).width() + metadata_width);
             ListItem::new(Line::from(vec![
                 Span::styled(title, foreground(Color::Reset, plain)),
                 Span::raw(" ".repeat(gap)),
-                Span::styled(metadata, foreground(status_color(session.status), plain)),
+                Span::raw(lead),
+                Span::styled(status_cell, foreground(status_color(session.status), plain)),
+                Span::styled(attempt, foreground(MUTED, plain)),
             ]))
         }
     }
@@ -431,9 +460,11 @@ fn status_label(status: RunStatus) -> &'static str {
 
 fn status_color(status: RunStatus) -> Color {
     match status {
-        RunStatus::Completed => accent(),
-        RunStatus::Failed | RunStatus::Stopped | RunStatus::Paused => WARNING,
-        RunStatus::Running | RunStatus::Interrupted => Color::Reset,
+        RunStatus::Completed | RunStatus::Stopped | RunStatus::Paused | RunStatus::Interrupted => {
+            MUTED
+        }
+        RunStatus::Failed => WARNING,
+        RunStatus::Running => Color::Reset,
     }
 }
 

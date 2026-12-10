@@ -1901,6 +1901,12 @@ async fn headless(
                     running: false,
                     ..
                 } if format == Format::Text && !config.quiet => eprintln!("tool {}", stderr_text(&name)),
+                Event::Shell { command, running: false, exit_code, timed_out }
+                    if format == Format::Text && !config.quiet => {
+                    let command = command.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let outcome = crate::agent::shell_outcome(exit_code, timed_out);
+                    eprintln!("ran `{}` ({outcome})", stderr_text(&command));
+                }
                 _ => {}
                 }
             },

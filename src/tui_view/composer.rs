@@ -5,12 +5,11 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Padding, Paragraph, Widget, Wrap};
 
-use super::{MUTED, TEXT, accent, foreground, sanitize_terminal, strong};
+use super::{
+    MUTED, SURFACE, SURFACE_HINT, SURFACE_TEXT, TEXT, accent, foreground, sanitize_terminal, strong,
+};
 
 const MAX_HEIGHT: u16 = 6;
-const STRIP_BACKGROUND: Color = Color::Rgb(64, 68, 77);
-const STRIP_FOREGROUND: Color = Color::Rgb(232, 235, 241);
-const STRIP_HINT: Color = Color::Rgb(176, 181, 190);
 const CURSOR_BACKGROUND: Color = Color::Rgb(255, 255, 255);
 
 pub(super) struct Composer<'a> {
@@ -24,8 +23,9 @@ impl Composer<'_> {
     /// Return the preferred height, including the strip's vertical padding.
     pub(super) fn height(&self, width: u16) -> u16 {
         let vertical_padding = u16::from(!self.plain) * 2;
-        let content_width = self.content_width(width);
-        let lines = self.lines();
+        let gutter = self.gutter(self.content_width(width));
+        let content_width = self.content_width(width) - gutter;
+        let lines = self.body_lines(gutter).0;
         let logical_rows = lines.len();
         let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
         let rows = if paragraph.line_width() <= usize::from(content_width) {
@@ -64,15 +64,54 @@ impl Composer<'_> {
             return;
         }
 
-        let paragraph = Paragraph::new(self.lines())
+        // The marker sits in a two-column gutter so wrapped rows hang under
+        // the text, exactly like the sent message in the transcript.
+        let gutter = self.gutter(inside.width);
+        let text_width = inside.width - gutter;
+        let (body, prefixes) = self.body_lines(gutter);
+        let mut starts = Vec::with_capacity(body.len());
+        let mut row = 0usize;
+        for line in &body {
+            starts.push(row);
+            row += wrapped_line_count_of(line, text_width);
+        }
+        let paragraph = Paragraph::new(body)
             .wrap(Wrap { trim: false })
             .style(self.text_style());
-        let cursor_row = self.cursor_row(&paragraph, inside.width);
+        let cursor_row = self.cursor_row(&paragraph, text_width, gutter > 0);
         let scroll = cursor_row
             .saturating_sub(usize::from(inside.height.saturating_sub(1)))
             .min(usize::from(u16::MAX)) as u16;
 
-        frame.render_widget(paragraph.scroll((scroll, 0)), inside);
+        let text_area = Rect::new(inside.x + gutter, inside.y, text_width, inside.height);
+        frame.render_widget(paragraph.scroll((scroll, 0)), text_area);
+        for (start, prefix) in starts.into_iter().zip(prefixes) {
+            let Some(y) = start.checked_sub(usize::from(scroll)) else {
+                continue;
+            };
+            if y < usize::from(inside.height) {
+                let area = Rect::new(inside.x, inside.y + y as u16, gutter, 1);
+                frame.render_widget(Paragraph::new(Line::from(prefix)), area);
+            }
+        }
+    }
+
+    /// Width of the marker column; narrow strips keep it inline instead.
+    fn gutter(&self, content_width: u16) -> u16 {
+        if content_width > 4 { 2 } else { 0 }
+    }
+
+    /// The draft lines with their leading marker span split off when a
+    /// gutter is in use.
+    fn body_lines(&self, gutter: u16) -> (Vec<Line<'_>>, Vec<Span<'_>>) {
+        let mut lines = self.lines();
+        let mut prefixes = Vec::new();
+        if gutter > 0 {
+            for line in &mut lines {
+                prefixes.push(line.spans.remove(0));
+            }
+        }
+        (lines, prefixes)
     }
 
     fn safe_parts(&self) -> (String, String) {
@@ -91,14 +130,26 @@ impl Composer<'_> {
             .chars()
             .all(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
         {
-            let mut spans = vec![
-                Span::styled(self.marker(), foreground(accent(), self.plain)),
-                Span::styled(self.caret(), self.caret_style()),
-            ];
-            if self.plain {
-                spans.push(Span::raw(" "));
+            let mut spans = vec![Span::styled(
+                self.marker(),
+                foreground(accent(), self.plain),
+            )];
+            // Rich mode lays the cursor over the hint's first character so the
+            // hint starts in the same column as typed text (and a sent message).
+            let first = self.hint.chars().next().filter(|_| !self.plain);
+            if let Some(first) = first {
+                spans.push(Span::styled(first.to_string(), self.caret_style()));
+                spans.push(Span::styled(
+                    self.hint[first.len_utf8()..].to_owned(),
+                    self.hint_style(),
+                ));
+            } else {
+                spans.push(Span::styled(self.caret(), self.caret_style()));
+                if self.plain {
+                    spans.push(Span::raw(" "));
+                }
+                spans.push(Span::styled(self.hint, self.hint_style()));
             }
-            spans.push(Span::styled(self.hint, self.hint_style()));
             return vec![Line::from(spans)];
         }
 
@@ -145,7 +196,7 @@ impl Composer<'_> {
         lines
     }
 
-    fn cursor_row(&self, paragraph: &Paragraph<'_>, width: u16) -> usize {
+    fn cursor_row(&self, paragraph: &Paragraph<'_>, width: u16, gutter: bool) -> usize {
         if self.prompt.is_empty() {
             return 0;
         }
@@ -162,7 +213,7 @@ impl Composer<'_> {
                 .count();
         }
 
-        let estimate = self.estimated_cursor_row(width);
+        let estimate = self.estimated_cursor_row(width, gutter);
         let probe_start = estimate.saturating_sub(3).min(usize::from(u16::MAX)) as u16;
         let probe_area = Rect::new(0, 0, width.max(1), 7);
         let mut probe = Buffer::empty(probe_area);
@@ -184,7 +235,7 @@ impl Composer<'_> {
             .unwrap_or(estimate)
     }
 
-    fn estimated_cursor_row(&self, width: u16) -> usize {
+    fn estimated_cursor_row(&self, width: u16, gutter: bool) -> usize {
         let (before, _) = self.safe_parts();
         let caret = self.caret();
         let wrap_width = width.max(1);
@@ -198,12 +249,20 @@ impl Composer<'_> {
         let mut row = 0;
         if let Some(completed) = completed {
             for (index, line) in completed.split('\n').enumerate() {
-                let prefix = if index == 0 { self.marker() } else { "  " };
+                let prefix = if gutter {
+                    ""
+                } else if index == 0 {
+                    self.marker()
+                } else {
+                    "  "
+                };
                 row += wrapped_line_count(&format!("{prefix}{line}"), wrap_width);
             }
         }
 
-        let prefix = if completed.is_some() {
+        let prefix = if gutter {
+            ""
+        } else if completed.is_some() {
             "  "
         } else {
             self.marker()
@@ -236,7 +295,7 @@ impl Composer<'_> {
         if self.plain {
             Style::new()
         } else {
-            Style::new().bg(STRIP_BACKGROUND)
+            Style::new().bg(SURFACE)
         }
     }
 
@@ -244,7 +303,7 @@ impl Composer<'_> {
         if self.plain {
             foreground(TEXT, true)
         } else {
-            Style::new().fg(STRIP_FOREGROUND)
+            Style::new().fg(SURFACE_TEXT)
         }
     }
 
@@ -253,7 +312,7 @@ impl Composer<'_> {
             strong(accent(), true)
         } else {
             Style::new()
-                .fg(STRIP_BACKGROUND)
+                .fg(SURFACE)
                 .bg(CURSOR_BACKGROUND)
                 .add_modifier(Modifier::BOLD)
         }
@@ -263,7 +322,7 @@ impl Composer<'_> {
         if self.plain {
             foreground(MUTED, true)
         } else {
-            Style::new().fg(STRIP_HINT)
+            Style::new().fg(SURFACE_HINT)
         }
     }
 
@@ -282,6 +341,13 @@ fn wrapped_line_count(text: &str, width: u16) -> usize {
     Paragraph::new(Line::raw(text))
         .wrap(Wrap { trim: false })
         .line_count(width.max(1))
+}
+
+fn wrapped_line_count_of(line: &Line<'_>, width: u16) -> usize {
+    Paragraph::new(line.clone())
+        .wrap(Wrap { trim: false })
+        .line_count(width.max(1))
+        .max(1)
 }
 
 fn display_width(text: &str) -> usize {
@@ -392,9 +458,42 @@ mod tests {
             hint: "",
         };
 
-        // The whole word moves below the prompt marker at width 5. The
-        // one-row viewport must scroll to the caret inside that moved word.
-        assert_eq!(rendered_caret_row(&composer, 5, 2), Some(1));
+        // The marker has its own two-column gutter, so the word starts on the
+        // first row and wraps in the three remaining columns; the caret
+        // inside it is on that first row.
+        assert_eq!(rendered_caret_row(&composer, 5, 2), Some(0));
+        // A word longer than the row pushes the caret onto the second row.
+        let late = Composer {
+            cursor: 4,
+            ..composer
+        };
+        assert_eq!(rendered_caret_row(&late, 5, 2), Some(1));
+    }
+
+    #[test]
+    fn wrapped_draft_rows_hang_under_the_text_not_the_marker() {
+        let prompt = "alpha beta gamma delta epsilon";
+        let composer = Composer {
+            prompt,
+            cursor: 0,
+            plain: false,
+            hint: "",
+        };
+        let backend = TestBackend::new(16, 5);
+        let mut terminal = Terminal::new(backend).expect("test backend");
+        terminal
+            .draw(|frame| composer.draw(frame, frame.area()))
+            .expect("draw composer");
+        let buffer = terminal.backend().buffer();
+        let row = |y: u16| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        };
+        assert!(row(1).starts_with(" › "), "{:?}", row(1));
+        let second = row(2);
+        assert!(second.starts_with("   "), "{second:?}");
+        assert!(!second.trim().is_empty());
     }
 
     #[test]
@@ -430,16 +529,16 @@ mod tests {
         assert_eq!(buffer[(0, 0)].symbol(), " ");
         assert_eq!(buffer[(width - 1, 0)].symbol(), " ");
         assert_eq!(buffer[(0, 1)].symbol(), " ");
-        assert_eq!(buffer[(0, 1)].bg, STRIP_BACKGROUND);
-        assert_eq!(buffer[(width - 1, 1)].bg, STRIP_BACKGROUND);
+        assert_eq!(buffer[(0, 1)].bg, SURFACE);
+        assert_eq!(buffer[(width - 1, 1)].bg, SURFACE);
         assert_eq!(buffer[(1, 1)].symbol(), "›");
-        assert_eq!(buffer[(3, 1)].symbol(), "█");
-        assert_eq!(buffer[(3, 1)].fg, STRIP_BACKGROUND);
+        assert_eq!(buffer[(3, 1)].symbol(), "A");
+        assert_eq!(buffer[(3, 1)].fg, SURFACE);
         assert_eq!(buffer[(3, 1)].bg, CURSOR_BACKGROUND);
-        assert_eq!(buffer[(4, 1)].symbol(), "A");
-        assert_eq!(buffer[(4, 1)].fg, STRIP_HINT);
+        assert_eq!(buffer[(4, 1)].symbol(), "s");
+        assert_eq!(buffer[(4, 1)].fg, SURFACE_HINT);
         let row: String = (0..width).map(|x| buffer[(x, 1)].symbol()).collect();
-        assert!(row.contains("› █Ask about this folder"));
+        assert!(row.contains("› Ask about this folder"));
     }
 
     #[test]
@@ -458,10 +557,10 @@ mod tests {
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(1, 1)].symbol(), "›");
         assert_eq!(buffer[(3, 1)].symbol(), "t");
-        assert_eq!(buffer[(3, 1)].fg, STRIP_FOREGROUND);
-        assert_eq!(buffer[(3, 1)].bg, STRIP_BACKGROUND);
+        assert_eq!(buffer[(3, 1)].fg, SURFACE_TEXT);
+        assert_eq!(buffer[(3, 1)].bg, SURFACE);
         assert_eq!(buffer[(5, 1)].symbol(), "p");
-        assert_eq!(buffer[(5, 1)].fg, STRIP_BACKGROUND);
+        assert_eq!(buffer[(5, 1)].fg, SURFACE);
         assert_eq!(buffer[(5, 1)].bg, CURSOR_BACKGROUND);
         assert_eq!(buffer[(6, 1)].symbol(), "e");
 
@@ -492,7 +591,7 @@ mod tests {
 
         let row = composer.lines().remove(0);
         let rendered: String = row.spans.iter().map(|span| span.content.as_ref()).collect();
-        assert_eq!(rendered, "› █Ask about this folder");
+        assert_eq!(rendered, "› Ask about this folder");
     }
 
     #[test]
@@ -594,7 +693,7 @@ mod tests {
 
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(0, 0)].symbol(), " ");
-        assert_eq!(buffer[(0, 1)].bg, STRIP_BACKGROUND);
+        assert_eq!(buffer[(0, 1)].bg, SURFACE);
         assert!(rendered_caret_row(&composer, width, height).is_some());
     }
 }

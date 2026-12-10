@@ -5,6 +5,10 @@ mod approval;
 mod composer;
 mod guide;
 mod ignition;
+#[cfg(test)]
+mod qa_tests;
+#[cfg(test)]
+mod scenes;
 mod sidebar;
 mod status_strip;
 mod transcript;
@@ -110,6 +114,8 @@ pub struct View<'a> {
     pub observing: bool,
     pub spinner: Option<usize>,
     pub elapsed_seconds: Option<u64>,
+    /// Tokens generated so far in the running reply, shown beside the timer.
+    pub output_tokens: Option<u64>,
     pub prompt: &'a str,
     pub cursor: usize,
     pub transcript: &'a [Entry<'a>],
@@ -151,6 +157,21 @@ pub fn sanitize_terminal(text: &str) -> String {
 const TEXT: Color = Color::Reset;
 pub(crate) const MUTED: Color = Color::Indexed(246);
 pub(crate) const BORDER: Color = Color::Indexed(240);
+/// One shared shaded surface: composer, sent user message and approval card.
+pub(crate) const SURFACE: Color = Color::Rgb(64, 68, 77);
+pub(crate) const SURFACE_TEXT: Color = Color::Rgb(232, 235, 241);
+pub(crate) const SURFACE_HINT: Color = Color::Rgb(176, 181, 190);
+
+/// Soft tone for inline code in assistant text: a blend of the brand colour
+/// and a neutral grey, so code is distinct without shouting.
+pub(crate) fn code_tone() -> Color {
+    let (r, g, b) = match accent() {
+        Color::Rgb(r, g, b) => (r, g, b),
+        _ => (255, 79, 184),
+    };
+    let mix = |a: u8, n: u8| ((u16::from(a) * 20 + u16::from(n) * 80) / 100) as u8;
+    Color::Rgb(mix(r, 200), mix(g, 204), mix(b, 212))
+}
 pub(crate) fn accent() -> Color {
     use crate::theme::Theme;
     match Theme::current() {
@@ -159,6 +180,7 @@ pub(crate) fn accent() -> Color {
         Theme::Glacier => Color::Rgb(130, 201, 255),
         Theme::Chartreuse => Color::Rgb(194, 230, 107),
         Theme::Lagoon => Color::Rgb(69, 215, 185),
+        Theme::Lite => Color::Rgb(214, 223, 240),
     }
 }
 pub(crate) const WARNING: Color = Color::Rgb(255, 118, 108);
@@ -275,14 +297,19 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
         1
     };
     let show_activity = active && notice.is_none() && view.approval.is_none() && area.height >= 8;
-    let activity_height = u16::from(show_activity);
-    let plan_height = u16::from(
-        !view.plan.is_empty()
-            && view.sidebar.is_none()
-            && area.height >= 11
-            && notice.is_none()
-            && view.approval.is_none(),
-    );
+    // Roomy terminals keep one blank row between the activity line and the
+    // composer, and between the transcript and the plan summary.
+    let roomy = area.height >= 16;
+    let activity_height = u16::from(show_activity) * (1 + u16::from(roomy && !view.plain));
+    let plan_visible = !view.plan.is_empty()
+        && view.sidebar.is_none()
+        && area.height >= 11
+        && notice.is_none()
+        && view.approval.is_none();
+    // A spacer above the summary, and below it too unless the activity row
+    // (which brings its own spacer) follows.
+    let plan_height = u16::from(plan_visible)
+        * (1 + u16::from(roomy) + u16::from(roomy && !show_activity && !view.plain));
     let fixed =
         header + notice_height + activity_height + plan_height + approval_height + footer_height;
     let body_min = u16::from(
@@ -337,10 +364,24 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
     if !welcome && header > 0 {
         draw_header(frame, view, rows[0], !show_activity);
     }
-    let (transcript_area, sidebar_area, sidebar_stacked) = if view.sidebar.is_some() {
-        sidebar::split_body(rows[1])
+    let lead_role = view
+        .configured_roles
+        .first()
+        .map_or("Assistant", |role| role.name.as_str());
+    let (transcript_area, sidebar_area, sidebar_stacked) = if let Some(rail) = &view.sidebar {
+        sidebar::split_body(rows[1], sidebar::stacked_rows(rail, view.plan, lead_role))
     } else {
         (rows[1], None, false)
+    };
+    // Keep one quiet row between the conversation and an approval card so
+    // the last message never touches the decision surface.
+    let transcript_area = if view.approval.is_some() && !view.plain && transcript_area.height > 6 {
+        Rect {
+            height: transcript_area.height - 1,
+            ..transcript_area
+        }
+    } else {
+        transcript_area
     };
     let transcript_limit = if !view.transcript.is_empty() {
         transcript::draw_history(
@@ -359,10 +400,6 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
     let sidebar_limit =
         if let (Some(area), Some(sidebar_view)) = (sidebar_area, view.sidebar.as_ref()) {
             frame.render_widget(Clear, area);
-            let lead_role = view
-                .configured_roles
-                .first()
-                .map_or("Assistant", |role| role.name.as_str());
             Some(sidebar::draw(
                 frame,
                 area,
@@ -379,11 +416,20 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
         draw_notice(frame, view.plain, item, rows[2]);
     }
     if plan_height > 0 {
-        draw_plan_summary(frame, view, rows[3]);
+        let row = Rect {
+            y: rows[3].y + u16::from(roomy),
+            height: 1,
+            ..rows[3]
+        };
+        draw_plan_summary(frame, view, row);
     }
     draw_commands(frame, view, rows[4]);
     if show_activity {
-        frame.render_widget(Paragraph::new(status_line(view, rows[5].width)), rows[5]);
+        let row = Rect {
+            height: 1,
+            ..rows[5]
+        };
+        frame.render_widget(Paragraph::new(status_line(view, row.width)), row);
     }
     if let Some(approval) = view.approval {
         frame.render_widget(Clear, rows[6]);
@@ -423,7 +469,9 @@ fn draw_overlay(
     notice: Option<&Entry<'_>>,
 ) -> ScrollLimit {
     let max_height = area.height;
-    let header = if area.height >= 8 { 2 } else { 1 };
+    // The footer already carries model and session identity, so overlays keep
+    // just the title row, with one quiet spacer row when there is room.
+    let header = if area.height >= 20 { 2 } else { 1 };
     let fixed = header + u16::from(notice.is_some()) + 1;
     let available = Rect {
         height: max_height.saturating_sub(fixed),
@@ -440,7 +488,15 @@ fn draw_overlay(
             Constraint::Length(1),
         ])
         .split(Rect { height, ..area });
-        draw_header(frame, view, rows[0], true);
+        draw_header(
+            frame,
+            view,
+            Rect {
+                height: 1,
+                ..rows[0]
+            },
+            true,
+        );
         if let Some(item) = notice {
             draw_notice(frame, view.plain, item, rows[2]);
         }
@@ -495,14 +551,27 @@ fn draw_overlay(
                 chrome.saturating_add(count.min(usize::from(u16::MAX)) as u16),
             );
             let limit = scroll_limit(count, panel.inner(room).height);
-            frame.render_widget(text.scroll(((*scroll).min(limit), 0)).block(panel), room);
+            let scroll = (*scroll).min(limit);
+            // Say so when the panel is clipped instead of just cutting off.
+            let panel = if scroll < limit {
+                let more = if view.plain {
+                    " ... more "
+                } else {
+                    " ↓ more "
+                };
+                panel
+                    .title_bottom(Line::styled(more, foreground(MUTED, view.plain)).right_aligned())
+            } else {
+                panel
+            };
+            frame.render_widget(text.scroll((scroll, 0)).block(panel), room);
             ScrollLimit::Details(limit)
         }
     }
 }
 
 pub(crate) fn panel_block(title: &str, plain: bool, area: Rect) -> Block<'static> {
-    let mut block = Block::new().title(Line::styled(format!(" {title} "), strong(accent(), plain)));
+    let mut block = Block::new().title(Line::styled(format!(" {title} "), strong(TEXT, plain)));
     if area.width >= 30 && area.height >= 6 && !plain {
         block = block
             .borders(Borders::ALL)
@@ -536,7 +605,7 @@ fn scroll_limit(wrapped_lines: usize, visible_rows: u16) -> u16 {
 
 fn draw_notice(frame: &mut Frame<'_>, plain: bool, item: &Entry<'_>, area: Rect) {
     let line = Line::from(vec![
-        Span::styled(format!(" {}  ", item.label), strong(WARNING, plain)),
+        Span::styled(format!("  {}  ", item.label), strong(WARNING, plain)),
         Span::styled(oneline(item.text), foreground(TEXT, plain)),
     ]);
     frame.render_widget(Paragraph::new(line), area);
@@ -599,25 +668,6 @@ fn draw_header(frame: &mut Frame<'_>, view: &View<'_>, area: Rect, show_status: 
         heading.push(Span::raw("  "));
     }
     heading.push(Span::styled(crate::brand::NAME, strong(TEXT, plain)));
-    if view.permission_mode.native()
-        || view.permission_mode == crate::permissions::Mode::BypassPermissions
-    {
-        let elevated = matches!(
-            view.permission_mode,
-            crate::permissions::Mode::Yolo | crate::permissions::Mode::BypassPermissions
-        );
-        if elevated || area.width >= 64 {
-            heading.push(Span::raw("  "));
-            heading.push(Span::styled(
-                view.permission_mode.label(),
-                if elevated {
-                    strong(WARNING, plain)
-                } else {
-                    foreground(MUTED, plain)
-                },
-            ));
-        }
-    }
     // State belongs near the brand so terminal window controls cannot cover it.
     if area.width >= 24 {
         let gap = if area.width < 60 { "  " } else { "   " };
@@ -708,7 +758,7 @@ fn delegate_spans(view: &View<'_>, room: usize) -> Vec<Span<'static>> {
     }
     let mut spans = vec![
         Span::styled(marker, strong(accent(), plain)),
-        Span::styled(count, foreground(TEXT, plain)),
+        Span::styled(count, foreground(accent(), plain)),
     ];
     if short + 2 + Span::raw(roles.as_str()).width() <= room {
         spans.push(Span::raw("  "));
@@ -825,8 +875,16 @@ fn draw_team(frame: &mut Frame<'_>, plain: bool, team: &TeamView<'_>, area: Rect
         Layout::horizontal([Constraint::Length(29), Constraint::Min(1)]).split(body)
     } else {
         let roster_height = (team.roles.len().min(4) as u16).min(body.height.saturating_sub(1));
-        Layout::vertical([Constraint::Length(roster_height), Constraint::Min(1)]).split(body)
+        // One quiet row keeps the roster from reading as part of the details.
+        let spacer = u16::from(roster_height > 0 && body.height > roster_height + 2);
+        Layout::vertical([
+            Constraint::Length(roster_height),
+            Constraint::Length(spacer),
+            Constraint::Min(1),
+        ])
+        .split(body)
     };
+    let detail_pane = panes[panes.len() - 1];
     if panes[0].height > 0 {
         let visible = usize::from(panes[0].height);
         let start = team.selected.saturating_sub(visible.saturating_sub(1));
@@ -863,12 +921,12 @@ fn draw_team(frame: &mut Frame<'_>, plain: bool, team: &TeamView<'_>, area: Rect
         frame.render_widget(Paragraph::new(roles), panes[0]);
     }
     let details = team_details_block(wide, plain);
-    let room = details.inner(panes[1]);
+    let room = details.inner(detail_pane);
     let text = Paragraph::new(sanitize_terminal(team.details)).wrap(Wrap { trim: true });
     let limit = paragraph_limit(&text, room);
     frame.render_widget(
         text.scroll((team.scroll.min(limit), 0)).block(details),
-        panes[1],
+        detail_pane,
     );
     limit
 }
@@ -897,7 +955,9 @@ fn team_panel_height(plain: bool, team: &TeamView<'_>, width: u16) -> u16 {
     let body_rows = if wide {
         detail_rows.max(role_rows).max(1)
     } else {
-        role_rows.saturating_add(detail_rows.max(1))
+        role_rows
+            .saturating_add(u16::from(role_rows > 0))
+            .saturating_add(detail_rows.max(1))
     };
     body_rows.saturating_add(area.height.saturating_sub(body.height))
 }
@@ -916,7 +976,10 @@ fn team_details_block(wide: bool, plain: bool) -> Block<'static> {
 fn append_context(context: &mut Vec<Span<'static>>, text: String, plain: bool) {
     if !text.is_empty() {
         if !context.is_empty() {
-            context.push(Span::styled("  ·  ", foreground(MUTED, plain)));
+            context.push(Span::styled(
+                if plain { "  |  " } else { "  ·  " },
+                foreground(MUTED, plain),
+            ));
         }
         context.push(Span::styled(text, foreground(MUTED, plain)));
     }
@@ -1004,7 +1067,7 @@ fn draw_workspace(frame: &mut Frame<'_>, view: &View<'_>, area: Rect, welcome: b
 
     let shortcuts = WORKSPACE_SHORTCUTS.map(|(label, key, _)| {
         Line::from(vec![
-            Span::styled(format!("{key:8}"), strong(accent(), plain)),
+            Span::styled(format!("{key:8}"), strong(TEXT, plain)),
             Span::styled(label, foreground(TEXT, plain)),
         ])
     });
@@ -1052,15 +1115,16 @@ fn draw_plan_summary(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
     } else {
         "Unfinished plan"
     };
-    let tone = if done == total || active || paused {
-        accent()
-    } else {
-        WARNING
-    };
-    let mut spans = vec![
-        Span::styled(title, strong(tone, plain)),
-        Span::styled(format!("  {done}/{total}"), foreground(MUTED, plain)),
-    ];
+    let unfinished = done != total && !active && !paused;
+    let mut spans = Vec::new();
+    if unfinished {
+        spans.push(Span::styled("! ", strong(WARNING, plain)));
+    }
+    spans.push(Span::styled(title, strong(TEXT, plain)));
+    spans.push(Span::styled(
+        format!("  {done}/{total}"),
+        foreground(MUTED, plain),
+    ));
     if let Some(step) = view
         .plan
         .iter()
@@ -1071,13 +1135,16 @@ fn draw_plan_summary(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
                 .find(|step| step.status == StepStatus::Pending)
         })
     {
-        spans.push(Span::styled("  ·  ", foreground(BORDER, plain)));
+        spans.push(Span::styled(
+            if plain { "  -  " } else { "  ·  " },
+            foreground(BORDER, plain),
+        ));
         spans.push(Span::styled(oneline(&step.task), foreground(TEXT, plain)));
     }
     let panes = Layout::horizontal([Constraint::Min(0), Constraint::Length(6)]).split(area);
     frame.render_widget(Paragraph::new(Line::from(spans)), panes[0]);
     frame.render_widget(
-        Paragraph::new(Line::styled("/plan", strong(accent(), plain))).right_aligned(),
+        Paragraph::new(Line::styled("/plan", foreground(MUTED, plain))).right_aligned(),
         panes[1],
     );
 }
@@ -1087,10 +1154,6 @@ fn draw_commands(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
         return;
     }
     let plain = view.plain;
-    let area = area.inner(Margin {
-        horizontal: u16::from(area.width >= 30),
-        vertical: 0,
-    });
     if view.commands.is_empty() {
         frame.render_widget(
             Paragraph::new("No matching commands").style(foreground(MUTED, plain)),
@@ -1112,7 +1175,8 @@ fn draw_commands(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
     let mut lines = Vec::new();
     if title_rows != 0 {
         lines.push(Line::from(vec![
-            Span::styled("Commands", strong(accent(), plain)),
+            Span::raw("  "),
+            Span::styled("Commands", strong(TEXT, plain)),
             Span::styled(
                 format!(
                     "   {}/{}{}",
@@ -1139,7 +1203,7 @@ fn draw_commands(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
         let line = Line::from(vec![
             Span::styled(
                 format!("{marker}{:name_width$}  ", oneline(item.label)),
-                strong(if active { accent() } else { TEXT }, plain),
+                strong(TEXT, plain),
             ),
             Span::styled(oneline(item.text), foreground(MUTED, plain)),
         ]);
@@ -1185,11 +1249,7 @@ fn draw_footer(
     } else if let Some(panel) = &view.panel {
         match panel {
             PanelView::Team(_) => &[("Esc", "back"), ("↑/↓", "roles"), ("PgUp/Dn", "details")],
-            PanelView::Model(_) => &[
-                ("Tab", "model/effort"),
-                ("Enter", "apply"),
-                ("Esc", "cancel"),
-            ],
+            PanelView::Model(picker) => picker.footer_hints(),
             PanelView::Sessions(_) => &[("↑/↓", "select"), ("Enter", "open"), ("Esc", "back")],
             PanelView::Info { .. } => &[("Esc", "back"), ("↑/↓", "scroll"), ("PgUp/Dn", "page")],
         }
@@ -1214,28 +1274,21 @@ fn draw_footer(
     } else if view.prompt.starts_with('!') && !view.busy && !view.observing {
         &[("Enter", "open local shell"), ("Ctrl+U", "clear")]
     } else if lines_below > 0 && view.busy {
-        &[("Esc", "stop"), ("Ctrl+End", "latest"), ("PgDn", "down")]
+        if area.width < 90 {
+            &[("Esc", "stop"), ("Ctrl+End", "latest")]
+        } else {
+            &[("Esc", "stop"), ("Ctrl+End", "latest"), ("PgDn", "down")]
+        }
     } else if lines_below > 0 {
         &[("Ctrl+End", "latest"), ("PgDn", "down")]
     } else if view.busy {
-        &[
-            ("Esc", "stop"),
-            ("F1", "keys"),
-            ("Ctrl+T", "team"),
-            ("Ctrl+L", "activity"),
-        ]
+        &[("Esc", "stop"), ("F1", "keys")]
     } else if view.observing {
-        &[
-            ("/stop", "stop session"),
-            ("Ctrl+O", "sessions"),
-            ("PgUp/Dn", "scroll"),
-            ("F1", "keys"),
-        ]
+        &[("/stop", "stop session"), ("F1", "keys")]
     } else if matches!(view.status, "failed" | "interrupted" | "stopped") {
         &[
             ("Enter", "send follow-up"),
             ("Ctrl+L", "activity"),
-            ("Ctrl+O", "sessions"),
             ("F1", "keys"),
         ]
     } else if !has_conversation(view.transcript) && view.attempt.is_none() {
@@ -1251,9 +1304,20 @@ fn draw_footer(
             ("Enter", "send"),
             ("/", "commands"),
             ("Ctrl+O", "sessions"),
-            ("Ctrl+T", "team"),
             ("F1", "keys"),
         ]
+    };
+
+    // Quiet footer: two hints while working, four when idle.
+    let hints = if view.panel.is_none()
+        && view.approval.is_none()
+        && notice.is_none()
+        && !view.command_palette_open
+    {
+        let cap = if view.busy || view.observing { 2 } else { 4 };
+        &hints[..hints.len().min(cap)]
+    } else {
+        hints
     };
 
     let area = if view.panel.is_none()
@@ -1266,11 +1330,20 @@ fn draw_footer(
     } else {
         area
     };
-    let gap = if area.width < 64 { "  " } else { "  ·  " };
+    let gap = if area.width < 64 {
+        "  "
+    } else if view.plain {
+        "  |  "
+    } else {
+        "  ·  "
+    };
+    // Narrow rows reserve room for one hint so the model name stays whole.
     let needed_hints = if usage.is_some() {
         0
-    } else if notice == Some("Approval") || area.width < 64 {
+    } else if notice == Some("Approval") {
         2.min(hints.len())
+    } else if area.width < 64 {
+        1.min(hints.len())
     } else {
         usize::from(!hints.is_empty())
     };
@@ -1322,7 +1395,7 @@ fn draw_footer(
             spans.push(Span::styled(usage, foreground(TEXT, view.plain)));
         }
     } else {
-        for (index, (key, description)) in hints.iter().enumerate() {
+        for (key, description) in hints.iter() {
             let required = Line::from(*key).width()
                 + description.len()
                 + 1
@@ -1333,14 +1406,7 @@ fn draw_footer(
             if width != 0 {
                 spans.push(Span::styled(gap, foreground(MUTED, view.plain)));
             }
-            spans.push(Span::styled(
-                *key,
-                if index == 0 {
-                    strong(accent(), view.plain)
-                } else {
-                    foreground(TEXT, view.plain)
-                },
-            ));
+            spans.push(Span::styled(*key, foreground(TEXT, view.plain)));
             spans.push(Span::styled(
                 format!(" {description}"),
                 foreground(MUTED, view.plain),
@@ -1394,7 +1460,7 @@ mod tests {
     use ratatui::backend::TestBackend;
     use std::path::PathBuf;
 
-    fn sample<'a>(plain: bool) -> View<'a> {
+    pub(super) fn sample<'a>(plain: bool) -> View<'a> {
         const TRANSCRIPT: [Entry<'static>; 3] = [
             Entry {
                 label: "user",
@@ -1425,6 +1491,7 @@ mod tests {
             observing: false,
             spinner: None,
             elapsed_seconds: None,
+            output_tokens: None,
             prompt: "fix the failing test",
             cursor: "fix the failing test".len(),
             commands: &[],
@@ -1466,11 +1533,12 @@ mod tests {
         assert!(footer.contains("~42.2 tok/s"), "{footer}");
         let narrow = render(60, 15, &view);
         let footer = narrow.lines().last().unwrap();
-        assert!(
-            footer.contains("ctx 3.2k") && footer.contains("tok/s"),
-            "{footer}"
-        );
+        // Speed is the first measurement dropped on a narrow row.
+        assert!(footer.contains("ctx 3.2k"), "{footer}");
+        assert!(!footer.contains("tok/s"), "{footer}");
         assert!(!footer.contains("128k"));
+        let medium = render(96, 15, &view);
+        assert!(medium.lines().last().unwrap().contains("tok/s"));
     }
 
     fn buffer_text(backend: &TestBackend) -> String {
@@ -1490,7 +1558,11 @@ mod tests {
         buffer_text(terminal.backend())
     }
 
-    fn render_terminal(width: u16, height: u16, view: &View<'_>) -> Terminal<TestBackend> {
+    pub(super) fn render_terminal(
+        width: u16,
+        height: u16,
+        view: &View<'_>,
+    ) -> Terminal<TestBackend> {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("test backend");
         terminal
@@ -1557,6 +1629,74 @@ mod tests {
         assert_eq!(buf[(41, y + 1)].bg, transcript::USER_BAND);
         let (_, reply_y) = locate(terminal.backend(), "Ready.").unwrap();
         assert_ne!(buf[(41, reply_y)].bg, transcript::USER_BAND);
+    }
+
+    fn user_view<'a>(entries: &'a [Entry<'a>]) -> View<'a> {
+        let mut view = sample(false);
+        view.transcript = entries;
+        view.approval = None;
+        view
+    }
+
+    #[test]
+    fn user_band_is_padded_like_the_composer() {
+        let entries = [
+            Entry {
+                label: "you",
+                text: "just testing the harness",
+            },
+            Entry {
+                label: "assistant",
+                text: "Got it.",
+            },
+        ];
+        let view = user_view(&entries);
+        let terminal = render_terminal(60, 20, &view);
+        let buf = terminal.backend().buffer();
+        let (x, y) = locate(terminal.backend(), "just testing").unwrap();
+        assert_eq!(x, 3);
+        assert_eq!(buf[(1, y)].symbol(), "›");
+        for dy in [y - 1, y, y + 1] {
+            for col in 0..60 {
+                assert_eq!(buf[(col, dy)].bg, SURFACE, "{col},{dy}");
+            }
+        }
+        assert_ne!(buf[(0, y + 2)].bg, SURFACE);
+        let composer_marker = (0..20)
+            .rev()
+            .find_map(|row| (0..60).find(|&col| row > y + 2 && buf[(col, row)].symbol() == "›"))
+            .expect("composer marker");
+        assert_eq!(composer_marker, 1);
+    }
+
+    #[test]
+    fn user_band_stays_compact_on_tiny_terminals() {
+        let entries = [Entry {
+            label: "you",
+            text: "hi there",
+        }];
+        let view = user_view(&entries);
+        let _ = render_terminal(8, 20, &view);
+        let terminal = render_terminal(40, 8, &view);
+        let buf = terminal.backend().buffer();
+        let (_, y) = locate(terminal.backend(), "hi there").unwrap();
+        assert_ne!(buf[(5, y.saturating_sub(1))].bg, SURFACE);
+    }
+
+    #[test]
+    fn long_user_prompt_keeps_band_and_right_padding() {
+        let entries = [Entry {
+            label: "you",
+            text: "Inspect the rendered results for this request and report the outcome clearly.",
+        }];
+        let view = user_view(&entries);
+        let terminal = render_terminal(30, 20, &view);
+        let buf = terminal.backend().buffer();
+        let (_, y) = locate(terminal.backend(), "Inspect").unwrap();
+        for dy in y..y + 3 {
+            assert_eq!(buf[(29, dy)].bg, SURFACE);
+            assert_eq!(buf[(29, dy)].symbol(), " ");
+        }
     }
 
     #[test]
@@ -1937,9 +2077,9 @@ mod tests {
         view.busy = true;
         view.status = "working";
         view.spinner = Some(0);
-        assert!(render(80, 20, &view).contains("⠙  Working"));
+        assert!(render(80, 20, &view).contains("⠙ Working"));
         view.spinner = Some(2);
-        assert!(render(80, 20, &view).contains("⢰  Working"));
+        assert!(render(80, 20, &view).contains("⢰ Working"));
         view.plain = true;
         assert!(!render(80, 20, &view).contains('⢰'));
     }
@@ -1985,7 +2125,7 @@ mod tests {
                     .iter()
                     .rev()
                     .take(3)
-                    .any(|line| line.contains("⢰  Working  ·  4s"))
+                    .any(|line| line.contains("⢰ Working · 4s"))
             );
             assert!(
                 lines[composer + 1..]
@@ -2086,6 +2226,63 @@ mod tests {
     }
 
     #[test]
+    fn busy_footer_is_quiet_and_never_overflows() {
+        let mut view = sample(false);
+        view.busy = true;
+        view.status = "working";
+        view.spinner = Some(1);
+        let wide = render(132, 24, &view);
+        let footer = wide.lines().last().unwrap();
+        assert!(footer.contains("Esc") && footer.contains("F1"), "{footer}");
+        assert!(
+            !footer.contains("Ctrl+T") && !footer.contains("Ctrl+L"),
+            "{footer}"
+        );
+        for width in [20u16, 40, 64, 96, 132] {
+            for busy in [true, false] {
+                view.busy = busy;
+                let out = render(width, 20, &view);
+                for line in out.lines() {
+                    assert!(
+                        Line::from(line).width() <= usize::from(width),
+                        "{width}: {line}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn activity_row_is_separated_from_the_composer_only_when_roomy() {
+        let mut view = sample(false);
+        view.busy = true;
+        view.status = "working";
+        view.spinner = Some(1);
+        view.prompt = "";
+        view.cursor = 0;
+        // The row under the status is plain background when roomy, and the
+        // composer's shaded padding when short.
+        let below_is_shaded = |height: u16| {
+            let terminal = render_terminal(100, height, &view);
+            let (_, y) = locate(terminal.backend(), "Working").unwrap();
+            terminal.backend().buffer()[(10, y + 1)].bg == SURFACE
+        };
+        assert!(!below_is_shaded(20));
+        assert!(below_is_shaded(12));
+    }
+
+    #[test]
+    fn metrics_rate_is_muted() {
+        let mut view = sample(false);
+        view.busy = false;
+        let terminal = render_terminal(132, 24, &view);
+        let (x, y) = locate(terminal.backend(), "tok/s").unwrap();
+        assert_eq!(terminal.backend().buffer()[(x, y)].fg, MUTED);
+        let (x, y) = locate(terminal.backend(), "ctx ").unwrap();
+        assert_eq!(terminal.backend().buffer()[(x + 4, y)].fg, TEXT);
+    }
+
+    #[test]
     fn team_summary_shows_only_configured_roles_that_fit() {
         let mut view = sample(false);
         let roles = [
@@ -2094,7 +2291,13 @@ mod tests {
             crate::team::Role::new("implement", "Implementer"),
         ];
         view.configured_roles = &roles;
-        assert!(render(96, 26, &view).contains("Team 3"));
+        assert!(
+            !render(96, 26, &view)
+                .lines()
+                .last()
+                .unwrap()
+                .contains("Team")
+        );
         assert_eq!(
             team_summary(&view, 64).to_string(),
             "Team of 3  Lead, Reviewer, Implementer"
@@ -2219,10 +2422,7 @@ mod tests {
         view.busy = false;
         view.status = "completed";
         let footer = render(140, 20, &view);
-        assert!(
-            footer.lines().last().unwrap().contains("Team 2"),
-            "{footer}"
-        );
+        assert!(!footer.lines().last().unwrap().contains("Team"), "{footer}");
     }
 
     #[test]
@@ -2355,5 +2555,67 @@ mod tests {
         let tall = render(150, 48, &view);
         assert!(tall.contains("event 10"));
         assert!(tall.lines().last().unwrap().contains("Esc back"));
+    }
+
+    /// Render `terminal`'s buffer as ANSI text so a screen recorder can show it.
+    pub(super) fn buffer_ansi(backend: &TestBackend) -> String {
+        use ratatui::style::Modifier;
+        fn sgr(color: Color, foreground: bool) -> String {
+            let base = if foreground { 38 } else { 48 };
+            match color {
+                Color::Reset => format!("{}", base + 1),
+                Color::Indexed(n) => format!("{base};5;{n}"),
+                Color::Rgb(r, g, b) => format!("{base};2;{r};{g};{b}"),
+                Color::Black => format!("{base};5;0"),
+                Color::Red => format!("{base};5;1"),
+                Color::Green => format!("{base};5;2"),
+                Color::Yellow => format!("{base};5;3"),
+                Color::Blue => format!("{base};5;4"),
+                Color::Magenta => format!("{base};5;5"),
+                Color::Cyan => format!("{base};5;6"),
+                Color::Gray => format!("{base};5;7"),
+                Color::DarkGray => format!("{base};5;8"),
+                Color::LightRed => format!("{base};5;9"),
+                Color::LightGreen => format!("{base};5;10"),
+                Color::LightYellow => format!("{base};5;11"),
+                Color::LightBlue => format!("{base};5;12"),
+                Color::LightMagenta => format!("{base};5;13"),
+                Color::LightCyan => format!("{base};5;14"),
+                Color::White => format!("{base};5;15"),
+            }
+        }
+        let buffer = backend.buffer();
+        let mut out = String::new();
+        for y in 0..buffer.area.height {
+            let mut skip = 0;
+            for x in 0..buffer.area.width {
+                let cell = &buffer[(x, y)];
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
+                let mut codes = vec!["0".to_owned(), sgr(cell.fg, true), sgr(cell.bg, false)];
+                for (modifier, code) in [
+                    (Modifier::BOLD, "1"),
+                    (Modifier::DIM, "2"),
+                    (Modifier::ITALIC, "3"),
+                    (Modifier::UNDERLINED, "4"),
+                    (Modifier::REVERSED, "7"),
+                ] {
+                    if cell.modifier.contains(modifier) {
+                        codes.push(code.to_owned());
+                    }
+                }
+                out.push_str(&format!("\x1b[{}m{}", codes.join(";"), cell.symbol()));
+                skip = ratatui::text::Line::from(cell.symbol())
+                    .width()
+                    .saturating_sub(1);
+            }
+            out.push_str("\x1b[0m");
+            if y + 1 < buffer.area.height {
+                out.push('\n');
+            }
+        }
+        out
     }
 }

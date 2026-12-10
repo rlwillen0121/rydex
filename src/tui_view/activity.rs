@@ -3,6 +3,7 @@
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
+use super::status_strip::compact_tokens;
 use super::{MUTED, View, WARNING, accent, fit_label, foreground, oneline, strong};
 
 // Three adjacent dots travel around the perimeter of one braille cell.
@@ -11,13 +12,18 @@ const SPINNER: [char; 8] = ['⠙', '⠸', '⢰', '⣠', '⣄', '⡆', '⠇', '�
 pub(super) fn status_line(view: &View<'_>, width: u16) -> Line<'static> {
     let plain = view.plain;
     let mut status = oneline(view.status);
-    let warning = ["fail", "error", "stopp", "paused", "needs approval"]
+    let warning = ["fail", "error", "needs approval"]
         .iter()
         .any(|prefix| status.starts_with(prefix));
     let tone = if warning {
         WARNING
-    } else if matches!(status.as_str(), "ready" | "completed") {
-        accent()
+    } else if matches!(
+        status.as_str(),
+        "ready" | "completed" | "paused" | "interrupted"
+    ) || status.starts_with("stopp")
+    {
+        // A settled state is information, not activity: no brand colour.
+        MUTED
     } else {
         Color::Reset
     };
@@ -30,10 +36,23 @@ pub(super) fn status_line(view: &View<'_>, width: u16) -> Line<'static> {
     let spinner = view.spinner.filter(|_| !plain && width > 0);
     let spinner_prefix = spinner.map(|index| {
         let glyph = SPINNER[index % SPINNER.len()];
-        let gap = (if width >= 2 { 1 } else { 0 }) + (if width >= 3 { 1 } else { 0 });
+        let gap = usize::from(width >= 2);
         format!("{glyph}{}", " ".repeat(gap))
     });
     let elapsed = view.elapsed_seconds.filter(|_| width >= 40);
+    // Tokens generated so far ride beside the timer and are the first thing
+    // dropped when the slot is narrow.
+    let tokens = view
+        .output_tokens
+        .filter(|_| elapsed.is_some() && width >= 60)
+        .map(|count| {
+            let arrow = if plain { "" } else { "↓ " };
+            format!(
+                " {} {arrow}{} tokens",
+                if plain { "-" } else { "·" },
+                compact_tokens(count)
+            )
+        });
     let marker = if plain && warning {
         match width {
             0 => "",
@@ -47,12 +66,23 @@ pub(super) fn status_line(view: &View<'_>, width: u16) -> Line<'static> {
         .as_ref()
         .map_or(0, |prefix| Span::raw(prefix).width())
         + marker.len()
-        + elapsed.map_or(0, |seconds| 6 + seconds.to_string().len());
-    status = fit_label(
-        &status,
-        usize::from(width).saturating_sub(fixed_width),
-        plain,
-    );
+        + elapsed.map_or(0, |seconds| 4 + seconds.to_string().len())
+        + tokens.as_ref().map_or(0, |text| Span::raw(text).width());
+    // "Running `cargo test`": the verb carries the emphasis and the command
+    // follows as plain text, shortened first when the slot is narrow.
+    let room = usize::from(width).saturating_sub(fixed_width);
+    let mut detail = None;
+    if let Some((verb, rest)) = status.split_once(" `")
+        && let Some(command) = rest.strip_suffix('`')
+    {
+        let verb_width = Span::raw(verb).width();
+        let command = fit_label(command, room.saturating_sub(verb_width + 2), plain);
+        if room >= verb_width + 6 && !command.is_empty() {
+            detail = Some(format!("  {command}"));
+        }
+        status = verb.to_owned();
+    }
+    status = fit_label(&status, room, plain);
 
     let mut line = Vec::new();
     if let (Some(index), Some(prefix)) = (spinner, spinner_prefix) {
@@ -71,11 +101,17 @@ pub(super) fn status_line(view: &View<'_>, width: u16) -> Line<'static> {
         }
         line.push(Span::styled(status, strong(tone, plain)));
     }
+    if let Some(detail) = detail {
+        line.push(Span::styled(detail, foreground(Color::Reset, plain)));
+    }
     if let Some(seconds) = elapsed {
         line.push(Span::styled(
-            format!("  ·  {seconds}s"),
+            format!(" {} {seconds}s", if plain { "-" } else { "·" }),
             foreground(MUTED, plain),
         ));
+    }
+    if let Some(text) = tokens {
+        line.push(Span::styled(text, foreground(MUTED, plain)));
     }
     Line::from(line)
 }
@@ -170,6 +206,7 @@ mod tests {
             observing: false,
             spinner: None,
             elapsed_seconds: None,
+            output_tokens: None,
             prompt: "",
             cursor: 0,
             transcript: &[],
@@ -227,14 +264,14 @@ mod tests {
         assert_eq!(first[0].0, "⠙");
         assert_eq!(second[0].0, "⢰");
         assert_eq!(first[0].1, accent());
-        assert_eq!(first[3].1, accent(), "the sweep starts on the first letter");
-        assert_ne!(first[3..10], second[3..10], "the highlight should travel");
+        assert_eq!(first[2].1, accent(), "the sweep starts on the first letter");
+        assert_ne!(first[2..9], second[2..9], "the highlight should travel");
 
         crate::theme::Theme::Glacier.select();
         view.spinner = Some(0);
         let glacier = rendered_cells(status_line(&view, 24), 24);
         assert_eq!(glacier[0].1, accent());
-        assert_eq!(glacier[3].1, accent());
+        assert_eq!(glacier[2].1, accent());
         previous.select();
     }
 
@@ -308,6 +345,53 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect::<String>();
-        assert!(text.ends_with("  ·  123s"));
+        assert!(text.ends_with(" · 123s"));
+    }
+
+    #[test]
+    fn running_reply_shows_generated_tokens_beside_the_timer() {
+        let mut view = sample(false);
+        view.spinner = Some(1);
+        view.elapsed_seconds = Some(17);
+        view.output_tokens = Some(1234);
+        let text = |line: Line<'static>| {
+            line.spans
+                .iter()
+                .map(|span| span.content.to_string())
+                .collect::<String>()
+        };
+        assert!(text(status_line(&view, 80)).ends_with(" · 17s · ↓ 1.2k tokens"));
+        // Narrow slots keep the timer and drop the token count first.
+        assert!(text(status_line(&view, 48)).ends_with(" · 17s"));
+        for width in 0..=80 {
+            assert!(status_line(&view, width).width() <= usize::from(width));
+        }
+        view.plain = true;
+        assert!(text(status_line(&view, 80)).ends_with(" - 17s - 1.2k tokens"));
+    }
+
+    #[test]
+    fn a_running_command_emphasizes_the_verb_and_drops_the_backticks() {
+        let mut view = sample(false);
+        view.status = "running `cargo test --workspace`";
+        view.spinner = Some(0);
+        let line = status_line(&view, 80);
+        let text = line
+            .spans
+            .iter()
+            .map(|span| span.content.to_string())
+            .collect::<String>();
+        assert!(text.contains("Running  cargo test --workspace"), "{text}");
+        assert!(!text.contains('`'), "{text}");
+        let command = line.spans.last().expect("command span");
+        assert!(
+            !command
+                .style
+                .add_modifier
+                .contains(ratatui::style::Modifier::BOLD)
+        );
+        for width in 0..=80 {
+            assert!(status_line(&view, width).width() <= usize::from(width));
+        }
     }
 }

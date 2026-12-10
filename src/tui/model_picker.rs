@@ -18,7 +18,6 @@
 //!   gpt-5-mini         400k ctx       › medium ● current
 //!   Use “gpt-5-codex-x”   custom id     high
 //! Next message: gpt-5 · medium (unchanged)
-//! Type to search · Tab effort · Enter apply · Esc cancel
 //! ```
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -39,8 +38,8 @@ const MAX_MODEL_ID_BYTES: usize = 200;
 const MAX_EFFORT_BYTES: usize = 32;
 const MAX_CATALOG: usize = 2_000;
 const PAGE_STEP: usize = 8;
-/// Search, catalog status, column headers, summary, and key hints.
-const FIXED_LINES: u16 = 5;
+/// Search, catalog status, a spacer, column headers, a spacer, and the summary.
+const FIXED_LINES: u16 = 6;
 const MIN_BODY_ROWS: u16 = 3;
 const MAX_BODY_ROWS: u16 = 10;
 
@@ -286,15 +285,17 @@ impl ModelPicker {
         };
         let show_status = take();
         let show_headers = take();
-        let show_hints = take();
+        let show_head_gap = take();
+        let show_summary_gap = take();
         let height = |show: bool| Constraint::Length(u16::from(show));
-        let [search, status, headers, body, summary, hints] = Layout::vertical([
+        let [search, status, _, headers, body, _, summary] = Layout::vertical([
             Constraint::Length(1),
             height(show_status),
+            height(show_head_gap),
             height(show_headers),
             Constraint::Min(1),
+            height(show_summary_gap),
             Constraint::Length(1),
-            height(show_hints),
         ])
         .areas(inner);
 
@@ -339,17 +340,6 @@ impl ModelPicker {
             .style(strong(Color::Reset, plain)),
             summary,
         );
-        if show_hints {
-            frame.render_widget(
-                Paragraph::new(fit_label(
-                    &self.hints(plain),
-                    usize::from(hints.width),
-                    plain,
-                ))
-                .style(foreground(MUTED, plain)),
-                hints,
-            );
-        }
     }
 
     // ----- state -----
@@ -602,7 +592,7 @@ impl ModelPicker {
                 (
                     format!("Use {open}{}{close}", one_line(&self.filter)),
                     vec!["custom id".to_owned()],
-                    foreground(accent(), plain),
+                    foreground(Color::Reset, plain),
                 )
             }
         };
@@ -641,9 +631,17 @@ impl ModelPicker {
         let items = offered[start..end]
             .iter()
             .map(|effort| {
-                let mut text = one_line(effort);
+                let text = one_line(effort);
                 if *effort == self.current_effort {
-                    text = format!("{text} {}", current_marker(plain));
+                    let marker = format!(" {}", current_marker(plain));
+                    let room = body.saturating_sub(Span::raw(marker.as_str()).width());
+                    return ListItem::new(Line::from(vec![
+                        Span::styled(
+                            fit_label(&text, room, plain),
+                            foreground(Color::Reset, plain),
+                        ),
+                        Span::styled(marker, foreground(MUTED, plain)),
+                    ]));
                 }
                 ListItem::new(Line::styled(
                     fit_label(&text, body, plain),
@@ -672,21 +670,34 @@ impl ModelPicker {
         )
     }
 
-    fn hints(&self, plain: bool) -> String {
-        let sep = separator(plain);
-        let esc = if self.filter.is_empty() {
-            "Esc cancel"
-        } else {
-            "Esc clear"
-        };
-        match self.focus {
-            PickerFocus::Model => {
-                format!("Type to search{sep}Tab effort{sep}Enter apply{sep}{esc}")
-            }
-            PickerFocus::Effort => {
-                let arrows = if plain { "Up/Down" } else { "↑/↓" };
-                format!("{arrows} level{sep}Tab model{sep}Enter apply{sep}{esc}")
-            }
+    /// Key hints for the shared footer, shown once instead of inside the panel.
+    pub(crate) fn footer_hints(&self) -> &'static [(&'static str, &'static str)] {
+        let clearing = !self.filter.is_empty();
+        match (self.focus, clearing) {
+            (PickerFocus::Model, false) => &[
+                ("Type", "to search"),
+                ("Tab", "effort"),
+                ("Enter", "apply"),
+                ("Esc", "cancel"),
+            ],
+            (PickerFocus::Model, true) => &[
+                ("Type", "to search"),
+                ("Tab", "effort"),
+                ("Enter", "apply"),
+                ("Esc", "clear"),
+            ],
+            (PickerFocus::Effort, false) => &[
+                ("↑/↓", "level"),
+                ("Tab", "model"),
+                ("Enter", "apply"),
+                ("Esc", "cancel"),
+            ],
+            (PickerFocus::Effort, true) => &[
+                ("↑/↓", "level"),
+                ("Tab", "model"),
+                ("Enter", "apply"),
+                ("Esc", "clear"),
+            ],
         }
     }
 }
@@ -816,8 +827,8 @@ fn focus_list(items: Vec<ListItem<'static>>, focused: bool, plain: bool) -> List
             .highlight_style(selected_style(plain)),
         (false, true) => list.highlight_symbol("* "),
         (false, false) => list
-            .highlight_symbol("• ")
-            .highlight_style(Style::new().fg(accent())),
+            .highlight_symbol("› ")
+            .highlight_style(Style::new().fg(MUTED)),
     }
 }
 
@@ -825,10 +836,7 @@ fn header(label: &str, focused: bool, plain: bool) -> Line<'static> {
     match (focused, plain) {
         (true, true) => Line::raw(format!("[{label}]")),
         (false, true) => Line::raw(format!(" {label}")),
-        (true, false) => Line::styled(
-            label.to_owned(),
-            strong(accent(), plain).add_modifier(Modifier::UNDERLINED),
-        ),
+        (true, false) => Line::styled(label.to_owned(), strong(Color::Reset, plain)),
         (false, false) => Line::styled(label.to_owned(), foreground(MUTED, plain)),
     }
 }
@@ -1289,8 +1297,8 @@ mod tests {
         let mut picker = picker(PickerFocus::Model);
         let viewport = Rect::new(0, 0, 100, 30);
         let preferred = picker.preferred_height(viewport, false);
-        // Frame (2) + fixed lines (5) + max(5 entries incl. "Use" row, 5 efforts).
-        assert_eq!(preferred, 12);
+        // Frame (2) + fixed lines (6) + max(5 entries incl. "Use" row, 5 efforts).
+        assert_eq!(preferred, 13);
         for ch in "claude-x".chars() {
             press(&mut picker, KeyCode::Char(ch));
             assert_eq!(picker.preferred_height(viewport, false), preferred);
@@ -1361,7 +1369,12 @@ mod tests {
             color.contains("Next message: gpt-5 · high (unchanged)"),
             "{color}"
         );
-        assert!(color.contains("Tab effort"), "{color}");
+        assert!(
+            !color.contains("Tab effort"),
+            "hints live in the footer: {color}"
+        );
+        let hints: Vec<_> = picker.footer_hints().iter().map(|(k, _)| *k).collect();
+        assert_eq!(hints, ["Type", "Tab", "Enter", "Esc"]);
         // Ids with control characters are dropped; the label is sanitized.
         assert!(color.contains("4 models from openrouter"), "{color}");
         assert!(!color.contains("evil"), "{color}");
@@ -1380,11 +1393,11 @@ mod tests {
         press(&mut picker, KeyCode::Up);
         let effort = render(&picker, 90, 20, false);
         assert!(effort.contains("› medium"), "{effort}");
-        assert!(effort.contains("Tab model"), "{effort}");
+        assert_eq!(picker.footer_hints()[1], ("Tab", "model"));
         type_text(&mut picker, "my-model");
         let custom = render(&picker, 90, 20, false);
         assert!(custom.contains("Use “my-model”"), "{custom}");
-        assert!(custom.contains("Esc clear"), "{custom}");
+        assert_eq!(picker.footer_hints()[3], ("Esc", "clear"));
         for (width, height) in [(20, 5), (12, 3), (40, 7), (1, 1)] {
             render(&picker, width, height, false);
             render(&picker, width, height, true);

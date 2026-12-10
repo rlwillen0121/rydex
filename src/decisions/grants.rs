@@ -41,7 +41,8 @@ pub struct Action<'a> {
     pub tool: &'a str,
     pub arguments: &'a Value,
     pub check_argv: &'a [String],
-    /// Current content fingerprint for `edit_file`; required for edit grants.
+    /// Current content fingerprint for `edit_file`, required for edit grants,
+    /// and for a `write_file` that replaces an existing file.
     pub preimage_sha256: Option<&'a str>,
 }
 
@@ -212,9 +213,22 @@ fn identity(scope: Scope<'_>, context: &Context<'_>, action: &Action<'_>) -> Res
     validate_text(context.endpoint, 16 * 1024, "endpoint")?;
     validate_text(context.model, 512, "model")?;
     validate_text(context.effort, 128, "effort")?;
-    let arguments = serde_json::to_vec(action.arguments)?;
+    // A shell grant names the exact command; the model's description and
+    // time limit do not change what runs.
+    let arguments = if action.tool == "bash" {
+        let command = action
+            .arguments
+            .get("command")
+            .and_then(Value::as_str)
+            .context("shell approvals need a command")?;
+        serde_json::to_vec(&serde_json::json!({"command": command}))?
+    } else {
+        serde_json::to_vec(action.arguments)?
+    };
+    // Only a hash is stored. A 1 MiB write_file content can serialize to
+    // several times its size once escaped.
     ensure!(
-        arguments.len() <= 1024 * 1024,
+        arguments.len() <= 8 * 1024 * 1024,
         "approval arguments are too large"
     );
 
@@ -229,10 +243,17 @@ fn identity(scope: Scope<'_>, context: &Context<'_>, action: &Action<'_>) -> Res
             .context("edit approvals need a current preimage fingerprint")?;
         ensure!(valid_sha256(digest), "invalid edit preimage fingerprint");
         Some(digest)
+    } else if action.tool == "write_file" {
+        // A replacing write binds the file it replaces; a create has none, so
+        // a create grant never covers replacing a file and vice versa.
+        if let Some(digest) = action.preimage_sha256 {
+            ensure!(valid_sha256(digest), "invalid write preimage fingerprint");
+        }
+        action.preimage_sha256
     } else {
         ensure!(
             action.preimage_sha256.is_none(),
-            "only edit approvals accept a preimage fingerprint"
+            "only edit and write approvals accept a preimage fingerprint"
         );
         None
     };
@@ -631,6 +652,51 @@ mod tests {
         assert!(
             store
                 .contains(Scope::Project, &context, &missing_preimage)
+                .is_err()
+        );
+
+        // A create grant never covers replacing a file, nor the reverse, and
+        // a replacement grant is bound to the replaced file's contents.
+        let write_args = json!({"path":"src/lib.rs","content":"new"});
+        let create = Action {
+            tool: "write_file",
+            arguments: &write_args,
+            check_argv: &[],
+            preimage_sha256: None,
+        };
+        store.add(Scope::Project, &context, &create).unwrap();
+        assert!(store.contains(Scope::Project, &context, &create).unwrap());
+        let replace = Action {
+            preimage_sha256: Some(&old_digest),
+            ..create
+        };
+        assert!(!store.contains(Scope::Project, &context, &replace).unwrap());
+        store.add(Scope::Project, &context, &replace).unwrap();
+        assert!(store.contains(Scope::Project, &context, &replace).unwrap());
+        let replace_changed = Action {
+            preimage_sha256: Some(&changed_digest),
+            ..create
+        };
+        assert!(
+            !store
+                .contains(Scope::Project, &context, &replace_changed)
+                .unwrap()
+        );
+        let invalid = Action {
+            preimage_sha256: Some("short"),
+            ..create
+        };
+        assert!(store.contains(Scope::Project, &context, &invalid).is_err());
+        let read_args = json!({"path":"src/lib.rs"});
+        let read_with_preimage = Action {
+            tool: "read_file",
+            arguments: &read_args,
+            check_argv: &[],
+            preimage_sha256: Some(&old_digest),
+        };
+        assert!(
+            store
+                .contains(Scope::Project, &context, &read_with_preimage)
                 .is_err()
         );
     }

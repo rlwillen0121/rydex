@@ -23,10 +23,17 @@ mod matcher;
 mod patch_preview;
 mod sandbox;
 mod search;
+mod shell;
 
-/// Bytes returned by one read or search call, and the size of a file
-/// `write_file` may create from model-supplied content.
+/// Bytes returned by one read or search call.
 const FILE_LIMIT: usize = 64 * 1024;
+/// Largest content `write_file` may create or replace a file with.
+const WRITE_FILE_LIMIT: usize = 1024 * 1024;
+/// The approval binding of a `write_file` call that was authorized to create
+/// a file at an unused path: it must not replace a file that appeared since.
+/// Any other binding is the SHA-256 of the file the call was authorized to
+/// replace.
+pub(crate) const ABSENT_PREIMAGE: &str = "absent";
 /// Largest text file `read_file` windows over and `edit_file` rewrites.
 const TEXT_FILE_LIMIT: usize = 16 * 1024 * 1024;
 const READ_DEFAULT_LINES: usize = 400;
@@ -55,6 +62,10 @@ pub struct Workspace {
     /// Test hooks: where confined builds are cached, and a fixed time limit.
     check_target_cache: Option<PathBuf>,
     check_timeout: Option<Duration>,
+    /// Whether the `bash` tool is offered, and environment variable names
+    /// (such as a configured provider key) withheld from its commands.
+    shell: bool,
+    shell_hidden_env: Vec<String>,
 }
 
 pub(crate) fn sensitive_file(path: &Path) -> bool {
@@ -205,6 +216,8 @@ const PATH_ALIASES: &[&str] = &["file_path", "filepath", "file_name", "filename"
 const OLD_ALIASES: &[&str] = &["old_text", "old_string", "old_str", "oldText", "oldString"];
 const NEW_ALIASES: &[&str] = &["new_text", "new_string", "new_str", "newText", "newString"];
 const CONTENT_ALIASES: &[&str] = &["contents", "file_content", "file_text"];
+const COMMAND_ALIASES: &[&str] = &["cmd", "script", "bash_command", "shell_command"];
+const TIMEOUT_ALIASES: &[&str] = &["timeout", "timeout_secs", "timeout_s"];
 
 /// The argument shape of each built-in workspace tool, quoted back to the
 /// model when its arguments do not parse. `None` for any other tool.
@@ -220,6 +233,7 @@ fn argument_shape(name: &str) -> Option<&'static str> {
         "write_file" => r#"{"path", "content"}"#,
         "run_check" => "{} (no arguments)",
         "git_changes" => r#"{"path"?, "staged"?, "stat_only"?}"#,
+        "bash" => r#"{"command", "timeout_seconds"?, "description"?}"#,
         _ => return None,
     })
 }
@@ -242,10 +256,40 @@ pub(crate) fn normalize_tool_arguments(name: &str, arguments: &mut Value) -> boo
     if argument_shape(name).is_none() || name == "run_check" {
         return false;
     }
+    // Small models often encode a list, number or flag as a JSON string
+    // (`"edits": "[{...}]"`, `"offset": "120"`). Decode those when the
+    // string holds exactly the expected kind of value.
+    fn coerce(object: &mut serde_json::Map<String, Value>) -> bool {
+        let mut changed = false;
+        for (key, value) in object.iter_mut() {
+            let Value::String(text) = value else {
+                continue;
+            };
+            let expected: fn(&Value) -> bool = match key.as_str() {
+                "edits" => Value::is_array,
+                "offset" | "limit" | "context" | "max_results" | "timeout_seconds" => Value::is_u64,
+                "case_insensitive" | "staged" | "stat_only" => Value::is_boolean,
+                _ => continue,
+            };
+            if let Ok(decoded) = serde_json::from_str::<Value>(text.trim())
+                && expected(&decoded)
+            {
+                *value = decoded;
+                changed = true;
+            }
+        }
+        changed
+    }
     let Some(object) = arguments.as_object_mut() else {
         return false;
     };
+    if name == "bash" {
+        return rename(object, COMMAND_ALIASES, "command")
+            | rename(object, TIMEOUT_ALIASES, "timeout_seconds")
+            | coerce(object);
+    }
     let mut changed = rename(object, PATH_ALIASES, "path");
+    changed |= coerce(object);
     match name {
         "edit_file" => {
             changed |= rename(object, OLD_ALIASES, "old");
@@ -285,8 +329,15 @@ pub(crate) fn validate_tool_arguments(name: &str, arguments: &Value) -> Result<(
         "glob" => parse::<search::GlobArgs>(arguments).map(drop),
         "edit_file" => parse::<EditArgs>(arguments)
             .and_then(|args| replacements(args.edits, args.old, args.new).map(drop)),
-        "write_file" => parse::<WriteArgs>(arguments).map(drop),
+        "write_file" => parse::<WriteArgs>(arguments).and_then(|args| {
+            ensure!(
+                args.content.len() <= WRITE_FILE_LIMIT,
+                "content exceeds 1 MiB; write a smaller file or use edit_file"
+            );
+            Ok(())
+        }),
         "git_changes" => parse::<git_changes::GitChangesArgs>(arguments).map(drop),
+        "bash" => parse::<shell::ShellArgs>(arguments).and_then(|args| args.validate()),
         _ => {
             if arguments.as_object().is_some_and(|map| map.is_empty()) {
                 Ok(())
@@ -427,7 +478,22 @@ impl Workspace {
             check_target_cache: cfg!(test)
                 .then(|| std::env::temp_dir().join("rydex-test-check-targets")),
             check_timeout: None,
+            shell: false,
+            shell_hidden_env: Vec::new(),
         })
+    }
+
+    /// Offer the `bash` tool. It is only ever offered in a writable workspace
+    /// without a single-file write scope, because a command can change any
+    /// file. `hidden_env` names variables withheld from commands in addition
+    /// to the credential-like names that are always withheld.
+    pub fn enable_shell(&mut self, hidden_env: Vec<String>) {
+        self.shell = true;
+        self.shell_hidden_env = hidden_env;
+    }
+
+    fn shell_available(&self) -> bool {
+        self.shell && self.allow_edits && self.write_scope.is_none()
     }
 
     /// Enable or disable OS confinement for configured process checks.
@@ -570,7 +636,7 @@ impl Workspace {
             ));
             tools.push(definition(
                 "write_file",
-                "Create a new UTF-8 file, up to 64 KiB, at an unused path in a writable registered root. To change an existing file use edit_file.",
+                "Create a file, or replace an existing file's entire contents, up to 1 MiB. Prefer edit_file for small changes to existing files.",
                 json!({"path":{"type":"string","description":path_description},"content":{"type":"string"}}),
                 &["path", "content"],
             ));
@@ -581,6 +647,25 @@ impl Workspace {
                 "Run the configured project check. Confined checks read the checkout and registered roots but write only to private scratch, so checks that rewrite workspace files such as Cargo.lock fail.",
                 json!({}),
                 &[],
+            ));
+        }
+        if self.shell_available() {
+            tools.push(definition(
+                "bash",
+                "Run a shell command with bash -c in the workspace root. Returns exit_code, timed_out \
+                 and output (stdout and stderr combined; long output keeps its start and end). Use it \
+                 to run tests, builds, scripts and CLIs. Non-interactive: stdin is empty, so nothing may \
+                 prompt. Each call is a fresh shell: cd and variables do not carry over, and background \
+                 processes do not outlive the call. Keep commands quick: the whole task shares one \
+                 time budget, so test with a few representative cases rather than running a program \
+                 thousands of times. Prefer grep, glob and read_file to read code and edit_file or \
+                 write_file to change files.",
+                json!({
+                    "command":{"type":"string","description":"The command line, e.g. \"npm test\" or \"python -m pytest tests/test_api.py -x\"."},
+                    "timeout_seconds":{"type":"integer","minimum":1,"maximum":shell::MAX_TIMEOUT_SECONDS,"description":"Time limit in seconds. Default 120, maximum 600."},
+                    "description":{"type":"string","description":"A few words on why, shown to the user, e.g. \"Run the unit tests\"."}
+                }),
+                &["command"],
             ));
         }
         tools
@@ -666,7 +751,7 @@ impl Workspace {
             }
             "write_file" if self.allow_edits => {
                 let args: WriteArgs = serde_json::from_str(encoded)?;
-                self.write_new(args)
+                self.write(args, id, trace, approved_preimage_sha256)
                     .map(|(result, preview)| (result, preview, None))
             }
             "git_changes" => {
@@ -684,6 +769,12 @@ impl Workspace {
                 self.run_check_with_local_output()
                     .await
                     .map(|(result, local_output)| (result, None, local_output))
+            }
+            "bash" if self.shell_available() => {
+                let args: shell::ShellArgs = serde_json::from_str(encoded)?;
+                shell::run(&self.path, &args, &self.shell_hidden_env)
+                    .await
+                    .map(|result| (result, None, None))
             }
             _ => bail!("tool is unavailable: {name}"),
         }
@@ -784,16 +875,80 @@ impl Workspace {
         apply_replacements(&original, edits).map(drop)
     }
 
-    fn write_new(&self, args: WriteArgs) -> Result<(Value, Option<String>)> {
-        ensure!(args.content.len() <= FILE_LIMIT, "new file exceeds 64 KiB");
+    /// The current contents of an existing `write_file` target, or `None`
+    /// when nothing exists at the path yet. A symlink or other non-regular
+    /// file fails here exactly as the write itself would, so a write that
+    /// cannot succeed never reaches a person for approval.
+    pub(crate) fn write_target(&self, path: &Path) -> Result<Option<String>> {
+        let (directory, name) = self.parent(path, true)?;
+        if !occupied(&directory, &name)? {
+            return Ok(None);
+        }
+        read_regular_with_policy(&directory, &name, self.check_sandbox)
+            .map(|(content, _)| Some(content))
+    }
+
+    /// Create a file at an unused path, or atomically replace an existing
+    /// regular file's contents while keeping its mode. `approved_preimage_sha256`
+    /// binds the call to the file state it was authorized against: the SHA-256
+    /// of the file to replace, or [`ABSENT_PREIMAGE`] for a new file.
+    fn write(
+        &self,
+        args: WriteArgs,
+        id: &str,
+        trace: &mut Trace,
+        approved_preimage_sha256: Option<&str>,
+    ) -> Result<(Value, Option<String>)> {
+        ensure!(
+            args.content.len() <= WRITE_FILE_LIMIT,
+            "content exceeds 1 MiB; write a smaller file or use edit_file"
+        );
         let (directory, name) = self.parent(Path::new(&args.path), true)?;
-        self.stage(&directory, args.content.as_bytes(), 0o600, |temp| {
-            fs::linkat(&directory, temp, &directory, &name, AtFlags::empty())
-                .context("publish new file at an unused path")?;
+        if !occupied(&directory, &name)? {
+            ensure!(
+                approved_preimage_sha256.is_none_or(|expected| expected == ABSENT_PREIMAGE),
+                "file was removed since the approved write was requested; request permission for a fresh attempt"
+            );
+            self.stage(&directory, args.content.as_bytes(), 0o600, |temp| {
+                fs::linkat(&directory, temp, &directory, &name, AtFlags::empty())
+                    .context("publish new file at an unused path")?;
+                Ok(())
+            })?;
+            let preview = patch_preview::unified_diff(&args.path, None, &args.content);
+            return Ok((json!({"path":args.path,"created":true}), Some(preview)));
+        }
+        ensure!(
+            approved_preimage_sha256 != Some(ABSENT_PREIMAGE),
+            "file was created since the approved write was requested; request permission for a fresh attempt"
+        );
+        let (original, mode) = read_regular_with_policy(&directory, &name, self.check_sandbox)?;
+        let actual_preimage_sha256 = format!("{:x}", Sha256::digest(original.as_bytes()));
+        if let Some(expected) = approved_preimage_sha256 {
+            ensure!(
+                actual_preimage_sha256 == expected,
+                "file changed since the approved write was requested; request permission for a fresh attempt"
+            );
+        }
+        trace.record(
+            "edit_preimage",
+            json!({
+                "id":id, "path":args.path, "sha256":actual_preimage_sha256,
+            }),
+        )?;
+        self.stage(&directory, args.content.as_bytes(), mode, |temp| {
+            ensure!(
+                read_regular_with_policy(&directory, &name, self.check_sandbox)?.0 == original,
+                "file changed during write"
+            );
+            fs::renameat(&directory, temp, &directory, &name)?;
             Ok(())
         })?;
-        let preview = patch_preview::unified_diff(&args.path, None, &args.content);
-        Ok((json!({"path":args.path,"created":true}), Some(preview)))
+        let preview = (args.content != original)
+            .then(|| patch_preview::unified_diff(&args.path, Some(&original), &args.content));
+        Ok((
+            json!({"path":args.path,"created":false,"overwritten":true}),
+            preview,
+        ))
     }
 
     fn stage(
@@ -1335,6 +1490,17 @@ fn definition(name: &str, description: &str, properties: Value, required: &[&str
     })
 }
 
+/// Whether anything, including a symlink, exists at `name` below `directory`.
+fn occupied(directory: &File, name: &OsStr) -> Result<bool> {
+    match fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => Ok(true),
+        Err(rustix::io::Errno::NOENT) => Ok(false),
+        Err(error) => {
+            Err(anyhow::Error::from(error).context(format!("inspect {}", name.to_string_lossy())))
+        }
+    }
+}
+
 #[cfg(test)]
 fn read_regular(directory: &File, name: &OsStr) -> Result<(String, u32)> {
     read_regular_with_policy(directory, name, false)
@@ -1601,6 +1767,32 @@ fn classify_check_diagnostic(success: bool, stdout: &str, stderr: &str) -> Check
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn stringified_lists_numbers_and_flags_are_decoded() {
+        let mut arguments = serde_json::json!({
+            "path": "a.txt",
+            "edits": "[{\"old\":\"a\",\"new\":\"b\"}]",
+        });
+        assert!(normalize_tool_arguments("edit_file", &mut arguments));
+        assert_eq!(arguments["edits"][0]["new"], "b");
+        validate_tool_arguments("edit_file", &arguments).unwrap();
+
+        let mut read = serde_json::json!({"path": "a.txt", "offset": "120", "limit": " 40 "});
+        assert!(normalize_tool_arguments("read_file", &mut read));
+        assert_eq!(read["offset"], 120);
+        assert_eq!(read["limit"], 40);
+
+        let mut grep = serde_json::json!({"pattern": "[x]", "case_insensitive": "true"});
+        assert!(normalize_tool_arguments("grep", &mut grep));
+        assert_eq!(grep["case_insensitive"], true);
+        assert_eq!(grep["pattern"], "[x]", "only typed fields are decoded");
+
+        let mut bash = serde_json::json!({"command": "[1]", "timeout_seconds": "30"});
+        assert!(normalize_tool_arguments("bash", &mut bash));
+        assert_eq!(bash["command"], "[1]");
+        assert_eq!(bash["timeout_seconds"], 30);
+    }
     use super::*;
     use std::os::unix::fs::symlink;
 
@@ -1816,14 +2008,33 @@ mod tests {
         assert!(error.to_string().contains("16 MiB"), "{error:#}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
 
-        // New files stay capped at 64 KiB.
-        let write = json!({"path":"new.rs","content":"w".repeat(FILE_LIMIT + 1)}).to_string();
-        assert!(
-            workspace
-                .execute("write_file", &write, "write", &mut trace, None)
-                .await
-                .is_err()
+        // Written files are capped at 1 MiB, both new and replaced.
+        let at_limit = "w".repeat(WRITE_FILE_LIMIT);
+        let write = json!({"path":"new.rs","content":at_limit}).to_string();
+        workspace
+            .execute("write_file", &write, "write", &mut trace, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("new.rs")).unwrap(),
+            at_limit
         );
+        for path in ["other.rs", "new.rs", "large.rs"] {
+            let write = json!({"path":path,"content":"w".repeat(WRITE_FILE_LIMIT + 1)});
+            let error = workspace
+                .execute("write_file", &write.to_string(), "write", &mut trace, None)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("1 MiB"), "{error:#}");
+            assert!(
+                validate_tool_arguments("write_file", &write)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("1 MiB")
+            );
+        }
+        assert!(!root.path().join("other.rs").exists());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
     }
 
     #[test]
@@ -2323,13 +2534,16 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "same\n");
 
-        let occupied = json!({"path":"value.txt","content":"replacement\n"}).to_string();
-        assert!(
-            workspace
-                .execute_with_preview("write_file", &occupied, "write-error", &mut trace, None)
-                .await
-                .is_err()
+        let same = json!({"path":"value.txt","content":"same\n"}).to_string();
+        let (result, preview) = workspace
+            .execute_with_preview("write_file", &same, "write-noop", &mut trace, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            result,
+            json!({"path":"value.txt","created":false,"overwritten":true})
         );
+        assert!(preview.is_none());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "same\n");
 
         let readonly = Workspace::open(root.path(), false, vec![]).unwrap();
@@ -2338,6 +2552,176 @@ mod tests {
                 .execute_with_preview("edit_file", &noop, "edit-denied", &mut trace, None)
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn write_file_replaces_an_existing_file_atomically_and_keeps_its_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("script.sh");
+        std::fs::write(&file, "echo one\necho two\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o751)).unwrap();
+        let workspace = Workspace::open(root.path(), true, vec![]).unwrap();
+        let mut trace = Trace::create(&root.path().join("trace.jsonl")).unwrap();
+        let encoded = json!({"path":"script.sh","content":"echo one\necho 2\n"}).to_string();
+
+        let (result, preview) = workspace
+            .execute_with_preview("write_file", &encoded, "write-1", &mut trace, None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result,
+            json!({"path":"script.sh","created":false,"overwritten":true})
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "echo one\necho 2\n"
+        );
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o751);
+        let preview = preview.unwrap();
+        assert!(
+            preview.starts_with("--- a/script.sh\n+++ b/script.sh\n"),
+            "{preview}"
+        );
+        assert!(preview.contains("-echo two\n+echo 2\n"), "{preview}");
+        assert!(std::fs::read_dir(root.path()).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".agent-edit")
+        }));
+        assert_eq!(
+            workspace
+                .write_target(Path::new("script.sh"))
+                .unwrap()
+                .as_deref(),
+            Some("echo one\necho 2\n")
+        );
+        assert_eq!(
+            workspace.write_target(Path::new("absent.txt")).unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn write_file_refuses_symlinks_and_non_regular_targets() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("target.txt");
+        std::fs::write(&target, "outside\n").unwrap();
+        symlink(&target, root.path().join("link.txt")).unwrap();
+        std::fs::create_dir(root.path().join("folder")).unwrap();
+        let workspace = Workspace::open(root.path(), true, vec![]).unwrap();
+        let mut trace = Trace::create(&outside.path().join("trace.jsonl")).unwrap();
+
+        for path in ["link.txt", "folder"] {
+            let encoded = json!({"path":path,"content":"replaced\n"}).to_string();
+            assert!(
+                workspace
+                    .execute("write_file", &encoded, "write", &mut trace, None)
+                    .await
+                    .is_err(),
+                "{path}"
+            );
+            assert!(workspace.write_target(Path::new(path)).is_err(), "{path}");
+        }
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "outside\n");
+        assert!(
+            std::fs::symlink_metadata(root.path().join("link.txt"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(root.path().join("folder").is_dir());
+    }
+
+    #[tokio::test]
+    async fn write_file_is_bound_to_the_file_state_it_was_approved_against() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("value.rs");
+        std::fs::write(&file, "value = 10;\n").unwrap();
+        let workspace = Workspace::open(root.path(), true, vec![]).unwrap();
+        let mut trace = Trace::create(&root.path().join("trace.jsonl")).unwrap();
+        let replace = json!({"path":"value.rs","content":"value = 2;\n"}).to_string();
+
+        // The file changed after the overwrite was approved.
+        let stale = format!("{:x}", Sha256::digest(b"value = 1;\n"));
+        let error = workspace
+            .execute("write_file", &replace, "write-1", &mut trace, Some(&stale))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("file changed since the approved write"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "value = 10;\n");
+
+        // A file appeared where a new file was approved.
+        let error = workspace
+            .execute(
+                "write_file",
+                &replace,
+                "write-2",
+                &mut trace,
+                Some(ABSENT_PREIMAGE),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("file was created since"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "value = 10;\n");
+
+        // An approved overwrite whose file was removed does not recreate it.
+        let current = format!("{:x}", Sha256::digest(b"value = 10;\n"));
+        let missing = json!({"path":"missing.rs","content":"value = 2;\n"}).to_string();
+        let error = workspace
+            .execute(
+                "write_file",
+                &missing,
+                "write-3",
+                &mut trace,
+                Some(&current),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("file was removed since"),
+            "{error:#}"
+        );
+        assert!(!root.path().join("missing.rs").exists());
+
+        // The matching bindings apply.
+        workspace
+            .execute(
+                "write_file",
+                &replace,
+                "write-4",
+                &mut trace,
+                Some(&current),
+            )
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "value = 2;\n");
+        workspace
+            .execute(
+                "write_file",
+                &missing,
+                "write-5",
+                &mut trace,
+                Some(ABSENT_PREIMAGE),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("missing.rs")).unwrap(),
+            "value = 2;\n"
         );
     }
 
@@ -2456,27 +2840,31 @@ mod tests {
                 .is_err()
         );
 
-        workspace
-            .write_new(WriteArgs {
-                path: write_scope.to_string_lossy().into_owned(),
-                content: "created".into(),
-            })
-            .unwrap();
-        assert!(
-            workspace
-                .write_new(WriteArgs {
-                    path: reference.join("new.md").to_string_lossy().into_owned(),
-                    content: "no".into(),
-                })
-                .is_err()
+        let trace_dir = tempfile::tempdir().unwrap();
+        let mut trace = Trace::create(&trace_dir.path().join("trace.jsonl")).unwrap();
+        let mut write = |path: &Path, content: &str| {
+            workspace.write(
+                WriteArgs {
+                    path: path.to_string_lossy().into_owned(),
+                    content: content.into(),
+                },
+                "write",
+                &mut trace,
+                None,
+            )
+        };
+        write(&write_scope, "created").unwrap();
+        assert!(write(&reference.join("new.md"), "no").is_err());
+        assert!(write(&reference.join("guide.md"), "no").is_err());
+        assert!(write(&allowed.join("other.md"), "no").is_err());
+        assert!(write(&allowed.join("scope.md"), "no").is_err());
+        assert_eq!(
+            std::fs::read_to_string(reference.join("guide.md")).unwrap(),
+            "reference"
         );
-        assert!(
-            workspace
-                .write_new(WriteArgs {
-                    path: allowed.join("other.md").to_string_lossy().into_owned(),
-                    content: "no".into(),
-                })
-                .is_err()
+        assert_eq!(
+            std::fs::read_to_string(allowed.join("scope.md")).unwrap(),
+            "before"
         );
 
         drop(workspace);
@@ -2839,5 +3227,121 @@ mod sandbox_tests {{
         let lines = replacement_diff_lines(&old, &new);
         assert!(lines.contains(&"…".to_owned()), "{lines:?}");
         assert!(!lines.contains(&" 10".to_owned()), "{lines:?}");
+    }
+
+    fn offered(workspace: &Workspace, name: &str) -> bool {
+        workspace
+            .definitions()
+            .iter()
+            .any(|tool| tool["function"]["name"] == name)
+    }
+
+    #[tokio::test]
+    async fn bash_is_offered_only_in_writable_unscoped_workspaces_and_runs_there() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.txt"), "x").unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let mut trace = Trace::create(&scratch.path().join("trace.jsonl")).unwrap();
+
+        let mut read_only = Workspace::open(root.path(), false, Vec::new()).unwrap();
+        read_only.enable_shell(Vec::new());
+        assert!(!offered(&read_only, "bash"));
+        let refused = read_only
+            .execute(
+                "bash",
+                r#"{"command":"touch b.txt"}"#,
+                "b",
+                &mut trace,
+                None,
+            )
+            .await;
+        assert!(refused.is_err());
+        assert!(!root.path().join("b.txt").exists());
+        drop(read_only);
+
+        // A separate directory: a writable workspace holds a lock on its root.
+        let scoped_root = tempfile::tempdir().unwrap();
+        let mut scoped = Workspace::open_scoped(
+            scoped_root.path(),
+            true,
+            Vec::new(),
+            &[],
+            &[],
+            Some(Path::new("a.txt")),
+        )
+        .unwrap();
+        scoped.enable_shell(Vec::new());
+        assert!(!offered(&scoped, "bash"));
+
+        let mut writable = Workspace::open(root.path(), true, Vec::new()).unwrap();
+        assert!(
+            !offered(&writable, "bash"),
+            "off unless the agent enables it"
+        );
+        writable.enable_shell(Vec::new());
+        assert!(offered(&writable, "bash"));
+        let definition = writable
+            .definitions()
+            .into_iter()
+            .find(|tool| tool["function"]["name"] == "bash")
+            .unwrap();
+        assert_eq!(
+            definition["function"]["parameters"]["required"],
+            json!(["command"])
+        );
+        assert_eq!(
+            definition["function"]["parameters"]["properties"]["timeout_seconds"]["maximum"],
+            600
+        );
+        let result = writable
+            .execute(
+                "bash",
+                r#"{"cmd":"cat a.txt; touch b.txt; exit 4","timeout":30}"#,
+                "b",
+                &mut trace,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["exit_code"], 4);
+        assert_eq!(result["timed_out"], false);
+        assert_eq!(result["output"], "x");
+        assert!(root.path().join("b.txt").exists());
+    }
+
+    #[test]
+    fn bash_arguments_are_validated_and_common_aliases_renamed() {
+        let mut aliased = json!({"cmd":"npm test","timeout":30});
+        assert!(normalize_tool_arguments("bash", &mut aliased));
+        assert_eq!(aliased, json!({"command":"npm test","timeout_seconds":30}));
+        assert!(validate_tool_arguments("bash", &aliased).is_ok());
+        // Path aliases are not applied to a command.
+        let mut path = json!({"command":"ls","file_path":"src"});
+        assert!(!normalize_tool_arguments("bash", &mut path));
+        assert!(
+            validate_tool_arguments(
+                "bash",
+                &json!({"command":"ls","timeout_seconds":600,"description":"list"})
+            )
+            .is_ok()
+        );
+        let message = |arguments: Value| {
+            format!(
+                "{:#}",
+                validate_tool_arguments("bash", &arguments).unwrap_err()
+            )
+        };
+        assert!(message(json!({})).contains("missing field `command`"));
+        assert!(message(json!({"command":""})).contains("command is empty"));
+        assert!(message(json!({"command":"ls","timeout_seconds":0})).contains("at least 1"));
+        assert!(
+            message(json!({"command":"ls","timeout_seconds":-5}))
+                .contains("bash arguments invalid")
+        );
+        assert!(message(json!({"command":"ls","path":"src"})).contains("unknown field `path`"));
+        assert!(
+            message(json!({"command":["npm","test"]}))
+                .contains(r#"Use {"command", "timeout_seconds"?, "description"?}"#)
+        );
     }
 }

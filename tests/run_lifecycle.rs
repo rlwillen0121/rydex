@@ -204,9 +204,7 @@ fn spawned_report_id(request: &Value) -> String {
         })
         .find_map(|message| {
             let content = message["content"].as_str()?;
-            serde_json::from_str::<Value>(content).ok()?["report"]
-                .as_str()
-                .map(str::to_owned)
+            tool_content(content)?["report"].as_str().map(str::to_owned)
         })
         .expect("spawn_report tool result should contain its report id")
 }
@@ -1765,7 +1763,7 @@ fn tool_results(request: &Value, name: &str) -> Vec<Value> {
                     .as_str()
                     .is_some_and(|id| call_ids.contains(&id))
         })
-        .filter_map(|message| serde_json::from_str(message["content"].as_str()?).ok())
+        .filter_map(|message| tool_content(message["content"].as_str()?))
         .collect()
 }
 
@@ -2158,4 +2156,27 @@ fn stopping_the_lead_leaves_no_helper_record_running() {
     }
     assert_eq!(helpers, 1);
     drop(server);
+}
+
+/// A tool result as the model saw it: JSON, or `key: value` lines for flat
+/// results rendered as plain text.
+fn tool_content(content: &str) -> Option<Value> {
+    if let Ok(value) = serde_json::from_str::<Value>(content) {
+        return Some(value);
+    }
+    let mut fields = serde_json::Map::new();
+    for line in content.lines() {
+        let Some((key, value)) = line.split_once(": ") else {
+            continue;
+        };
+        if key.is_empty()
+            || !key.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+            || fields.contains_key(key)
+        {
+            continue;
+        }
+        let value = serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_owned()));
+        fields.insert(key.to_owned(), value);
+    }
+    (!fields.is_empty()).then_some(Value::Object(fields))
 }
