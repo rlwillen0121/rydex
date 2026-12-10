@@ -60,7 +60,12 @@ pub(crate) enum CatalogState {
 pub(crate) enum PickerAction {
     Stay,
     Close,
-    Apply { model: String, effort: String },
+    Apply {
+        model: String,
+        effort: String,
+        /// Swarm mode for the next message; `None` when it was not offered.
+        swarm: Option<bool>,
+    },
 }
 
 pub(crate) struct ModelPicker {
@@ -82,6 +87,10 @@ pub(crate) struct ModelPicker {
     /// The effort the user asked for. The pending effort is the nearest level
     /// the highlighted model offers, so browsing models never loses the choice.
     desired_effort: String,
+    /// Swarm mode as the session has it, and as this picker will leave it.
+    /// `None` when the session cannot swarm.
+    current_swarm: Option<bool>,
+    swarm: Option<bool>,
 }
 
 struct Entry {
@@ -131,9 +140,18 @@ impl ModelPicker {
             filter: String::new(),
             selection: Selection::Model(current_model.to_owned()),
             desired_effort: current_effort.to_owned(),
+            current_swarm: None,
+            swarm: None,
         };
         picker.set_catalog(&[], CatalogState::Loading);
         picker
+    }
+
+    /// Offer the swarm toggle under the effort levels (Tab while choosing
+    /// effort), starting from the session's current setting.
+    pub(crate) fn offer_swarm(&mut self, on: bool) {
+        self.current_swarm = Some(on);
+        self.swarm = Some(on);
     }
 
     pub(crate) fn set_catalog(&mut self, models: &[DiscoveredModel], state: CatalogState) {
@@ -183,6 +201,11 @@ impl ModelPicker {
                 }
             }
             KeyCode::Enter => self.apply(),
+            // While choosing effort, Tab switches swarm mode on or off.
+            KeyCode::Tab if self.focus == PickerFocus::Effort && self.swarm.is_some() => {
+                self.swarm = self.swarm.map(|on| !on);
+                PickerAction::Stay
+            }
             KeyCode::Tab | KeyCode::BackTab => {
                 self.focus = match self.focus {
                     PickerFocus::Model => PickerFocus::Effort,
@@ -445,6 +468,7 @@ impl ModelPicker {
         PickerAction::Apply {
             model: model.to_owned(),
             effort: self.pending_effort(),
+            swarm: self.swarm,
         }
     }
 
@@ -468,7 +492,9 @@ impl ModelPicker {
             })
             .chain(std::iter::once(default_efforts(self.protocol).len() + 1))
             .max()
-            .unwrap_or(0);
+            .unwrap_or(0)
+            // A spacer and the swarm toggle sit under the levels.
+            + if self.swarm.is_some() { 2 } else { 0 };
         let rows = models.max(efforts).min(usize::from(MAX_BODY_ROWS)) as u16;
         rows.clamp(MIN_BODY_ROWS, MAX_BODY_ROWS)
     }
@@ -622,6 +648,31 @@ impl ModelPicker {
         if offered.is_empty() {
             return;
         }
+        // The swarm toggle takes the last row when there is one to spare.
+        let area = match self.swarm {
+            Some(on) if area.height >= 3 => {
+                let row = Rect {
+                    y: area.bottom() - 1,
+                    height: 1,
+                    ..area
+                };
+                let (text, style) = match (on, plain) {
+                    (true, true) => ("  [x] Swarm on", strong(Color::Reset, plain)),
+                    (false, true) => ("  [ ] Swarm off", foreground(MUTED, plain)),
+                    (true, false) => ("  ◆ Swarm on", strong(crate::tui_view::SWARM, plain)),
+                    (false, false) => ("  ◇ Swarm off", foreground(MUTED, plain)),
+                };
+                frame.render_widget(
+                    Paragraph::new(fit_label(text, usize::from(row.width), plain)).style(style),
+                    row,
+                );
+                Rect {
+                    height: area.height - 2,
+                    ..area
+                }
+            }
+            _ => area,
+        };
         let pending = self.pending_effort();
         let selected = offered.iter().position(|e| *e == pending).unwrap_or(0);
         let capacity = usize::from(area.height.max(1));
@@ -660,12 +711,19 @@ impl ModelPicker {
     fn summary(&self, plain: bool) -> String {
         let model = self.pending_model();
         let effort = self.pending_effort();
-        let unchanged = model == self.current_model && effort == self.current_effort;
+        let unchanged = model == self.current_model
+            && effort == self.current_effort
+            && self.swarm == self.current_swarm;
         format!(
-            "Next message: {}{}{}{}",
+            "Next message: {}{}{}{}{}",
             one_line(model),
             separator(plain),
             one_line(&effort),
+            if self.swarm == Some(true) {
+                format!("{}swarm", separator(plain))
+            } else {
+                String::new()
+            },
             if unchanged { " (unchanged)" } else { "" }
         )
     }
@@ -673,6 +731,25 @@ impl ModelPicker {
     /// Key hints for the shared footer, shown once instead of inside the panel.
     pub(crate) fn footer_hints(&self) -> &'static [(&'static str, &'static str)] {
         let clearing = !self.filter.is_empty();
+        if self.focus == PickerFocus::Effort && self.swarm.is_some() {
+            return if clearing {
+                &[
+                    ("↑/↓", "level"),
+                    ("Tab", "swarm"),
+                    ("←", "model"),
+                    ("Enter", "apply"),
+                    ("Esc", "clear"),
+                ]
+            } else {
+                &[
+                    ("↑/↓", "level"),
+                    ("Tab", "swarm"),
+                    ("←", "model"),
+                    ("Enter", "apply"),
+                    ("Esc", "cancel"),
+                ]
+            };
+        }
         match (self.focus, clearing) {
             (PickerFocus::Model, false) => &[
                 ("Type", "to search"),
@@ -936,7 +1013,38 @@ mod tests {
         PickerAction::Apply {
             model: model.to_owned(),
             effort: effort.to_owned(),
+            swarm: None,
         }
+    }
+
+    #[test]
+    fn tab_in_the_effort_column_toggles_swarm_when_it_is_offered() {
+        let mut picker = picker(PickerFocus::Effort);
+        // Not offered: Tab moves between the columns as before.
+        press(&mut picker, KeyCode::Tab);
+        assert_eq!(picker.focus, PickerFocus::Model);
+        press(&mut picker, KeyCode::Tab);
+        assert_eq!(picker.focus, PickerFocus::Effort);
+
+        picker.offer_swarm(false);
+        assert!(render(&picker, 100, 20, false).contains("◇ Swarm off"));
+        assert!(picker.summary(false).ends_with("(unchanged)"));
+        press(&mut picker, KeyCode::Tab);
+        assert_eq!(picker.focus, PickerFocus::Effort);
+        assert!(render(&picker, 100, 20, false).contains("◆ Swarm on"));
+        assert!(render(&picker, 100, 20, true).contains("[x] Swarm on"));
+        assert!(picker.summary(false).ends_with("swarm"));
+        assert!(picker.footer_hints().contains(&("Tab", "swarm")));
+        assert!(matches!(
+            press(&mut picker, KeyCode::Enter),
+            PickerAction::Apply {
+                swarm: Some(true),
+                ..
+            }
+        ));
+        // Left and Shift+Tab still return to the models.
+        press(&mut picker, KeyCode::BackTab);
+        assert_eq!(picker.focus, PickerFocus::Model);
     }
 
     fn render(picker: &ModelPicker, width: u16, height: u16, plain: bool) -> String {

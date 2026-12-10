@@ -958,6 +958,11 @@ impl Display {
             focus,
         );
         picker.set_catalog(&self.catalog.models, self.catalog.state());
+        if options.delegation_mode != crate::agent::DelegationMode::Single
+            && options.team_run_id.is_none()
+        {
+            picker.offer_swarm(options.swarm);
+        }
         self.panel = Some(Panel::Model(picker));
     }
 
@@ -1101,8 +1106,17 @@ impl Display {
             match picker.key(key) {
                 model_picker::PickerAction::Stay => {}
                 model_picker::PickerAction::Close => self.panel = None,
-                model_picker::PickerAction::Apply { model, effort } => {
+                model_picker::PickerAction::Apply {
+                    model,
+                    effort,
+                    swarm,
+                } => {
                     self.panel = None;
+                    if let Some(on) = swarm.filter(|on| *on != options.swarm) {
+                        let note = set_swarm(options, on);
+                        self.rows.retain(|(label, _)| label != "swarm");
+                        self.push("swarm", note);
+                    }
                     if let Err(error) = self.apply_route(app, options, Some(&model), Some(&effort))
                     {
                         self.push("model", format!("{error:#}"));
@@ -2912,7 +2926,7 @@ fn set_swarm(options: &mut Options, on: bool) -> String {
     }
     options.swarm = on;
     if on {
-        "On. From the next message the lead splits the task and runs up to 8 helpers at once (48 per session). This uses far more tokens. /swarm off or F5 to stop.".to_owned()
+        "On. From the next message the lead splits the task and runs up to 8 helpers at once (48 per session). This uses far more tokens. Turn it off with F3 then Tab, F5 or /swarm off.".to_owned()
     } else {
         "Off. The lead works solo first and delegates only when it clearly helps.".to_owned()
     }

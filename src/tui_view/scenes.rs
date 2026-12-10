@@ -579,6 +579,20 @@ fn snapshot_scenes() {
     shoot("panel-model", 132, 30, &view);
     view.panel = Some(PanelView::Model(&pickers[1]));
     shoot("panel-model-effort", 132, 30, &view);
+    let mut swarming = ModelPicker::open(
+        MODEL,
+        "low",
+        Protocol::OpenAiResponses,
+        Some("openrouter".to_owned()),
+        PickerFocus::Effort,
+    );
+    swarming.set_catalog(&catalog, CatalogState::Ready);
+    swarming.offer_swarm(false);
+    swarming.key(crossterm::event::KeyEvent::from(
+        crossterm::event::KeyCode::Tab,
+    ));
+    view.panel = Some(PanelView::Model(&swarming));
+    shoot("panel-model-swarm", 132, 30, &view);
     let loading = ModelPicker::open(
         MODEL,
         "low",
