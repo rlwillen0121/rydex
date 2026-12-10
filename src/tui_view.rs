@@ -138,6 +138,11 @@ pub struct View<'a> {
     pub scroll: Option<u16>,
     pub plain: bool,
     pub startup_frame: Option<u8>,
+    /// Frame of the sweep that plays across the composer when the session
+    /// enters Yolo mode; `None` once it has settled.
+    pub mode_flare: Option<usize>,
+    /// Swarm mode is on: the lead fans work out to many parallel helpers.
+    pub swarm: bool,
 }
 
 /// Strip terminal control characters from text while preserving line breaks.
@@ -184,6 +189,145 @@ pub(crate) fn accent() -> Color {
     }
 }
 pub(crate) const WARNING: Color = Color::Rgb(255, 118, 108);
+
+/// Each permission mode has its own colour so the current one reads at a
+/// glance: cool for the cautious modes, warm as autonomy rises.
+pub(crate) fn mode_color(mode: crate::permissions::Mode) -> Color {
+    use crate::permissions::Mode;
+    match mode {
+        Mode::ReadOnly | Mode::Plan => Color::Rgb(112, 180, 255),
+        Mode::Ask | Mode::Default => Color::Rgb(126, 218, 145),
+        Mode::Auto | Mode::AcceptEdits | Mode::DontAsk => Color::Rgb(240, 190, 90),
+        Mode::Yolo | Mode::BypassPermissions => WARNING,
+    }
+}
+
+/// The permission mode, right-aligned on the composer's first text row
+/// (Shift+Tab changes it). A draft that reaches that far keeps the space.
+fn draw_mode_badge(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
+    let label = if view.plain {
+        format!("[{}]", view.permission_mode.label())
+    } else {
+        view.permission_mode.label().to_owned()
+    };
+    // Swarm mode announces itself beside the permission mode.
+    let swarm = match (view.swarm, view.plain) {
+        (false, _) => "",
+        (true, true) => "[Swarm] ",
+        (true, false) => "Swarm  ",
+    };
+    let swarm_width = swarm.len() as u16;
+    let width = Line::from(label.as_str()).width() as u16 + swarm_width;
+    let padded = !view.plain && area.height >= 3;
+    let inset = u16::from(!view.plain && area.width >= 10);
+    // Leave the draft at least half the bar and two clear columns.
+    if area.is_empty() || area.width < width.saturating_mul(2) + 12 {
+        return;
+    }
+    let y = area.y + u16::from(padded);
+    let x = area.right() - inset - width;
+    let buffer = frame.buffer_mut();
+    let clear =
+        (x.saturating_sub(2)..area.right()).all(|column| buffer[(column, y)].symbol() == " ");
+    if !clear {
+        return;
+    }
+    buffer.set_string(x, y, swarm, strong(SWARM, view.plain));
+    buffer.set_string(
+        x + swarm_width,
+        y,
+        label,
+        strong(mode_color(view.permission_mode), view.plain),
+    );
+}
+
+/// Swarm mode's own colour, apart from every permission mode.
+pub(crate) const SWARM: Color = Color::Rgb(178, 148, 255);
+
+/// Frames the Yolo sweep takes to cross the composer once.
+pub(crate) const MODE_FLARE_FRAMES: usize = 34;
+
+/// The composer wears the two high-powered modes on its top and bottom edges.
+///
+/// Yolo skips every approval: an ember gradient, with a bright crest that
+/// sweeps from the mode badge across the bar on entry and while work runs.
+/// Swarm fans work out to many helpers: a cool gradient with sparks running
+/// along the two edges in opposite directions, like agents passing each other.
+fn draw_bar_effects(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
+    let elevated = matches!(
+        view.permission_mode,
+        crate::permissions::Mode::Yolo | crate::permissions::Mode::BypassPermissions
+    );
+    if !(elevated || view.swarm) || view.plain || area.height < 3 || area.width < 12 {
+        return;
+    }
+    const SPARK_GAP: usize = 11;
+    let tick = view.mode_flare.or(view.spinner);
+    let phase = tick.unwrap_or(0) % SPARK_GAP;
+    let span = usize::from(area.width - 1).max(1);
+    // The Yolo crest travels right to left, starting under the badge. It
+    // leaves the bar at the left edge; `None` once it has passed.
+    let crest = tick.filter(|_| elevated).and_then(|tick| {
+        let step = tick % MODE_FLARE_FRAMES;
+        (span + 8).checked_sub(step * (span + 16) / MODE_FLARE_FRAMES)
+    });
+    let buffer = frame.buffer_mut();
+    for offset in 0..area.width {
+        let column = usize::from(offset);
+        let position = column * 1000 / span;
+        let base = if elevated {
+            ember(position)
+        } else {
+            mix((96, 208, 255), (178, 148, 255), position * 255 / 1000)
+        };
+        let glow = crest.map_or(0, |crest| 9usize.saturating_sub(column.abs_diff(crest)));
+        // Resting edges sit close to the bar; the crest burns toward white.
+        let resting = if glow > 0 {
+            mix(base, (255, 244, 214), glow * 28)
+        } else {
+            mix((64, 68, 77), base, 195)
+        };
+        let x = area.x + offset;
+        // The top sparks run right, the bottom ones left.
+        let edges = [
+            (area.y, "▔", (column + SPARK_GAP - phase) % SPARK_GAP),
+            (area.bottom() - 1, "▁", (column + phase) % SPARK_GAP),
+        ];
+        for (y, symbol, slot) in edges {
+            let color = match slot {
+                _ if !view.swarm => resting,
+                0 => (226, 246, 255),
+                1 => mix(resting, (226, 246, 255), 110),
+                _ => resting,
+            };
+            buffer[(x, y)]
+                .set_symbol(symbol)
+                .set_style(Style::new().fg(Color::Rgb(color.0, color.1, color.2)));
+        }
+    }
+}
+
+/// Red through orange to magenta across the bar, `position` in thousandths.
+fn ember(position: usize) -> (u8, u8, u8) {
+    let (from, to, part) = if position < 500 {
+        ((255, 92, 92), (255, 166, 64), position * 2)
+    } else {
+        ((255, 166, 64), (255, 84, 176), (position - 500) * 2)
+    };
+    mix(from, to, part * 255 / 1000)
+}
+
+/// Blend `from` toward `to` by `amount` out of 255.
+fn mix(from: (u8, u8, u8), to: (u8, u8, u8), amount: usize) -> (u8, u8, u8) {
+    let amount = amount.min(255);
+    let channel =
+        |a: u8, b: u8| ((usize::from(a) * (255 - amount) + usize::from(b) * amount) / 255) as u8;
+    (
+        channel(from.0, to.0),
+        channel(from.1, to.1),
+        channel(from.2, to.2),
+    )
+}
 const PANEL_MIN_HEIGHT: u16 = 10;
 
 pub(crate) use status_strip::compact_tokens;
@@ -231,7 +375,14 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
     });
     let footer_height = u16::from(view.approval.is_none());
 
+    // The model picker pops up over the composer; every other panel takes
+    // the screen.
+    let picker = match (&view.panel, view.approval) {
+        (Some(PanelView::Model(picker)), None) if area.height >= 12 => Some(*picker),
+        _ => None,
+    };
     if view.approval.is_none()
+        && picker.is_none()
         && let Some(panel) = &view.panel
     {
         return draw_overlay(frame, view, area, panel, notice);
@@ -358,6 +509,8 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
         let badge = welcome.then(|| Rect::new(area.x + 1, area.y + 1, 12, 6));
         ignition::draw(frame, stage, tick, badge);
         composer.draw(frame, rows[7]);
+        draw_mode_badge(frame, view, rows[7]);
+        draw_bar_effects(frame, view, rows[7]);
         draw_footer(frame, view, rows[8], None, 0);
         return ScrollLimit::Hidden;
     }
@@ -444,6 +597,8 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
     }
     if view.approval.is_none() {
         composer.draw(frame, rows[7]);
+        draw_mode_badge(frame, view, rows[7]);
+        draw_bar_effects(frame, view, rows[7]);
     }
     let lines_below = view
         .scroll
@@ -455,6 +610,33 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) -> ScrollLimit {
         notice.map(|item| item.label),
         lines_below,
     );
+    if let Some(picker) = picker {
+        // Anchored to the bottom, where the composer is, and no wider than
+        // its two columns read comfortably.
+        let bottom = rows[7].bottom();
+        let room = Rect {
+            y: area.y + 1,
+            width: area.width.min(92),
+            height: bottom.saturating_sub(area.y + 1),
+            ..area
+        };
+        let height = picker.preferred_height(room, view.plain);
+        let popup = Rect {
+            y: bottom - height,
+            height,
+            ..room
+        };
+        // Clear the whole band so nothing shows beside the box.
+        frame.render_widget(
+            Clear,
+            Rect {
+                width: area.width,
+                ..popup
+            },
+        );
+        picker.draw(frame, popup, view.plain);
+        return ScrollLimit::Hidden;
+    }
     match sidebar_limit {
         Some(sidebar_limit) => ScrollLimit::TranscriptAndSidebar(transcript_limit, sidebar_limit),
         None => ScrollLimit::Transcript(transcript_limit),
@@ -1511,6 +1693,8 @@ mod tests {
             scroll: None,
             plain,
             startup_frame: None,
+            mode_flare: None,
+            swarm: false,
         }
     }
 
@@ -1667,6 +1851,99 @@ mod tests {
             .find_map(|row| (0..60).find(|&col| row > y + 2 && buf[(col, row)].symbol() == "›"))
             .expect("composer marker");
         assert_eq!(composer_marker, 1);
+    }
+
+    #[test]
+    fn the_mode_badge_sits_at_the_right_of_the_composer_in_its_own_colour() {
+        use crate::permissions::Mode;
+        let colours = [Mode::ReadOnly, Mode::Ask, Mode::Auto, Mode::Yolo].map(mode_color);
+        for (index, colour) in colours.iter().enumerate() {
+            assert!(!colours[..index].contains(colour));
+        }
+        let mut view = sample(false);
+        view.prompt = "";
+        view.cursor = 0;
+        view.permission_mode = Mode::Auto;
+        let terminal = render_terminal(100, 24, &view);
+        let (x, y) = locate(terminal.backend(), "Auto").expect("mode badge");
+        assert_eq!(x, 100 - 1 - 4, "right-aligned inside the bar");
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(x, y)].fg, mode_color(Mode::Auto));
+        assert_eq!(buffer[(x, y)].bg, SURFACE);
+        // A draft that reaches the badge keeps the space.
+        let long = "word ".repeat(40);
+        view.prompt = &long;
+        view.cursor = long.len();
+        let terminal = render_terminal(100, 24, &view);
+        assert!(locate(terminal.backend(), "Auto").is_none());
+    }
+
+    #[test]
+    fn yolo_mode_lights_the_composer_edges_and_sweeps_a_crest() {
+        use crate::permissions::Mode;
+        let mut view = sample(false);
+        view.prompt = "";
+        view.cursor = 0;
+        let edge_rows = |view: &View<'_>| {
+            let terminal = render_terminal(100, 24, view);
+            let buffer = terminal.backend().buffer().clone();
+            let rows = (0..24)
+                .filter(|&y| buffer[(50, y)].symbol() == "▔" || buffer[(50, y)].symbol() == "▁")
+                .collect::<Vec<_>>();
+            (buffer, rows)
+        };
+        assert!(edge_rows(&view).1.is_empty(), "other modes stay plain");
+
+        view.permission_mode = Mode::Yolo;
+        let (resting, rows) = edge_rows(&view);
+        assert_eq!(rows.len(), 2, "top and bottom edge of the bar");
+        assert_eq!(resting[(50, rows[0])].bg, SURFACE);
+
+        // Mid-sweep, some column burns brighter than it rests.
+        view.mode_flare = Some(MODE_FLARE_FRAMES / 2);
+        let (flaring, _) = edge_rows(&view);
+        assert!((0..100).any(|x| flaring[(x, rows[0])].fg != resting[(x, rows[0])].fg));
+
+        // Plain mode and short bars never draw the effect.
+        view.plain = true;
+        assert!(edge_rows(&view).1.is_empty());
+        for frame in 0..MODE_FLARE_FRAMES * 2 {
+            view.plain = false;
+            view.mode_flare = Some(frame);
+            let _ = render_terminal(40, 12, &view);
+            let _ = render_terminal(12, 5, &view);
+        }
+    }
+
+    #[test]
+    fn swarm_mode_labels_the_composer_and_runs_sparks_along_its_edges() {
+        let mut view = sample(false);
+        view.prompt = "";
+        view.cursor = 0;
+        view.swarm = true;
+        let terminal = render_terminal(100, 24, &view);
+        let (x, y) = locate(terminal.backend(), "Swarm").expect("swarm label");
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(x, y)].fg, SWARM);
+        assert_eq!(buffer[(50, y - 1)].symbol(), "▔");
+        assert_eq!(buffer[(50, y + 1)].symbol(), "▁");
+        // The sparks move with the animation frame, in opposite directions.
+        let bright = |frame: usize, row: u16| {
+            let mut moving = sample(false);
+            moving.prompt = "";
+            moving.swarm = true;
+            moving.mode_flare = Some(frame);
+            let terminal = render_terminal(100, 24, &moving);
+            let buffer = terminal.backend().buffer();
+            (0..100)
+                .find(|&x| buffer[(x, row)].fg == Color::Rgb(226, 246, 255))
+                .expect("a spark")
+        };
+        assert_eq!(bright(1, y - 1), bright(0, y - 1) + 1);
+        assert_eq!(bright(2, y + 1) + 1, bright(1, y + 1));
+        view.plain = true;
+        let terminal = render_terminal(100, 24, &view);
+        assert!(locate(terminal.backend(), "[Swarm]").is_some());
     }
 
     #[test]

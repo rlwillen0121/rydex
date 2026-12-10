@@ -97,6 +97,7 @@ async fn main() -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("provide --model or RYDEX_MODEL"))?;
     let agent = Agent::new(Options {
         steering: None,
+        swarm: false,
         workspace: args.workspace,
         base_url,
         model,

@@ -225,6 +225,8 @@ mod tests {
             scroll: None,
             plain,
             startup_frame: None,
+            mode_flare: None,
+            swarm: false,
         }
     }
 

@@ -17,6 +17,7 @@ pub(super) fn help(width: u16, plain: bool) -> Vec<Line<'static>> {
             ("Ctrl+T", "Open the agent team"),
             ("Ctrl+B", "Show or hide the task sidebar"),
             ("F4", "Focus the sidebar or return to the composer"),
+            ("F5", "Swarm mode: fan work out to many parallel helpers"),
             (
                 "Shift+Tab",
                 "Switch permission mode: Read Only, Ask, Auto, Yolo",

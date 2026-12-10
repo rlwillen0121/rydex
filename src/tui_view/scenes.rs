@@ -373,6 +373,25 @@ fn snapshot_scenes() {
     let mut view = base();
     view.transcript = &chat;
     shoot("chat-idle", 132, 44, &view);
+    // Yolo mode: the resting ember edges, then the entry sweep mid-flight.
+    view.permission_mode = crate::permissions::Mode::Yolo;
+    shoot("yolo-resting", 132, 24, &view);
+    view.mode_flare = Some(8);
+    shoot("yolo-flare-a", 132, 24, &view);
+    view.mode_flare = Some(20);
+    shoot("yolo-flare-b", 132, 24, &view);
+    view.mode_flare = None;
+    view.permission_mode = crate::permissions::Mode::Ask;
+    // Swarm mode: cool edges with sparks; then swarm and Yolo together.
+    view.swarm = true;
+    shoot("swarm-resting", 132, 24, &view);
+    view.mode_flare = Some(5);
+    shoot("swarm-sparks", 132, 24, &view);
+    view.permission_mode = crate::permissions::Mode::Yolo;
+    shoot("swarm-yolo", 132, 24, &view);
+    view.mode_flare = None;
+    view.swarm = false;
+    view.permission_mode = crate::permissions::Mode::Ask;
     shoot("chat-small", 80, 24, &view);
     shoot("chat-tiny", 60, 16, &view);
     view.plain = true;
