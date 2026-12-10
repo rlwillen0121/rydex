@@ -23,6 +23,9 @@ use helpers::HelperKind;
 
 /// Session report slots: the most workers one lead may start in a session.
 const SESSION_SLOTS: usize = 12;
+/// Swarm mode: helpers that may run at once, and starts allowed per session.
+const SWARM_CONCURRENT: usize = 8;
+const SWARM_SLOTS: usize = 48;
 
 #[derive(Clone)]
 pub struct Plan {
@@ -399,6 +402,29 @@ impl Pool {
         Ok(out)
     }
 
+    /// Whether this lead runs its built-in helpers in swarm mode.
+    fn swarming(&self) -> bool {
+        self.options.swarm && self.plan.helpers
+    }
+
+    /// Helpers that may run at the same time.
+    fn concurrency(&self) -> usize {
+        if self.swarming() {
+            self.plan.max_concurrent.max(SWARM_CONCURRENT)
+        } else {
+            self.plan.max_concurrent
+        }
+    }
+
+    /// Helper starts this session allows in total.
+    fn slot_limit(&self) -> usize {
+        if self.swarming() {
+            self.plan.max_concurrent.max(SWARM_SLOTS)
+        } else {
+            self.plan.max_concurrent.max(SESSION_SLOTS)
+        }
+    }
+
     fn can_spawn_writer(&self) -> bool {
         let mut options = self.options.clone();
         options.interactive = false;
@@ -482,11 +508,21 @@ impl Pool {
             .iter()
             .map(|kind| kind.as_str())
             .collect::<Vec<_>>();
-        let max = self.plan.max_concurrent.clamp(1, SESSION_SLOTS);
-        let mut description = String::from(concat!(
-            "Start built-in helpers, each in a fresh, disposable context. Prefer doing the work yourself; ",
-            "use this only for independent pieces that can run in parallel, a broad search whose raw output ",
-            "would crowd your context, or an independent review of a non-trivial change. A helper sees only ",
+        let max = self.concurrency().clamp(1, SESSION_SLOTS);
+        let mut description = String::from(if self.swarming() {
+            concat!(
+                "Start built-in helpers, each in a fresh, disposable context. Swarm mode is on: split the ",
+                "task into every independent piece and start a helper for each, as many as the open slots ",
+                "allow, then start the next wave as reports return. A helper sees only ",
+            )
+        } else {
+            concat!(
+                "Start built-in helpers, each in a fresh, disposable context. Prefer doing the work yourself; ",
+                "use this only for independent pieces that can run in parallel, a broad search whose raw output ",
+                "would crowd your context, or an independent review of a non-trivial change. A helper sees only ",
+            )
+        });
+        description.push_str(concat!(
             "its brief and reports only to you. Kinds: explore = read-only search and reading, returns findings ",
             "with path:line citations; review = read-only second look at a change, returns path:line findings ",
             "with severity or \"No issues found.\""
@@ -675,8 +711,8 @@ impl Pool {
             "explain why delegating beats doing this yourself"
         );
         let running = self.reports.len();
-        let open = self.plan.max_concurrent.saturating_sub(running);
-        let slot_limit = self.plan.max_concurrent.max(SESSION_SLOTS);
+        let open = self.concurrency().saturating_sub(running);
+        let slot_limit = self.slot_limit();
         let slots = slot_limit.saturating_sub(self.next);
         ensure!(!delegation.tasks.is_empty(), "give at least one task");
         ensure!(
@@ -691,7 +727,7 @@ impl Pool {
             delegation.tasks.len() <= open.min(slots),
             "at most {} more helpers may start now ({running} running, limit {}, {slots} session slots left)",
             open.min(slots),
-            self.plan.max_concurrent
+            self.concurrency()
         );
         let mut briefs = BTreeSet::new();
         let mut prompts = Vec::with_capacity(delegation.tasks.len());
@@ -827,11 +863,11 @@ impl Pool {
             "solo-first assignments must be started by activate_team"
         );
         ensure!(
-            self.reports.len() < self.plan.max_concurrent,
+            self.reports.len() < self.concurrency(),
             "configured concurrent report limit reached"
         );
         ensure!(
-            self.next < self.plan.max_concurrent.max(SESSION_SLOTS),
+            self.next < self.slot_limit(),
             "the session has used all report slots"
         );
         ensure!(
@@ -2043,6 +2079,40 @@ mod builtin_helper_tests {
             )
             .await;
         assert!(over.unwrap_err().to_string().contains("at most 1 more"));
+    }
+
+    #[test]
+    fn swarm_mode_raises_helper_limits_for_the_lead_only() {
+        let data = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let app = crate::app::App::open(Some(data.path().join("state"))).unwrap();
+        let limits = |swarm: bool| {
+            let mut options = lead(&app, folder.path(), None, DelegationMode::SoloFirst);
+            options.swarm = swarm;
+            let pool = Pool::new(
+                options.team.clone().unwrap(),
+                options,
+                "root-session",
+                "Rework the parser.",
+            );
+            let schemas = pool.schemas();
+            let delegate = &schemas[0]["function"];
+            (
+                pool.concurrency(),
+                pool.slot_limit(),
+                delegate["parameters"]["properties"]["tasks"]["maxItems"].clone(),
+                delegate["description"].as_str().unwrap().to_owned(),
+            )
+        };
+        let (concurrent, slots, max, description) = limits(false);
+        assert_eq!((concurrent, slots, max), (3, SESSION_SLOTS, json!(3)));
+        assert!(description.contains("Prefer doing the work yourself"));
+        let (concurrent, slots, max, description) = limits(true);
+        assert_eq!(
+            (concurrent, slots, max),
+            (SWARM_CONCURRENT, SWARM_SLOTS, json!(SWARM_CONCURRENT))
+        );
+        assert!(description.contains("Swarm mode is on"));
     }
 
     fn finished_report(pool: &mut Pool, id: &str, kind: Option<HelperKind>, answer: String) {

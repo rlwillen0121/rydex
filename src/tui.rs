@@ -121,6 +121,12 @@ const COMMANDS: &[CommandSpec] = &[
         aliases: &[],
     },
     CommandSpec {
+        command: "/swarm",
+        usage: "/swarm [on|off]",
+        description: "Fan work out to as many parallel helpers as the task can use (F5)",
+        aliases: &[],
+    },
+    CommandSpec {
         command: "/sidebar",
         usage: "/sidebar",
         description: "Toggle the task sidebar (Ctrl+B; F4 to focus)",
@@ -2109,6 +2115,10 @@ pub async fn open_with_prompt(
         (!plain && !reduced_motion && previous.is_none() && display.composer.is_empty())
             .then(Instant::now);
     let mut last_startup_frame = None;
+    // The sweep that plays across the composer on entering Yolo mode.
+    let mut last_mode = options.permissions.as_ref().map(|p| p.mode);
+    let mut last_swarm = options.swarm;
+    let mut flare_started: Option<Instant> = None;
     // Messages sent while a turn runs. The agent takes them between steps; a
     // second Enter interrupts the turn and sends them at once instead.
     let steering = crate::agent::Steering::default();
@@ -2165,17 +2175,31 @@ pub async fn open_with_prompt(
                 }
             }
             _ = async {
-                if dirty || startup_started.is_some() {
+                if dirty || startup_started.is_some() || flare_started.is_some() {
                     tick.tick().await
                 } else {
                     animate.tick().await
                 }
-            }, if dirty || startup_started.is_some() || show_activity => {
+            }, if dirty || startup_started.is_some() || show_activity || flare_started.is_some() => {
+                let mode = options.permissions.as_ref().map(|p| p.mode);
+                if mode != last_mode || options.swarm != last_swarm {
+                    let entered = (mode != last_mode && mode == Some(crate::permissions::Mode::Yolo))
+                        || (options.swarm && !last_swarm);
+                    last_mode = mode;
+                    last_swarm = options.swarm;
+                    flare_started = (entered && !plain && !reduced_motion).then(Instant::now);
+                }
+                let mode_flare = flare_started.map(|start| (start.elapsed().as_millis() / 32) as usize);
+                if mode_flare.is_some_and(|frame| frame >= crate::tui_view::MODE_FLARE_FRAMES) {
+                    flare_started = None;
+                    dirty = true;
+                }
+                let mode_flare = mode_flare.filter(|_| flare_started.is_some());
                 let startup_frame = startup_started.and_then(|start| startup_frame(start.elapsed()));
                 if startup_frame.is_none() {
                     startup_started = None;
                 }
-                if !dirty && !show_activity && startup_frame == last_startup_frame {
+                if !dirty && !show_activity && startup_frame == last_startup_frame && mode_flare.is_none() {
                     continue;
                 }
                 last_startup_frame = startup_frame;
@@ -2281,7 +2305,7 @@ pub async fn open_with_prompt(
                         session: &session_label, attempt: display.active_run_number,
                         model: shown_model, effort: shown_effort, next_route: next_route.as_deref(), permission_mode: options.permissions.as_ref().map_or(crate::permissions::Mode::Ask, |p| p.mode),
                         status: &display.status, busy, observing: display.observing_run,
-                        spinner, startup_frame, elapsed_seconds, output_tokens,
+                        spinner, startup_frame, mode_flare, swarm: options.swarm, elapsed_seconds, output_tokens,
                         prompt: &display.composer, cursor: display.cursor,
                         transcript: &transcript, approval: display.pending_approval.as_ref(), approval_choice: display.approval_choice, approval_scroll: display.approval_scroll, notice: notice.as_ref(), plan: &display.plan, commands: &commands,
                         sidebar,
@@ -2478,6 +2502,13 @@ pub async fn open_with_prompt(
                                         display.replace("command", format!("{error:#}"));
                                     }
                                 }
+                            }
+                            // F5 toggles swarm mode; the composer shows it.
+                            KeyCode::F(5) if approval.is_none() && display.panel.is_none() => {
+                                let on = !options.swarm;
+                                let note = set_swarm(&mut options, on);
+                                display.rows.retain(|(label, _)| label != "swarm");
+                                display.push("swarm", note);
                             }
                             KeyCode::F(4) if approval.is_none() && display.panel.is_none() => {
                                 if !display.sidebar.visible() {
@@ -2871,6 +2902,22 @@ fn next_mode(mode: crate::permissions::Mode) -> crate::permissions::Mode {
     }
 }
 
+/// Turn swarm mode on or off for the next turn and say what that means.
+fn set_swarm(options: &mut Options, on: bool) -> String {
+    if on && options.delegation_mode == crate::agent::DelegationMode::Single {
+        return "Swarm needs helpers, and this session runs with delegation off.".to_owned();
+    }
+    if on && options.team_run_id.is_some() {
+        return "Swarm is set by the lead session, not by a helper.".to_owned();
+    }
+    options.swarm = on;
+    if on {
+        "On. From the next message the lead splits the task and runs up to 8 helpers at once (48 per session). This uses far more tokens. /swarm off or F5 to stop.".to_owned()
+    } else {
+        "Off. The lead works solo first and delegates only when it clearly helps.".to_owned()
+    }
+}
+
 /// Switch the session's permission mode for the next turn.
 fn set_mode(app: &App, options: &mut Options, mode: crate::permissions::Mode) -> Result<()> {
     app.set_permission_mode(options, mode);
@@ -2885,6 +2932,7 @@ fn busy_command(input: &str) -> bool {
         input.split_whitespace().next(),
         Some(
             "/theme"
+                | "/swarm"
                 | "/model"
                 | "/effort"
                 | "/sidebar"
@@ -2915,6 +2963,16 @@ fn command(
     let argument = argument.trim();
     match name {
         "/quit" | "/exit" => return Ok(true),
+        "/swarm" => {
+            let on = match argument {
+                "" => !options.swarm,
+                "on" => true,
+                "off" => false,
+                _ => anyhow::bail!("use /swarm, /swarm on or /swarm off"),
+            };
+            display.rows.retain(|(label, _)| label != "swarm");
+            display.push("swarm", set_swarm(options, on));
+        }
         "/sidebar" => {
             if display.mode == DisplayMode::Inline {
                 display.push(

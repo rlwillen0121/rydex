@@ -80,6 +80,21 @@ pub(crate) const HELPER_POLICY: &str = concat!(
     "still running. Never ask the user to configure a team or register the project; helpers are built in."
 );
 
+/// Delegation policy in swarm mode: the user asked for maximum parallelism.
+pub(crate) const SWARM_POLICY: &str = concat!(
+    "\n\nDelegation policy: SWARM MODE. The user wants this task attacked with as many parallel helpers as it ",
+    "can use; speed and coverage matter more than cost. Before doing substantial work yourself, break the task ",
+    "into every independent piece you can find and start a helper for each with delegate, filling every open ",
+    "slot: explore helpers for each area to search or read, build helpers for each independent change, and a ",
+    "review helper for every non-trivial change. As reports come back, start the next wave at once: follow-up ",
+    "work, fixes for what reviews found, and a second explore on anything still unclear. Keep for yourself only ",
+    "the coordination, the tightly coupled glue, and the final integration. Each brief must be complete and ",
+    "self-contained (goal, relevant paths, constraints, what to return) because a helper sees nothing else. ",
+    "Helpers report only to you and cannot delegate further. Treat their results as claims: open the cited ",
+    "paths and run the check before relying on them, collect every result with wait_report, and never finish ",
+    "while a helper is still running. Helpers are built in; never ask the user to configure a team."
+);
+
 /// Delegation policy when the user explicitly enabled delegation and the
 /// lead has built-in helpers rather than configured roles.
 const TEAM_HELPER_POLICY: &str = concat!(
@@ -99,6 +114,9 @@ pub type Steering = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 pub struct Options {
     /// Mid-run messages from the interactive user, if this run accepts them.
     pub steering: Option<Steering>,
+    /// Swarm mode: the lead fans work out to as many built-in helpers as the
+    /// task can use, with raised concurrency and session limits.
+    pub swarm: bool,
     pub workspace: PathBuf,
     pub base_url: String,
     pub model: String,
@@ -829,6 +847,11 @@ impl Agent {
             .map_or("", |_| self.options.staffing_goal.guidance());
         let offers = |name: &str| tools.iter().any(|tool| tool["function"]["name"] == name);
         let delegation = match self.options.delegation_mode {
+            DelegationMode::SoloFirst | DelegationMode::Team
+                if self.options.swarm && offers("delegate") =>
+            {
+                SWARM_POLICY
+            }
             DelegationMode::SoloFirst if offers("delegate") => HELPER_POLICY,
             DelegationMode::Team if offers("delegate") => TEAM_HELPER_POLICY,
             DelegationMode::SoloFirst

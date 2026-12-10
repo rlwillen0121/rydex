@@ -16,17 +16,6 @@ pub(super) fn identity(view: &View<'_>, width: usize, plain: bool) -> Line<'stat
         " · "
     };
     let separator_width = Span::raw(separator).width();
-    // The permission mode leads the row below the composer, where Shift+Tab
-    // changes it. It yields first when the row is too narrow for the model.
-    let elevated = matches!(
-        view.permission_mode,
-        crate::permissions::Mode::Yolo | crate::permissions::Mode::BypassPermissions
-    );
-    let mode = view.permission_mode.label();
-    let mode_width = Span::raw(mode).width() + separator_width;
-    let show_mode = width >= 16 + mode_width;
-    let full_width = width;
-    let width = if show_mode { width - mode_width } else { width };
     let effort = oneline(view.effort);
     let effort_width = Span::raw(effort.as_str()).width();
     let path_floor = if effort.is_empty() { 0 } else { 3 };
@@ -44,24 +33,8 @@ pub(super) fn identity(view: &View<'_>, width: usize, plain: bool) -> Line<'stat
             },
     );
     let model = fit_label(&oneline(view.model), model_budget, plain);
-    let mut spans = Vec::with_capacity(9);
+    let mut spans = Vec::with_capacity(7);
     let mut used = 0;
-    if show_mode {
-        push_piece(
-            &mut spans,
-            &mut used,
-            mode,
-            full_width,
-            separator,
-            if elevated {
-                strong(super::WARNING, plain)
-            } else {
-                strong(super::accent(), plain)
-            },
-            plain,
-        );
-    }
-    let width = full_width;
     push_piece(
         &mut spans,
         &mut used,
