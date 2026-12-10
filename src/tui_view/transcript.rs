@@ -354,6 +354,44 @@ pub(super) fn lines_with(entries: &[Entry<'_>], opts: LineOpts) -> Vec<Line<'sta
                         Span::styled(text.to_owned(), foreground(tone, plain)),
                     ]));
                 }
+            } else if entry.label == "queued" {
+                // A message waiting to steer the run: the draft in a quiet
+                // tone under the user's marker, then what the keys do with it.
+                let rows: Vec<&str> = safe_text.split('\n').collect();
+                let (hint, message) = rows.split_last().unwrap_or((&"", &[]));
+                for (index, text) in message.iter().take(MAX_NOTE_ROWS).enumerate() {
+                    let marker = match (plain, index == 0) {
+                        (true, true) => "> ",
+                        (false, true) => "› ",
+                        _ => "  ",
+                    };
+                    output.push(Line::from(vec![
+                        Span::styled(marker, foreground(accent(), plain)),
+                        Span::styled(
+                            (*text).to_owned(),
+                            foreground(MUTED, plain).add_modifier(if plain {
+                                Modifier::empty()
+                            } else {
+                                Modifier::ITALIC
+                            }),
+                        ),
+                    ]));
+                }
+                if message.len() > MAX_NOTE_ROWS {
+                    output.push(Line::styled(
+                        format!(
+                            "  {} +{} more lines",
+                            if plain { "..." } else { "…" },
+                            message.len() - MAX_NOTE_ROWS
+                        ),
+                        foreground(MUTED, plain),
+                    ));
+                }
+                output.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled("Queued", strong(MUTED, plain)),
+                    Span::styled(format!("  {hint}"), foreground(MUTED, plain)),
+                ]));
             } else if let Some((name, "failed")) = tool_completion(entry.label, &safe_text) {
                 output.push(Line::from(vec![
                     Span::styled(if plain { "x " } else { "✗ " }, strong(WARNING, plain)),

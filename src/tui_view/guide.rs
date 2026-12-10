@@ -17,18 +17,34 @@ pub(super) fn help(width: u16, plain: bool) -> Vec<Line<'static>> {
             ("Ctrl+T", "Open the agent team"),
             ("Ctrl+B", "Show or hide the task sidebar"),
             ("F4", "Focus the sidebar or return to the composer"),
-            ("F5", "Swarm mode: fan work out to many parallel helpers"),
+            ("Ctrl+L", "Inspect recent activity"),
+            ("F1", "Open keyboard help"),
+            ("Esc", "Close the panel"),
+        ],
+    )];
+    sections.push((
+        "Modes for the next message",
+        vec![
             (
                 "Shift+Tab",
                 "Switch permission mode: Read Only, Ask, Auto, Yolo",
             ),
-            ("Ctrl+L", "Inspect recent activity"),
-            ("F1", "Open keyboard help"),
-            ("F2", "Choose a model for the next message"),
-            ("F3", "Change reasoning effort for the next message"),
-            ("Esc", "Close the panel"),
+            ("F2", "Choose a model"),
+            ("F3", "Change reasoning effort; Tab there toggles swarm"),
+            ("F5", "Swarm mode: fan work out to many parallel helpers"),
         ],
-    )];
+    ));
+    sections.push((
+        "While the assistant works",
+        vec![
+            (
+                "Enter",
+                "Queue a message to steer it after the current step",
+            ),
+            ("Enter again", "Interrupt the step and send the message now"),
+            ("Esc", "Take a queued message back, or stop the work"),
+        ],
+    ));
     sections.push((
         "Edit the draft",
         vec![
@@ -36,7 +52,7 @@ pub(super) fn help(width: u16, plain: bool) -> Vec<Line<'static>> {
             ("!command", "Execute in your terminal"),
             ("!", "Open a shell in this checkout"),
             ("Tab", "Complete the selected command"),
-            ("Alt+Enter / Shift+Enter / Ctrl+J", "Insert a line break"),
+            ("Alt/Shift+Enter, Ctrl+J", "Insert a line break"),
             ("Left / Right", "Move the cursor"),
             ("Home / End", "Move to the start or end of the draft"),
             ("Ctrl+A / Ctrl+E", "Move to the start or end of the line"),

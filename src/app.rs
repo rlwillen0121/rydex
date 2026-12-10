@@ -135,6 +135,7 @@ impl App {
         Options {
             steering: None,
             swarm: false,
+            swarm_cap: None,
             workspace,
             base_url: env_preferred("RYDEX_BASE_URL", "HARNESS_BASE_URL")
                 .unwrap_or_else(|| self.settings.base_url.clone()),

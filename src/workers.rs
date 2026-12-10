@@ -23,9 +23,9 @@ use helpers::HelperKind;
 
 /// Session report slots: the most workers one lead may start in a session.
 const SESSION_SLOTS: usize = 12;
-/// Swarm mode: helpers that may run at once, and starts allowed per session.
+/// Swarm mode: helpers that may run at once, and starts allowed per message.
 const SWARM_CONCURRENT: usize = 8;
-const SWARM_SLOTS: usize = 48;
+pub(crate) const SWARM_SLOTS: usize = 48;
 
 #[derive(Clone)]
 pub struct Plan {
@@ -419,7 +419,10 @@ impl Pool {
     /// Helper starts this session allows in total.
     fn slot_limit(&self) -> usize {
         if self.swarming() {
-            self.plan.max_concurrent.max(SWARM_SLOTS)
+            self.options
+                .swarm_cap
+                .unwrap_or(SWARM_SLOTS)
+                .clamp(1, SWARM_SLOTS)
         } else {
             self.plan.max_concurrent.max(SESSION_SLOTS)
         }
@@ -2113,6 +2116,18 @@ mod builtin_helper_tests {
             (SWARM_CONCURRENT, SWARM_SLOTS, json!(SWARM_CONCURRENT))
         );
         assert!(description.contains("Swarm mode is on"));
+
+        // The user's cap bounds how many helpers one message may start.
+        let mut options = lead(&app, folder.path(), None, DelegationMode::SoloFirst);
+        options.swarm = true;
+        options.swarm_cap = Some(5);
+        let pool = Pool::new(
+            options.team.clone().unwrap(),
+            options,
+            "root-session",
+            "Rework the parser.",
+        );
+        assert_eq!(pool.slot_limit(), 5);
     }
 
     fn finished_report(pool: &mut Pool, id: &str, kind: Option<HelperKind>, answer: String) {
@@ -2325,7 +2340,9 @@ mod builtin_helper_tests {
             crate::run_store::RunStatus::Running
         );
         drop(owner);
-        settle_reports(&app.data_dir, "r-lead", Duration::ZERO).await;
+        // Another test forking a child at this moment briefly keeps a copy of
+        // the owner lock alive, so give the release a moment to be visible.
+        settle_reports(&app.data_dir, "r-lead", Duration::from_secs(5)).await;
         let raw: serde_json::Value = serde_json::from_slice(
             &std::fs::read(app.runs.directory(&worker.id).unwrap().join("meta.json")).unwrap(),
         )

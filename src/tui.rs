@@ -122,7 +122,7 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         command: "/swarm",
-        usage: "/swarm [on|off]",
+        usage: "/swarm [on|off|<max helpers>]",
         description: "Fan work out to as many parallel helpers as the task can use (F5)",
         aliases: &[],
     },
@@ -2319,7 +2319,7 @@ pub async fn open_with_prompt(
                         session: &session_label, attempt: display.active_run_number,
                         model: shown_model, effort: shown_effort, next_route: next_route.as_deref(), permission_mode: options.permissions.as_ref().map_or(crate::permissions::Mode::Ask, |p| p.mode),
                         status: &display.status, busy, observing: display.observing_run,
-                        spinner, startup_frame, mode_flare, swarm: options.swarm, elapsed_seconds, output_tokens,
+                        spinner, startup_frame, mode_flare, swarm: options.swarm, swarm_cap: options.swarm_cap.filter(|_| options.swarm), elapsed_seconds, output_tokens,
                         prompt: &display.composer, cursor: display.cursor,
                         transcript: &transcript, approval: display.pending_approval.as_ref(), approval_choice: display.approval_choice, approval_scroll: display.approval_scroll, notice: notice.as_ref(), plan: &display.plan, commands: &commands,
                         sidebar,
@@ -2477,6 +2477,22 @@ pub async fn open_with_prompt(
                             KeyCode::Esc if command_palette_open(&display.composer, display.cursor, false) => {
                                 display.composer.clear();
                                 display.cursor = 0;
+                            }
+                            // A queued steering message comes back as a draft
+                            // before Esc stops the run.
+                            KeyCode::Esc if busy && force_steer.is_none()
+                                && display.rows.iter().any(|(label, _)| label == "queued") => {
+                                let pending = std::mem::take(&mut *steering.lock().unwrap_or_else(|lock| lock.into_inner()));
+                                display.rows.retain(|(label, _)| label != "queued");
+                                if !pending.is_empty() {
+                                    let mut draft = pending.join("\n\n");
+                                    if !display.composer.is_empty() {
+                                        draft.push('\n');
+                                        draft.push_str(&display.composer);
+                                    }
+                                    display.cursor = draft.len();
+                                    display.composer = draft;
+                                }
                             }
                             KeyCode::Esc if busy => { stop(&mut cancel); display.status = "stopping".into(); }
                             KeyCode::Esc => { display.composer.clear(); display.cursor = 0; }
@@ -2690,7 +2706,7 @@ pub async fn open_with_prompt(
                                 display.remember_prompt(&note);
                                 steering.lock().unwrap_or_else(|lock| lock.into_inner()).push(note.clone());
                                 display.follow_transcript();
-                                display.push("queued", format!("{note}\nSends after the current step · Enter again to interrupt and send now"));
+                                display.push("queued", format!("{note}\nsends after the current step · Enter sends now · Esc takes it back"));
                             }
                             // Enter again, with nothing new typed: interrupt
                             // the turn and send the queued message at once.
@@ -2926,7 +2942,10 @@ fn set_swarm(options: &mut Options, on: bool) -> String {
     }
     options.swarm = on;
     if on {
-        "On. From the next message the lead splits the task and runs up to 8 helpers at once (48 per session). This uses far more tokens. Turn it off with F3 then Tab, F5 or /swarm off.".to_owned()
+        let cap = options.swarm_cap.unwrap_or(crate::workers::SWARM_SLOTS);
+        format!(
+            "On. From the next message the lead splits the task and runs up to 8 helpers at once, {cap} per message at most (/swarm <n> changes that). This uses far more tokens. Turn it off with F3 then Tab, F5 or /swarm off."
+        )
     } else {
         "Off. The lead works solo first and delegates only when it clearly helps.".to_owned()
     }
@@ -2982,8 +3001,21 @@ fn command(
                 "" => !options.swarm,
                 "on" => true,
                 "off" => false,
-                _ => anyhow::bail!("use /swarm, /swarm on or /swarm off"),
+                // A number turns swarm on with that many helpers per message.
+                count => match count.parse::<usize>() {
+                    Ok(cap) if (1..=crate::workers::SWARM_SLOTS).contains(&cap) => {
+                        options.swarm_cap = Some(cap);
+                        true
+                    }
+                    _ => anyhow::bail!(
+                        "use /swarm, /swarm on, /swarm off, or /swarm <1-{}> to cap helpers per message",
+                        crate::workers::SWARM_SLOTS
+                    ),
+                },
             };
+            if argument == "on" || argument.is_empty() {
+                options.swarm_cap = None;
+            }
             display.rows.retain(|(label, _)| label != "swarm");
             display.push("swarm", set_swarm(options, on));
         }

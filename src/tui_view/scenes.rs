@@ -429,6 +429,20 @@ fn snapshot_scenes() {
     view.elapsed_seconds = Some(47);
     view.status = "running `export PATH=\"$HOME/.cargo/bin:$PATH\"; cargo check 2>&1 | tail -5`";
     shoot("working-running", 132, 34, &view);
+    let mut steered = chat[..8]
+        .iter()
+        .map(|item| entry(item.label, item.text))
+        .collect::<Vec<_>>();
+    steered.push(entry(
+        "queued",
+        "also check the narrow layout\nsends after the current step · Enter sends now · Esc takes it back",
+    ));
+    view.transcript = &steered;
+    view.swarm = true;
+    view.swarm_cap = Some(12);
+    shoot("working-queued", 132, 34, &view);
+    view.swarm = false;
+    view.swarm_cap = None;
     view.transcript = &chat;
     view.status = "responding";
     view.elapsed_seconds = Some(19);

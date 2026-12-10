@@ -143,6 +143,8 @@ pub struct View<'a> {
     pub mode_flare: Option<usize>,
     /// Swarm mode is on: the lead fans work out to many parallel helpers.
     pub swarm: bool,
+    /// The user's cap on helpers per message, shown beside the swarm label.
+    pub swarm_cap: Option<usize>,
 }
 
 /// Strip terminal control characters from text while preserving line breaks.
@@ -211,10 +213,13 @@ fn draw_mode_badge(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
         view.permission_mode.label().to_owned()
     };
     // Swarm mode announces itself beside the permission mode.
+    let cap = view
+        .swarm_cap
+        .map_or(String::new(), |cap| format!(" {cap}"));
     let swarm = match (view.swarm, view.plain) {
-        (false, _) => "",
-        (true, true) => "[Swarm] ",
-        (true, false) => "Swarm  ",
+        (false, _) => String::new(),
+        (true, true) => format!("[Swarm{cap}] "),
+        (true, false) => format!("Swarm{cap}  "),
     };
     let swarm_width = swarm.len() as u16;
     let width = Line::from(label.as_str()).width() as u16 + swarm_width;
@@ -232,7 +237,7 @@ fn draw_mode_badge(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
     if !clear {
         return;
     }
-    buffer.set_string(x, y, swarm, strong(SWARM, view.plain));
+    buffer.set_string(x, y, &swarm, strong(SWARM, view.plain));
     buffer.set_string(
         x + swarm_width,
         y,
@@ -361,10 +366,10 @@ pub(crate) fn approval_can_confirm(
 }
 
 pub(crate) const WORKSPACE_SHORTCUTS: [(&str, &str, &str); 5] = [
+    ("Permission mode", "Shift+Tab", "/mode"),
+    ("Model, effort", "F2", "/model"),
     ("Saved sessions", "Ctrl+O", "/sessions"),
-    ("Agent team", "Ctrl+T", "/team"),
     ("Task sidebar", "Ctrl+B", "/sidebar"),
-    ("Recent activity", "Ctrl+L", "/activity"),
     ("Keyboard help", "F1", "/help"),
 ];
 
@@ -1261,7 +1266,7 @@ fn draw_workspace(frame: &mut Frame<'_>, view: &View<'_>, area: Rect, welcome: b
 
     let shortcuts = WORKSPACE_SHORTCUTS.map(|(label, key, _)| {
         Line::from(vec![
-            Span::styled(format!("{key:8}"), strong(TEXT, plain)),
+            Span::styled(format!("{key:10}"), strong(TEXT, plain)),
             Span::styled(label, foreground(TEXT, plain)),
         ])
     });
@@ -1707,6 +1712,7 @@ mod tests {
             startup_frame: None,
             mode_flare: None,
             swarm: false,
+            swarm_cap: None,
         }
     }
 
@@ -2071,7 +2077,7 @@ mod tests {
             assert!(screen.contains("Ask about this folder"));
             for (label, key, _) in WORKSPACE_SHORTCUTS {
                 assert!(
-                    screen.contains(&format!("{key:8}{label}")),
+                    screen.contains(&format!("{key:10}{label}")),
                     "missing {label} in {screen}"
                 );
             }

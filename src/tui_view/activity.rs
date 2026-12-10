@@ -227,6 +227,7 @@ mod tests {
             startup_frame: None,
             mode_flare: None,
             swarm: false,
+            swarm_cap: None,
         }
     }
 

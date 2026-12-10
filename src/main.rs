@@ -98,6 +98,7 @@ async fn main() -> Result<()> {
     let agent = Agent::new(Options {
         steering: None,
         swarm: false,
+        swarm_cap: None,
         workspace: args.workspace,
         base_url,
         model,

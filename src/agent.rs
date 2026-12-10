@@ -117,6 +117,8 @@ pub struct Options {
     /// Swarm mode: the lead fans work out to as many built-in helpers as the
     /// task can use, with raised concurrency and session limits.
     pub swarm: bool,
+    /// Helpers one message may start in swarm mode; the default when unset.
+    pub swarm_cap: Option<usize>,
     pub workspace: PathBuf,
     pub base_url: String,
     pub model: String,
