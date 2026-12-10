@@ -2183,8 +2183,8 @@ pub async fn open_with_prompt(
             }, if dirty || startup_started.is_some() || show_activity || flare_started.is_some() => {
                 let mode = options.permissions.as_ref().map(|p| p.mode);
                 if mode != last_mode || options.swarm != last_swarm {
-                    let entered = (mode != last_mode && mode == Some(crate::permissions::Mode::Yolo))
-                        || (options.swarm && !last_swarm);
+                    // Every mode announces itself with one sweep across the bar.
+                    let entered = mode != last_mode || (options.swarm && !last_swarm);
                     last_mode = mode;
                     last_swarm = options.swarm;
                     flare_started = (entered && !plain && !reduced_motion).then(Instant::now);

@@ -27,8 +27,13 @@ Rydex uses local Qwen4 at `http://127.0.0.1:8296/v1` by default. If you use a di
 | In the terminal | Action |
 | --- | --- |
 | `/` | Browse commands |
+| `Shift+Tab` | Switch permission mode: Read Only, Ask, Auto, Yolo |
+| `F2` or `/model` | Choose a model for the next message |
+| `F3` or `/effort` | Change reasoning effort for the next message |
+| `F5` or `/swarm` | Turn swarm mode on or off |
 | `Ctrl+T` | Inspect the agent team |
 | `Ctrl+B` or `/sidebar` | Show or hide the team and task sidebar |
+| `F4` | Focus the sidebar or return to the composer |
 | `Ctrl+O` | Find and reopen a session |
 | `Ctrl+L` | Inspect tool activity |
 | `/diff` | Review file edits made in the session |
@@ -49,19 +54,27 @@ PgUp holds your place in a streaming conversation. PgDn moves toward the newest 
 
 After Rydex edits a file, the transcript shows removed lines in blue with `-` and added lines in green with `+`. Open `/diff` to review the recorded patches, including after reopening the session.
 
-![A Rydex conversation with a file edit, its blue removal and green addition, and the assistant’s reply](assets/conversation.png)
+![A Rydex conversation with file edits shown as blue removals and green additions, a failed check, and the assistant’s reply](assets/conversation.png)
 
 In a Rust workspace with `Cargo.toml`, Rydex makes `cargo test` available through `run_check` unless a saved or explicit check command takes precedence. The assistant can use the check when you ask for verification or after editing code. Type `test` by itself to run the check before the response. Check execution follows the session’s permissions. The conversation groups file reads and directory listings. Ctrl+L opens the individual actions, and `/plan` shows every step of the current plan.
 
 The footer shows the context used by the last model response and its generation speed in tokens per second. When the provider advertises a context window, wide terminals also show its capacity and the percentage used. A tilde marks a speed estimated from stream timing. A dash means the provider supplied too little information. Open `/usage` to see exact token counts and the timing source.
 
-In the composer, Alt+Enter or Ctrl+J inserts a new line. Multiline paste stays in the draft until you press Enter. When a tool needs approval, review its command or proposed edit and working directory. Choose **1. Allow once**, **2. Allow for this session**, **3. Always allow in this project**, or **4. Deny**, then press Enter. The arrow keys also move the selection. Ctrl+Y allows once and Ctrl+N denies immediately. If you were typing when the card opened, make a selection before pressing Enter. Esc stops the task.
+F2 opens the model picker over the message field, with the conversation still visible above it. Type to filter models, press Tab to move to the effort list, and press Enter to apply the choice to your next message.
+
+While the assistant is working, type a message and press Enter to steer it. Rydex holds the message and delivers it after the current step. Press Enter again to interrupt the step and send it now.
+
+In the composer, Alt+Enter, Shift+Enter or Ctrl+J inserts a new line. Multiline paste stays in the draft until you press Enter. When a tool needs approval, review its command or proposed edit and working directory. Choose **1. Allow once**, **2. Allow for this session**, **3. Always allow in this project**, or **4. Deny**, then press Enter. The arrow keys also move the selection. Ctrl+Y allows once and Ctrl+N denies immediately. If you were typing when the card opened, make a selection before pressing Enter. Esc stops the task.
 
 A remembered choice applies to the same action, arguments, checkout, role and model route. Starting a new session clears the effect of a session approval. Project approvals survive restarts. Use `/approvals clear session` or `/approvals clear project` to revoke remembered choices.
 
 ### Session permissions
 
-Open the terminal with `rydex tui --mode ask`. Type `/mode` to inspect the current setting or `/mode read-only`, `/mode ask`, `/mode auto`, or `/mode yolo` to change the next turn. The same four names work with `rydex exec --mode`.
+Open the terminal with `rydex tui --mode ask`. Press Shift+Tab to step through Read Only, Ask, Auto and Yolo, or type `/mode read-only`, `/mode ask`, `/mode auto`, or `/mode yolo`. The change applies to the next turn, and `/mode` by itself shows the current setting. The same four names work with `rydex exec --mode`.
+
+The current mode appears at the right of the message field in its own color: blue for Read Only, green for Ask, amber for Auto and red for Yolo. The top and bottom edges of the field take the same color, and a bright sweep crosses the field when you change mode. In Yolo the sweep repeats while the assistant works. Set `RYDEX_REDUCED_MOTION=1` to turn the sweep off.
+
+![The message field in Yolo mode, with red-to-pink edges and a bright sweep crossing it](assets/yolo.png)
 
 | Mode | What happens |
 | --- | --- |
@@ -139,11 +152,17 @@ Sessions start with a single assistant that works solo by default. Delegation ne
 
 Several helpers, including several of the same kind, can run in parallel up to the concurrency limit (3 by default). Helpers cannot delegate further or message each other. The lead waits for every helper and checks its cited evidence before finishing. A long report is truncated for the lead and the full answer stays in the helper's saved run.
 
+### Swarm mode
+
+Press F5 or type `/swarm` to have the lead split a task into every independent piece and keep its helper slots full. Swarm mode raises the limits to 8 helpers at once and 48 per session, and starts with your next message. A purple `Swarm` label appears beside the permission mode, and sparks run along the edges of the message field while helpers work. Swarm mode uses far more tokens than a solo session. Press F5 again or type `/swarm off` to return to solo-first work. It is unavailable with `--team single`.
+
+### Configured teams
+
 A configured team overrides the built-in helpers. When the lead has direct reports, it can explain why delegation helps and give each report a distinct assignment, then wait for the reports and read pending team messages before finishing. Use `--team single` to keep the entire task with one assistant. Use `--team default` to explicitly enable delegation.
 
-The sidebar opens for a multi-step plan or delegated work. At 110 columns and wider it sits to the left of the conversation. Narrow terminals show a compact view above the transcript. Ctrl+B toggles it. Shift+Tab focuses it, ↑ and ↓ move between assignments and plan steps, and Enter opens the selected details. Browsing the roster or opening the sidebar keeps the current staffing decision.
+The sidebar opens for a multi-step plan or delegated work. At 110 columns and wider it sits to the right of the conversation. Narrow terminals show a compact view above the transcript. Ctrl+B toggles it. F4 focuses it, ↑ and ↓ move between assignments and plan steps, and Enter opens the selected details. Browsing the roster or opening the sidebar keeps the current staffing decision.
 
-![The Rydex task sidebar alongside a conversation, with context and generation speed below the prompt](assets/team-sidebar.png)
+![The Rydex task sidebar to the right of a conversation, listing three helpers and a four-step plan](assets/team-sidebar.png)
 
 Press Ctrl+T to browse the roster. Selecting a role shows its model, permissions, reporting manager, and most recent task or result.
 

@@ -247,45 +247,48 @@ pub(crate) const SWARM: Color = Color::Rgb(178, 148, 255);
 /// Frames the Yolo sweep takes to cross the composer once.
 pub(crate) const MODE_FLARE_FRAMES: usize = 34;
 
-/// The composer wears the two high-powered modes on its top and bottom edges.
+/// The composer wears the session's mode on its top and bottom edges.
 ///
-/// Yolo skips every approval: an ember gradient, with a bright crest that
-/// sweeps from the mode badge across the bar on entry and while work runs.
-/// Swarm fans work out to many helpers: a cool gradient with sparks running
-/// along the two edges in opposite directions, like agents passing each other.
+/// Every permission mode tints the edges with its own gradient and sweeps a
+/// bright crest from the mode badge across the bar when it is entered. Yolo
+/// skips every approval, so it burns brighter and keeps sweeping while work
+/// runs. Swarm fans work out to many helpers: sparks run along the two edges
+/// in opposite directions, like agents passing each other.
 fn draw_bar_effects(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
     let elevated = matches!(
         view.permission_mode,
         crate::permissions::Mode::Yolo | crate::permissions::Mode::BypassPermissions
     );
-    if !(elevated || view.swarm) || view.plain || area.height < 3 || area.width < 12 {
+    if view.plain || area.height < 3 || area.width < 12 {
         return;
     }
     const SPARK_GAP: usize = 11;
     let tick = view.mode_flare.or(view.spinner);
     let phase = tick.unwrap_or(0) % SPARK_GAP;
     let span = usize::from(area.width - 1).max(1);
-    // The Yolo crest travels right to left, starting under the badge. It
-    // leaves the bar at the left edge; `None` once it has passed.
-    let crest = tick.filter(|_| elevated).and_then(|tick| {
+    // The crest travels right to left, starting under the badge. It leaves
+    // the bar at the left edge; `None` once it has passed.
+    let sweep = if elevated { tick } else { view.mode_flare };
+    let crest = sweep.and_then(|tick| {
         let step = tick % MODE_FLARE_FRAMES;
         (span + 8).checked_sub(step * (span + 16) / MODE_FLARE_FRAMES)
     });
+    let (strength, stops) = mode_gradient(view.permission_mode);
     let buffer = frame.buffer_mut();
     for offset in 0..area.width {
         let column = usize::from(offset);
         let position = column * 1000 / span;
-        let base = if elevated {
-            ember(position)
-        } else {
+        let base = if view.swarm && !elevated {
             mix((96, 208, 255), (178, 148, 255), position * 255 / 1000)
+        } else {
+            gradient(stops, position)
         };
         let glow = crest.map_or(0, |crest| 9usize.saturating_sub(column.abs_diff(crest)));
         // Resting edges sit close to the bar; the crest burns toward white.
         let resting = if glow > 0 {
             mix(base, (255, 244, 214), glow * 28)
         } else {
-            mix((64, 68, 77), base, 195)
+            mix((64, 68, 77), base, if view.swarm { 195 } else { strength })
         };
         let x = area.x + offset;
         // The top sparks run right, the bottom ones left.
@@ -307,12 +310,31 @@ fn draw_bar_effects(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
     }
 }
 
-/// Red through orange to magenta across the bar, `position` in thousandths.
-fn ember(position: usize) -> (u8, u8, u8) {
+type Rgb = (u8, u8, u8);
+
+/// How strongly a mode's edges show at rest (out of 255) and the three
+/// colours they run through, left to right. Calm modes stay quiet; the modes
+/// that act without asking get louder.
+fn mode_gradient(mode: crate::permissions::Mode) -> (usize, [Rgb; 3]) {
+    use crate::permissions::Mode;
+    match mode {
+        Mode::ReadOnly | Mode::Plan => (105, [(88, 150, 255), (112, 180, 255), (110, 226, 240)]),
+        Mode::Ask | Mode::Default => (105, [(96, 214, 178), (126, 218, 145), (186, 226, 120)]),
+        Mode::Auto | Mode::AcceptEdits | Mode::DontAsk => {
+            (150, [(255, 214, 102), (240, 190, 90), (255, 150, 84)])
+        }
+        Mode::Yolo | Mode::BypassPermissions => {
+            (195, [(255, 92, 92), (255, 166, 64), (255, 84, 176)])
+        }
+    }
+}
+
+/// A three-stop gradient across the bar, `position` in thousandths.
+fn gradient(stops: [Rgb; 3], position: usize) -> Rgb {
     let (from, to, part) = if position < 500 {
-        ((255, 92, 92), (255, 166, 64), position * 2)
+        (stops[0], stops[1], position * 2)
     } else {
-        ((255, 166, 64), (255, 84, 176), (position - 500) * 2)
+        (stops[1], stops[2], (position - 500) * 2)
     };
     mix(from, to, part * 255 / 1000)
 }
@@ -1892,7 +1914,28 @@ mod tests {
                 .collect::<Vec<_>>();
             (buffer, rows)
         };
-        assert!(edge_rows(&view).1.is_empty(), "other modes stay plain");
+        // Every mode tints the edges with its own colours.
+        let (asking, rows) = edge_rows(&view);
+        assert_eq!(rows.len(), 2);
+        let top = rows[0];
+        let mut seen = vec![asking[(50, top)].fg];
+        for mode in [Mode::Plan, Mode::Auto, Mode::Yolo] {
+            view.permission_mode = mode;
+            let colour = edge_rows(&view).0[(50, top)].fg;
+            assert!(!seen.contains(&colour), "{mode:?}");
+            seen.push(colour);
+        }
+        // Only Yolo keeps sweeping while work runs; the rest sweep on entry.
+        view.permission_mode = Mode::Auto;
+        let resting = edge_rows(&view).0;
+        view.spinner = Some(MODE_FLARE_FRAMES / 2);
+        let working = edge_rows(&view).0;
+        assert!((0..100).all(|x| working[(x, top)].fg == resting[(x, top)].fg));
+        view.spinner = None;
+        view.mode_flare = Some(MODE_FLARE_FRAMES / 2);
+        let entering = edge_rows(&view).0;
+        assert!((0..100).any(|x| entering[(x, top)].fg != resting[(x, top)].fg));
+        view.mode_flare = None;
 
         view.permission_mode = Mode::Yolo;
         let (resting, rows) = edge_rows(&view);

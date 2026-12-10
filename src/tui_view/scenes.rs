@@ -373,6 +373,15 @@ fn snapshot_scenes() {
     let mut view = base();
     view.transcript = &chat;
     shoot("chat-idle", 132, 44, &view);
+    // Each mode's edges at rest.
+    view.permission_mode = crate::permissions::Mode::Plan;
+    shoot("mode-plan", 132, 24, &view);
+    view.permission_mode = crate::permissions::Mode::Ask;
+    view.mode_flare = Some(12);
+    shoot("mode-ask-entering", 132, 24, &view);
+    view.mode_flare = None;
+    view.permission_mode = crate::permissions::Mode::Auto;
+    shoot("mode-auto", 132, 24, &view);
     // Yolo mode: the resting ember edges, then the entry sweep mid-flight.
     view.permission_mode = crate::permissions::Mode::Yolo;
     shoot("yolo-resting", 132, 24, &view);
