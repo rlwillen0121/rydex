@@ -80,6 +80,15 @@ pub(crate) const HELPER_POLICY: &str = concat!(
     "still running. Never ask the user to configure a team or register the project; helpers are built in."
 );
 
+/// Opens the system prompt in swarm mode. Without it, models read the task,
+/// start working alone and never reach the policy at the end of the prompt.
+const SWARM_LEAD: &str = concat!(
+    "SWARM MODE IS ON. You are the coordinator of a team of parallel helpers, not a solo worker. ",
+    "Your first tool call for each new task must be delegate, with one task per independent piece of the ",
+    "work (per file, module, question or change). Do not read, search or edit files yourself before that ",
+    "call; the helpers do the reading. Details are under \"Delegation policy\" below.\n\n",
+);
+
 /// Delegation policy in swarm mode: the user asked for maximum parallelism.
 pub(crate) const SWARM_POLICY: &str = concat!(
     "\n\nDelegation policy: SWARM MODE. The user wants this task attacked with as many parallel helpers as it ",
@@ -880,7 +889,12 @@ impl Agent {
         };
         let shell = if offers("bash") { SHELL_POLICY } else { "" };
         let testing = if offers("bash") { "" } else { CHECK_POLICY };
-        let mut content = format!("{SYSTEM}{testing}{shell}{guidance}{delegation}");
+        let lead = if std::ptr::eq(delegation, SWARM_POLICY) {
+            SWARM_LEAD
+        } else {
+            ""
+        };
+        let mut content = format!("{lead}{SYSTEM}{testing}{shell}{guidance}{delegation}");
         // Models otherwise guess the working directory and search the whole
         // disk for files they just wrote.
         content.push_str(&format!(
@@ -2584,6 +2598,13 @@ mod configured_check_tests {
 #[cfg(test)]
 mod delegation_policy_tests {
     use super::*;
+
+    #[test]
+    fn swarm_mode_opens_the_system_prompt_with_the_delegate_first_rule() {
+        assert!(SWARM_LEAD.starts_with("SWARM MODE IS ON"));
+        assert!(SWARM_LEAD.contains("first tool call for each new task must be delegate"));
+        assert!(SWARM_POLICY.contains("never finish while a helper is still running"));
+    }
 
     #[test]
     fn helper_policy_defaults_to_solo_and_never_sends_users_to_setup() {

@@ -196,6 +196,9 @@ pub struct Exec {
 struct RunArgs {
     #[arg(long)]
     strict_delegation: bool,
+    /// Swarm mode: split the task and run as many parallel helpers as it can use.
+    #[arg(long)]
+    swarm: bool,
     /// Set the emphasis for delegation within the configured team.
     #[arg(long, value_enum)]
     goal: Option<crate::projects::StaffingGoal>,
@@ -262,6 +265,8 @@ impl RunArgs {
             .or_else(|| project.and_then(|p| p.settings.max_budget_usd));
         options.strict_delegation = self.strict_delegation;
         self.team.configure(options);
+        options.swarm =
+            self.swarm && options.delegation_mode != crate::agent::DelegationMode::Single;
         options.staffing_goal = self
             .goal
             .or_else(|| project.map(|p| p.settings.staffing_goal))
