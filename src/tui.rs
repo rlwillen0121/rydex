@@ -2943,13 +2943,6 @@ fn set_swarm(options: &mut Options, on: bool) -> String {
     options.swarm = on;
     if on {
         let cap = options.swarm_cap.unwrap_or(crate::workers::SWARM_SLOTS);
-        if options
-            .permissions
-            .as_ref()
-            .is_some_and(|policy| policy.mode == crate::permissions::Mode::ReadOnly)
-        {
-            return "On, but Read Only mode does not start helpers, so the lead will work alone. Press Shift+Tab for Ask, Auto or Yolo to let it delegate.".to_owned();
-        }
         format!(
             "On. From the next message the lead splits the task and runs up to 8 helpers at once, {cap} per message at most (/swarm <n> changes that). This uses far more tokens. Turn it off with F3 then Tab, F5 or /swarm off."
         )

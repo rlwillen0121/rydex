@@ -78,7 +78,7 @@ The current mode appears at the right of the message field in its own color: blu
 
 | Mode | What happens |
 | --- | --- |
-| `read-only` | Rydex can inspect the workspace and plan. File mutations, process checks and delegated writes are blocked. |
+| `read-only` | Rydex can inspect the workspace and plan. File mutations, process checks and delegated writes are blocked. Explore and review helpers can still start, and each one is read-only. |
 | `ask` | The default for new sessions. Reads proceed. Changes and commands need a one-time human decision. |
 | `auto` | Low-risk actions proceed locally. For eligible elevated actions, an independent tool-less review must finish before dispatch. A denial stops the action. An inconclusive or unavailable review requires a human. |
 | `yolo` | Turns off automatic review, interactive approval and OS isolation for configured commands. Those commands run with your account’s permissions. |
@@ -154,7 +154,7 @@ Several helpers, including several of the same kind, can run in parallel up to t
 
 ### Swarm mode
 
-Press F3 to open the effort list and press Tab to switch swarm mode on, then Enter to apply. F5 and `/swarm` toggle it directly. In swarm mode the lead will split a task into every independent piece and keep its helper slots full. Swarm mode raises the limits to 8 helpers at once and 48 per message, and starts with your next message. Type `/swarm 12` to cap one message at 12 helpers. A purple `Swarm` label appears beside the permission mode, and the edges of the message field turn blue-to-purple, with a bright sweep while the assistant works. Swarm mode uses far more tokens than a solo session. Press F5 again or type `/swarm off` to return to solo-first work. Helpers do not start in Read Only mode, so switch to Ask, Auto or Yolo first. It is unavailable with `--team single`. For headless runs, pass `--swarm` to `rydex exec`.
+Press F3 to open the effort list and press Tab to switch swarm mode on, then Enter to apply. F5 and `/swarm` toggle it directly. In swarm mode the lead will split a task into every independent piece and keep its helper slots full. Swarm mode raises the limits to 8 helpers at once and 48 per message, and starts with your next message. Type `/swarm 12` to cap one message at 12 helpers. A purple `Swarm` label appears beside the permission mode, and the edges of the message field turn blue-to-purple, with a bright sweep while the assistant works. Swarm mode uses far more tokens than a solo session. Press F5 again or type `/swarm off` to return to solo-first work. In Read Only mode the lead can start explore and review helpers only. It is unavailable with `--team single`. For headless runs, pass `--swarm` to `rydex exec`.
 
 ### Configured teams
 

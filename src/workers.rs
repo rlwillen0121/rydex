@@ -502,6 +502,7 @@ impl Pool {
         let denied = self.options.permissions.as_ref().is_some_and(|policy| {
             policy.evaluate_action("delegate", &json!({}), &self.options.workspace, &[])
                 == crate::permissions::Decision::Deny
+                && !policy.read_only_allows_helpers()
         });
         if !self.activation_allowed || self.helper_kinds.is_empty() || denied {
             return Vec::new();
@@ -1899,6 +1900,50 @@ mod builtin_helper_tests {
     }
 
     #[test]
+    fn read_only_sessions_may_start_read_only_helpers_unless_a_rule_denies_it() {
+        use crate::permissions::{Effect, Mode, Rule};
+        let data = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let app = crate::app::App::open(Some(data.path().join("state"))).unwrap();
+        let mut options = lead(&app, folder.path(), None, DelegationMode::SoloFirst);
+        app.set_permission_mode(&mut options, Mode::ReadOnly);
+        let offered = |options: &Options| {
+            let pool = Pool::new(
+                options.team.clone().unwrap(),
+                options.clone(),
+                "root",
+                "Map the parser.",
+            );
+            let schemas = pool.schemas();
+            schemas.first().map(|schema| {
+                schema["function"]["parameters"]["properties"]["tasks"]["items"]["properties"]
+                    ["kind"]["enum"]
+                    .clone()
+            })
+        };
+        // Only the helpers that are themselves read-only.
+        assert_eq!(offered(&options), Some(json!(["explore", "review"])));
+
+        // The user's own deny rule still wins.
+        let policy = options.permissions.as_mut().unwrap();
+        assert!(policy.read_only_allows_helpers());
+        policy.rules.push(Rule::new(Effect::Deny, "delegate", None));
+        assert!(!policy.read_only_allows_helpers());
+        assert_eq!(offered(&options), None);
+
+        // No other mode gets the exception.
+        let mut asking = lead(&app, folder.path(), None, DelegationMode::SoloFirst);
+        app.set_permission_mode(&mut asking, Mode::Ask);
+        assert!(
+            !asking
+                .permissions
+                .as_ref()
+                .unwrap()
+                .read_only_allows_helpers()
+        );
+    }
+
+    #[test]
     fn configured_reports_keep_configured_roles_and_single_offers_nothing() {
         let data = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
@@ -1946,8 +1991,15 @@ mod builtin_helper_tests {
         let folder = tempfile::tempdir().unwrap();
         let app = crate::app::App::open(Some(data.path().join("state"))).unwrap();
         let mut options = lead(&app, folder.path(), None, DelegationMode::SoloFirst);
+        // Read Only alone still offers the read-only helpers; a deny rule
+        // for delegation is what makes the tool one the session would refuse.
         options.permissions = Some(crate::permissions::Permissions {
             mode: crate::permissions::Mode::ReadOnly,
+            rules: vec![crate::permissions::Rule::new(
+                crate::permissions::Effect::Deny,
+                "delegate",
+                None,
+            )],
             ..Default::default()
         });
         let pool = Pool::new(

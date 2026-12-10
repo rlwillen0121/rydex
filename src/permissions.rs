@@ -346,6 +346,21 @@ impl Permissions {
 
     /// Evaluate an actual tool call. File paths must resolve below the workspace or a registered root, and
     /// `run_check` rules see the configured command rather than the tool's empty JSON object.
+    /// Whether a deny rule written by the user names this tool outright, as
+    /// opposed to the mode refusing it.
+    pub fn explicitly_denies(&self, tool: &str) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| rule.effect == Effect::Deny && rule.matches(tool, "", None))
+    }
+
+    /// Read Only refuses every tool it does not know to be a read. Starting
+    /// the read-only helpers (explore and review) is the exception: each runs
+    /// as a Read Only child, so nothing it does can leave the boundary.
+    pub fn read_only_allows_helpers(&self) -> bool {
+        self.mode == Mode::ReadOnly && !self.explicitly_denies("delegate")
+    }
+
     pub fn evaluate_action(
         &self,
         tool: &str,

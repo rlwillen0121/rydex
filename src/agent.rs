@@ -1778,6 +1778,15 @@ impl Agent {
             if read_only_helpers && decision == Decision::Ask {
                 decision = Decision::Allow;
             }
+            // Read Only refuses delegation as an unknown tool; explore and
+            // review helpers are themselves Read Only, so they may start.
+            if name == "delegate"
+                && read_only_helpers
+                && decision == Decision::Deny
+                && permissions.read_only_allows_helpers()
+            {
+                decision = Decision::Allow;
+            }
             if permissions.mode.native_sandbox()
                 && matches!(
                     name,
