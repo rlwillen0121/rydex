@@ -391,7 +391,7 @@ fn snapshot_scenes() {
     shoot("yolo-flare-b", 132, 24, &view);
     view.mode_flare = None;
     view.permission_mode = crate::permissions::Mode::Ask;
-    // Swarm mode: cool edges with sparks; then swarm and Yolo together.
+    // Swarm mode: cool edges and the sweep; then swarm and Yolo together.
     view.swarm = true;
     shoot("swarm-resting", 132, 24, &view);
     view.mode_flare = Some(5);

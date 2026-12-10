@@ -252,8 +252,7 @@ pub(crate) const MODE_FLARE_FRAMES: usize = 34;
 /// Every permission mode tints the edges with its own gradient and sweeps a
 /// bright crest from the mode badge across the bar when it is entered. Yolo
 /// skips every approval, so it burns brighter and keeps sweeping while work
-/// runs. Swarm fans work out to many helpers: sparks run along the two edges
-/// in opposite directions, like agents passing each other.
+/// runs. Swarm gets its own blue-to-purple edges and sweeps the same way.
 fn draw_bar_effects(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
     let elevated = matches!(
         view.permission_mode,
@@ -262,13 +261,15 @@ fn draw_bar_effects(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
     if view.plain || area.height < 3 || area.width < 12 {
         return;
     }
-    const SPARK_GAP: usize = 11;
     let tick = view.mode_flare.or(view.spinner);
-    let phase = tick.unwrap_or(0) % SPARK_GAP;
     let span = usize::from(area.width - 1).max(1);
     // The crest travels right to left, starting under the badge. It leaves
     // the bar at the left edge; `None` once it has passed.
-    let sweep = if elevated { tick } else { view.mode_flare };
+    let sweep = if elevated || view.swarm {
+        tick
+    } else {
+        view.mode_flare
+    };
     let crest = sweep.and_then(|tick| {
         let step = tick % MODE_FLARE_FRAMES;
         (span + 8).checked_sub(step * (span + 16) / MODE_FLARE_FRAMES)
@@ -291,22 +292,11 @@ fn draw_bar_effects(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
             mix((64, 68, 77), base, if view.swarm { 195 } else { strength })
         };
         let x = area.x + offset;
-        // The top sparks run right, the bottom ones left.
-        let edges = [
-            (area.y, "▔", (column + SPARK_GAP - phase) % SPARK_GAP),
-            (area.bottom() - 1, "▁", (column + phase) % SPARK_GAP),
-        ];
-        for (y, symbol, slot) in edges {
-            let color = match slot {
-                _ if !view.swarm => resting,
-                0 => (226, 246, 255),
-                1 => mix(resting, (226, 246, 255), 110),
-                _ => resting,
-            };
-            buffer[(x, y)]
-                .set_symbol(symbol)
-                .set_style(Style::new().fg(Color::Rgb(color.0, color.1, color.2)));
-        }
+        let style = Style::new().fg(Color::Rgb(resting.0, resting.1, resting.2));
+        buffer[(x, area.y)].set_symbol("▔").set_style(style);
+        buffer[(x, area.bottom() - 1)]
+            .set_symbol("▁")
+            .set_style(style);
     }
 }
 
@@ -1959,7 +1949,7 @@ mod tests {
     }
 
     #[test]
-    fn swarm_mode_labels_the_composer_and_runs_sparks_along_its_edges() {
+    fn swarm_mode_labels_the_composer_and_tints_its_edges() {
         let mut view = sample(false);
         view.prompt = "";
         view.cursor = 0;
@@ -1970,20 +1960,12 @@ mod tests {
         assert_eq!(buffer[(x, y)].fg, SWARM);
         assert_eq!(buffer[(50, y - 1)].symbol(), "▔");
         assert_eq!(buffer[(50, y + 1)].symbol(), "▁");
-        // The sparks move with the animation frame, in opposite directions.
-        let bright = |frame: usize, row: u16| {
-            let mut moving = sample(false);
-            moving.prompt = "";
-            moving.swarm = true;
-            moving.mode_flare = Some(frame);
-            let terminal = render_terminal(100, 24, &moving);
-            let buffer = terminal.backend().buffer();
-            (0..100)
-                .find(|&x| buffer[(x, row)].fg == Color::Rgb(226, 246, 255))
-                .expect("a spark")
-        };
-        assert_eq!(bright(1, y - 1), bright(0, y - 1) + 1);
-        assert_eq!(bright(2, y + 1) + 1, bright(1, y + 1));
+        // Swarm keeps sweeping while work runs, like Yolo.
+        let resting = buffer.clone();
+        view.spinner = Some(MODE_FLARE_FRAMES / 2);
+        let terminal = render_terminal(100, 24, &view);
+        let working = terminal.backend().buffer();
+        assert!((0..100).any(|x| working[(x, y - 1)].fg != resting[(x, y - 1)].fg));
         view.plain = true;
         let terminal = render_terminal(100, 24, &view);
         assert!(locate(terminal.backend(), "[Swarm]").is_some());
