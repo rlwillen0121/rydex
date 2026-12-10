@@ -123,7 +123,7 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         command: "/sidebar",
         usage: "/sidebar",
-        description: "Toggle the task sidebar (Ctrl+B; Shift+Tab to focus)",
+        description: "Toggle the task sidebar (Ctrl+B; F4 to focus)",
         aliases: &[],
     },
     CommandSpec {
@@ -753,6 +753,10 @@ struct Display {
     launcher_scope: Option<std::path::PathBuf>,
     mode: DisplayMode,
     metrics: Option<crate::model::TurnMetrics>,
+    /// Output tokens reported for finished model turns of the current reply.
+    reply_tokens: u64,
+    /// Characters streamed since the last reported turn, for a live estimate.
+    streamed_chars: u64,
     running_route: Option<(String, String)>,
 }
 
@@ -812,6 +816,8 @@ impl Display {
             launcher_scope: None,
             mode: DisplayMode::Color,
             metrics: None,
+            reply_tokens: 0,
+            streamed_chars: 0,
             running_route: previous
                 .filter(|r| r.status == RunStatus::Running)
                 .map(|r| (r.model.clone(), r.effort.clone())),
@@ -1281,8 +1287,19 @@ impl Display {
         self.rows.splice(..0, rows);
     }
 
+    /// Tokens generated so far in the current reply: reported counts for
+    /// finished turns plus a rough estimate for the turn still streaming.
+    fn reply_output_tokens(&self) -> Option<u64> {
+        let total = self
+            .reply_tokens
+            .saturating_add(self.streamed_chars.div_ceil(4));
+        (total > 0).then_some(total)
+    }
+
     fn attempt_started(&mut self) {
         self.plan.clear();
+        self.reply_tokens = 0;
+        self.streamed_chars = 0;
         self.pending_blocked_tool_failures = 0;
         self.active_team_roles.clear();
         self.team_monitor = false;
@@ -1410,6 +1427,16 @@ impl Display {
                 .chars()
                 .next()
                 .map_or(0, char::len_utf8)
+    }
+
+    /// Hand an unsent message back to the composer, ahead of any newer draft.
+    fn restore_draft(&mut self, text: &str) {
+        if self.composer.trim().is_empty() {
+            self.composer = text.to_owned();
+        } else {
+            self.composer = format!("{text}\n{}", self.composer);
+        }
+        self.cursor = self.composer.len();
     }
 
     fn remember_prompt(&mut self, prompt: &str) {
@@ -1598,8 +1625,26 @@ impl Display {
 
     fn apply(&mut self, event: Event) {
         match event {
-            Event::Metrics(metrics) => self.metrics = Some(metrics),
+            Event::Steered(note) => {
+                // The queued message has reached the agent: it is now a turn.
+                if let Some(index) = self.rows.iter().position(|(label, _)| label == "queued") {
+                    self.rows.remove(index);
+                }
+                self.current_answer = None;
+                self.push("you", note);
+            }
+            Event::Metrics(metrics) => {
+                let estimate = self.streamed_chars.div_ceil(4);
+                self.reply_tokens = self
+                    .reply_tokens
+                    .saturating_add(metrics.output_tokens.unwrap_or(estimate));
+                self.streamed_chars = 0;
+                self.metrics = Some(metrics);
+            }
             Event::Text(text) => {
+                self.streamed_chars = self
+                    .streamed_chars
+                    .saturating_add(text.chars().count() as u64);
                 let index = if let Some(index) = self.current_answer {
                     index
                 } else {
@@ -1634,8 +1679,9 @@ impl Display {
                         "delegate" => "starting helpers".into(),
                         "wait_report" => "waiting for helpers".into(),
                         "edit_file" => "editing file".into(),
-                        "write_file" => "creating file".into(),
+                        "write_file" => "writing file".into(),
                         "run_check" => "checking project".into(),
+                        "bash" => "running command".into(),
                         "update_plan" => "updating plan".into(),
                         _ => format!("using {name}"),
                     }
@@ -1645,12 +1691,34 @@ impl Display {
                 if !running {
                     if name == "mark_blocked" && !ok {
                         self.pending_blocked_tool_failures += 1;
+                    } else if name == "bash" && ok {
+                        // The `Event::Shell` that follows records the command.
                     } else {
                         self.push(
                             "tool",
                             format!("{name} {}", if ok { "completed" } else { "failed" }),
                         );
                     }
+                }
+            }
+            Event::Shell {
+                command,
+                running,
+                exit_code,
+                timed_out,
+            } => {
+                self.current_answer = None;
+                // One line of terminal-safe text, however the model wrote it.
+                let command = command.split_whitespace().collect::<Vec<_>>().join(" ");
+                if running {
+                    self.status = format!("running `{}`", compact_field(&command, 60));
+                } else {
+                    self.status = "working".into();
+                    let outcome = crate::agent::shell_outcome(exit_code, timed_out);
+                    self.push(
+                        "shell",
+                        format!("{}\n{outcome}", compact_field(&command, 160)),
+                    );
                 }
             }
             Event::Review(message) => {
@@ -2041,6 +2109,45 @@ pub async fn open_with_prompt(
         (!plain && !reduced_motion && previous.is_none() && display.composer.is_empty())
             .then(Instant::now);
     let mut last_startup_frame = None;
+    // Messages sent while a turn runs. The agent takes them between steps; a
+    // second Enter interrupts the turn and sends them at once instead.
+    let steering = crate::agent::Steering::default();
+    let mut force_steer: Option<String> = None;
+    macro_rules! start_turn {
+        ($prompt:expr) => {{
+            let prompt: String = $prompt;
+            display.push("you", prompt.clone());
+            display.current_answer = None;
+            display.status = "working".into();
+            display.history_unavailable = false;
+            display.attempt_started_ms = Some(crate::run_store::now_ms());
+            display.running_route = Some((options.model.clone(), options.effort.clone()));
+            busy = true;
+            let (request_stop, receive_stop) = oneshot::channel();
+            cancel = Some(request_stop);
+            let app = Arc::clone(&app);
+            let mut options = options_for_prompt(&options, &prompt);
+            options.steering = Some(Arc::clone(&steering));
+            let history = history.clone();
+            let updates = updates.clone();
+            tokio::spawn(async move {
+                let result = app
+                    .execute(
+                        options,
+                        prompt,
+                        history,
+                        async {
+                            let _ = receive_stop.await;
+                        },
+                        &mut |event| {
+                            let _ = updates.send(Update::Part(event));
+                        },
+                    )
+                    .await;
+                let _ = updates.send(Update::Done(Box::new(result)));
+            });
+        }};
+    }
     while !quit || busy {
         let show_activity = (busy || display.observing_run)
             && display.pending_approval.is_none()
@@ -2156,6 +2263,7 @@ pub async fn open_with_prompt(
                 let mut limit = ScrollLimit::Hidden;
                 let elapsed_seconds = display.attempt_started_ms.filter(|_| busy || display.observing_run)
                     .map(|started| crate::run_store::now_ms().saturating_sub(started) / 1000);
+                let output_tokens = elapsed_seconds.and(display.reply_output_tokens());
                 let spinner = (show_activity && !plain && !reduced_motion).then(|| {
                     (activity_clock.elapsed().as_millis() / u128::from(ACTIVITY_FRAME_MS)) as usize
                 });
@@ -2173,7 +2281,7 @@ pub async fn open_with_prompt(
                         session: &session_label, attempt: display.active_run_number,
                         model: shown_model, effort: shown_effort, next_route: next_route.as_deref(), permission_mode: options.permissions.as_ref().map_or(crate::permissions::Mode::Ask, |p| p.mode),
                         status: &display.status, busy, observing: display.observing_run,
-                        spinner, startup_frame, elapsed_seconds,
+                        spinner, startup_frame, elapsed_seconds, output_tokens,
                         prompt: &display.composer, cursor: display.cursor,
                         transcript: &transcript, approval: display.pending_approval.as_ref(), approval_choice: display.approval_choice, approval_scroll: display.approval_scroll, notice: notice.as_ref(), plan: &display.plan, commands: &commands,
                         sidebar,
@@ -2302,7 +2410,7 @@ pub async fn open_with_prompt(
                                         let _ = reply.send(allow);
                                         if let Some(prompt) = display.pending_approval.take() {
                                             let decision = match allow { ApprovalChoice::Once => "Allowed once", ApprovalChoice::Session => "Allowed for this session", ApprovalChoice::Project => "Allowed in this project", ApprovalChoice::Deny => "Denied" };
-                                            display.push("approval", format!("{decision}  {}", prompt.detail));
+                                            display.push("approval", format!("{decision}\n{}", approval_subject(&prompt.detail)));
                                         }
                                         display.status = "working".into();
                                     }
@@ -2360,7 +2468,18 @@ pub async fn open_with_prompt(
                             KeyCode::F(1) if approval.is_none() => display.show_info(InfoPane::Keys),
                             KeyCode::Char('l') if key.modifiers == KeyModifiers::CONTROL && approval.is_none() =>
                                 display.show_info(InfoPane::Activity),
+                            // Shift+Tab steps through the permission modes.
                             KeyCode::BackTab if approval.is_none() && display.panel.is_none() => {
+                                // The row below the composer shows the mode; a
+                                // change during a turn applies to the next one.
+                                if !display.observing_run && options.team_run_id.is_none() {
+                                    let current = options.permissions.as_ref().map_or(crate::permissions::Mode::Ask, |p| p.mode);
+                                    if let Err(error) = set_mode(&app, &mut options, next_mode(current)) {
+                                        display.replace("command", format!("{error:#}"));
+                                    }
+                                }
+                            }
+                            KeyCode::F(4) if approval.is_none() && display.panel.is_none() => {
                                 if !display.sidebar.visible() {
                                     display.toggle_sidebar(&app, &options)?;
                                 }
@@ -2517,6 +2636,30 @@ pub async fn open_with_prompt(
                                     display.push("command", format!("{error:#}"));
                                 }
                             }
+                            // Steering. First Enter queues the message for the
+                            // agent to read after its current step.
+                            KeyCode::Enter if busy && approval.is_none() && force_steer.is_none()
+                                && !display.composer.trim().is_empty() && !display.composer.starts_with('/') => {
+                                let note = std::mem::take(&mut display.composer);
+                                display.cursor = 0;
+                                display.remember_prompt(&note);
+                                steering.lock().unwrap_or_else(|lock| lock.into_inner()).push(note.clone());
+                                display.follow_transcript();
+                                display.push("queued", format!("{note}\nSends after the current step · Enter again to interrupt and send now"));
+                            }
+                            // Enter again, with nothing new typed: interrupt
+                            // the turn and send the queued message at once.
+                            KeyCode::Enter if busy && approval.is_none() && force_steer.is_none()
+                                && display.composer.is_empty()
+                                && display.rows.iter().any(|(label, _)| label == "queued") => {
+                                let pending = std::mem::take(&mut *steering.lock().unwrap_or_else(|lock| lock.into_inner()));
+                                // Empty means the agent took it a moment ago.
+                                if !pending.is_empty() {
+                                    force_steer = Some(pending.join("\n\n"));
+                                    stop(&mut cancel);
+                                    display.status = "interrupting".into();
+                                }
+                            }
                             KeyCode::Enter if display.observing_run
                                 && !display.composer.trim().is_empty() && !display.composer.starts_with('/') => {
                                 display.replace("command", "This session is still active. Your draft is ready when it finishes.");
@@ -2548,25 +2691,7 @@ pub async fn open_with_prompt(
                                     }
                                     continue;
                                 }
-                                display.push("you", prompt.clone());
-                                display.current_answer = None;
-                                display.status = "working".into();
-                                display.history_unavailable = false;
-                                display.attempt_started_ms = Some(crate::run_store::now_ms());
-                                display.running_route = Some((options.model.clone(), options.effort.clone()));
-                                busy = true;
-                                let (request_stop, receive_stop) = oneshot::channel();
-                                cancel = Some(request_stop);
-                                let app = Arc::clone(&app);
-                                let options = options_for_prompt(&options, &prompt);
-                                let history = history.clone();
-                                let updates = updates.clone();
-                                tokio::spawn(async move {
-                                    let result = app.execute(options, prompt, history, async { let _ = receive_stop.await; }, &mut |event| {
-                                        let _ = updates.send(Update::Part(event));
-                                    }).await;
-                                    let _ = updates.send(Update::Done(Box::new(result)));
-                                });
+                                start_turn!(prompt);
                             }
                             _ => {}
                         }
@@ -2633,7 +2758,9 @@ pub async fn open_with_prompt(
                                 display.active_session_id = Some(session_key(&run).to_owned());
                                 display.active_run_number = run.number;
                                 display.status = crate::cli::label(run.status).into();
-                                if let Some(error) = &run.error {
+                                // A forced steer interrupted this turn on
+                                // purpose: the next turn says so, not an error.
+                                if let Some(error) = run.error.as_ref().filter(|_| force_steer.is_none()) {
                                     if blocked {
                                         display.push("blocked", blocked_notice(error));
                                         display.add_blocked_detail(error);
@@ -2694,6 +2821,31 @@ pub async fn open_with_prompt(
                         display.pending_approval = None;
                         display.sidebar.invalidate_refresh();
                         dirty |= display.refresh_active_team_roles(&app, &options).unwrap_or(false);
+
+                        // A queued message the agent never took: send it now
+                        // when the user forced it or the turn simply finished;
+                        // after a stop or failure, hand it back as a draft.
+                        let forced = force_steer.take();
+                        let unread = std::mem::take(&mut *steering.lock().unwrap_or_else(|lock| lock.into_inner())).join("\n\n");
+                        display.rows.retain(|(label, _)| label != "queued");
+                        let can_send = !quit
+                            && !display.history_unavailable
+                            && display.pending_decision.is_none();
+                        let send_now = can_send
+                            && if forced.is_some() {
+                                display.status != "failed"
+                            } else {
+                                display.status == "completed"
+                            };
+                        let next = forced.or_else(|| (!unread.is_empty()).then_some(unread));
+                        if let Some(prompt) = next {
+                            if send_now {
+                                display.follow_transcript();
+                                start_turn!(prompt);
+                            } else {
+                                display.restore_draft(&prompt);
+                            }
+                        }
                     }
                 }
             }
@@ -2706,6 +2858,26 @@ fn stop(cancel: &mut Option<oneshot::Sender<()>>) {
     if let Some(sender) = cancel.take() {
         let _ = sender.send(());
     }
+}
+
+/// The next permission mode in the Shift+Tab cycle, least to most autonomous.
+fn next_mode(mode: crate::permissions::Mode) -> crate::permissions::Mode {
+    use crate::permissions::Mode;
+    match mode {
+        Mode::ReadOnly => Mode::Ask,
+        Mode::Ask => Mode::Auto,
+        Mode::Auto => Mode::Yolo,
+        _ => Mode::ReadOnly,
+    }
+}
+
+/// Switch the session's permission mode for the next turn.
+fn set_mode(app: &App, options: &mut Options, mode: crate::permissions::Mode) -> Result<()> {
+    app.set_permission_mode(options, mode);
+    options.approval = None;
+    options.check_approved_for_attempt = false;
+    let project = registered_project(app, options)?;
+    app.use_project_tools(options, project.as_ref())
 }
 
 fn busy_command(input: &str) -> bool {
@@ -3374,15 +3546,11 @@ fn command(
                     "yolo" => Mode::Yolo,
                     _ => anyhow::bail!("choose read-only, ask, auto, or yolo"),
                 };
-                app.set_permission_mode(options, selected);
-                options.approval = None;
-                options.check_approved_for_attempt = false;
-                let project = registered_project(app, options)?;
-                app.use_project_tools(options, project.as_ref())?;
+                set_mode(app, options, selected)?;
             }
             let mode = options.permissions.as_ref().map_or(Mode::Ask, |p| p.mode);
             display.replace("Permissions", format!(
-                "Active  {}\n\nread-only   Inspect files and plan\nask         Confirm actions before they change files or execute code\nauto        Review risky actions before execution\nyolo        Skip approval and process isolation\n\n/mode <name> changes the next turn.",
+                "Active  {}\n\nread-only   Inspect files and plan\nask         Confirm actions before they change files or execute code\nauto        Review risky actions before execution\nyolo        Skip approval and process isolation\n\n/mode <name> or Shift+Tab changes the next turn.",
                 mode.label()
             ));
         }
@@ -3822,6 +3990,21 @@ fn observe_activity(app: &App, run: &RunRecord, display: &mut Display) -> Result
     Ok(())
 }
 
+/// The one line a resolved approval leaves in the transcript: the target or
+/// command, never the whole proposed change (the diff row that follows shows it).
+fn approval_subject(detail: &str) -> String {
+    let first = detail
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    let first = first
+        .strip_prefix("Target: ")
+        .or_else(|| first.strip_prefix("$ "))
+        .unwrap_or(first);
+    compact_field(first, 120)
+}
+
 fn compact_field(value: &str, max_chars: usize) -> String {
     let clean = sanitize_terminal(value).replace('\n', " ");
     let mut chars = clean.chars();
@@ -4004,7 +4187,8 @@ async fn open_inline(
                         } => println!("\ntool {}", sanitize_terminal(&name)),
                         Event::Metrics(metrics) => display.metrics = Some(metrics),
                         Event::Review(message) => println!("\n{message}"),
-                        event @ Event::CheckResult { .. } => {
+                        event @ (Event::CheckResult { .. }
+                        | Event::Shell { running: false, .. }) => {
                             display.apply(event);
                             if let Some((label, text)) = display.rows.pop() {
                                 println!(
@@ -5031,5 +5215,113 @@ mod tests {
         let project = app.projects.find(None, workspace.path()).unwrap().unwrap();
         assert_eq!(project.name, "Harness demo");
         assert_eq!(options.project_scope.as_deref(), Some(project.id.as_str()));
+    }
+
+    #[test]
+    fn shell_events_label_the_activity_and_record_one_ran_row() {
+        let mut display = Display::new(None);
+        display.apply(Event::Tool {
+            name: "bash".into(),
+            running: true,
+            ok: true,
+        });
+        assert_eq!(display.status, "running command");
+        display.apply(Event::Shell {
+            command: "npm   test\n  -- --ci".into(),
+            running: true,
+            exit_code: None,
+            timed_out: false,
+        });
+        assert_eq!(display.status, "running `npm test -- --ci`");
+        display.apply(Event::Tool {
+            name: "bash".into(),
+            running: false,
+            ok: true,
+        });
+        display.apply(Event::Shell {
+            command: "npm   test\n  -- --ci".into(),
+            running: false,
+            exit_code: Some(1),
+            timed_out: false,
+        });
+        display.apply(Event::Shell {
+            command: "sleep 999".into(),
+            running: false,
+            exit_code: None,
+            timed_out: true,
+        });
+        let rows = display
+            .rows
+            .iter()
+            .filter(|(label, _)| label == "shell" || label == "tool")
+            .map(|(label, text)| (label.as_str(), text.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            [
+                ("shell", "npm test -- --ci\nexit 1"),
+                ("shell", "sleep 999\ntimed out")
+            ]
+        );
+        // A call refused before it ran still shows as a failed tool.
+        display.apply(Event::Tool {
+            name: "bash".into(),
+            running: false,
+            ok: false,
+        });
+        assert!(
+            display
+                .rows
+                .iter()
+                .any(|(label, text)| label == "tool" && text == "bash failed")
+        );
+    }
+
+    #[test]
+    fn a_delivered_steering_message_replaces_its_queued_row_with_a_turn() {
+        let mut display = Display::new(None);
+        display.push("you", "first");
+        display.push("queued", "look at height\nSends after the current step");
+        display.apply(Event::Steered("look at height".into()));
+        let rows = display
+            .rows
+            .iter()
+            .map(|(label, text)| (label.as_str(), text.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(rows, [("you", "first"), ("you", "look at height")]);
+    }
+
+    #[test]
+    fn an_unsent_steering_message_returns_to_the_draft_ahead_of_newer_text() {
+        let mut display = Display::new(None);
+        display.restore_draft("look at height");
+        assert_eq!(display.composer, "look at height");
+        assert_eq!(display.cursor, display.composer.len());
+        display.composer = "and width".into();
+        display.restore_draft("look at height");
+        assert_eq!(display.composer, "look at height\nand width");
+    }
+
+    #[test]
+    fn shift_tab_cycles_modes_from_least_to_most_autonomous_and_wraps() {
+        use crate::permissions::Mode;
+        let mut mode = Mode::ReadOnly;
+        let mut seen = vec![mode];
+        for _ in 0..4 {
+            mode = next_mode(mode);
+            seen.push(mode);
+        }
+        assert_eq!(
+            seen,
+            [
+                Mode::ReadOnly,
+                Mode::Ask,
+                Mode::Auto,
+                Mode::Yolo,
+                Mode::ReadOnly
+            ]
+        );
+        // A mode outside the cycle re-enters it at the safest step.
+        assert_eq!(next_mode(Mode::AcceptEdits), Mode::ReadOnly);
     }
 }

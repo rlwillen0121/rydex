@@ -3,17 +3,12 @@
 use crate::agent::ApprovalPrompt;
 use crate::decisions::ApprovalChoice;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Padding, Paragraph, Wrap};
 
-use super::{sanitize_terminal, workspace_label};
-
-const BG: Color = Color::Rgb(51, 54, 62);
-const FG: Color = Color::Rgb(232, 235, 241);
-const QUIET: Color = Color::Rgb(177, 182, 192);
-const PINK: Color = Color::Rgb(255, 79, 184);
-const INK: Color = Color::Rgb(28, 24, 31);
+use super::transcript::{DIFF_BLUE, DIFF_GREEN};
+use super::{SURFACE, SURFACE_HINT, SURFACE_TEXT, accent, sanitize_terminal, workspace_label};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LayoutMode {
@@ -36,6 +31,12 @@ struct CardLayout {
     show_scope: bool,
     show_footer: bool,
     scroll_hint: bool,
+    /// Blank rows after the title and before the location, when they fit.
+    spaced: bool,
+    /// One blank shaded row above the title and one below the footer.
+    padded: bool,
+    /// A blank row between the last choice and the footer.
+    footer_gap: bool,
 }
 
 /// Height needed for the visible action and every available choice. Longer
@@ -96,18 +97,21 @@ pub(super) fn draw(
     let base = if plain {
         Style::new()
     } else {
-        Style::new().bg(BG)
+        Style::new().bg(SURFACE)
     };
+    // A roomy card gets a blank shaded row above and below, like the composer.
+    let outer = card_layout(prompt, choice, area.width, area.height, plain);
+    let pad = u16::from(outer.padded);
     let block = Block::default()
         .style(base)
-        .padding(Padding::new(1, 1, 0, 0));
+        .padding(Padding::new(1, 1, pad, pad));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.is_empty() {
         return;
     }
 
-    let layout = card_layout(prompt, choice, area.width, inner.height, plain);
+    let layout = outer;
     let mut y = inner.y;
     match layout.mode {
         LayoutMode::Vertical => {
@@ -117,18 +121,22 @@ pub(super) fn draw(
                 Rect::new(inner.x, y, inner.width, layout.title_rows),
                 base,
             );
-            y = y.saturating_add(layout.title_rows);
+            y = y.saturating_add(layout.title_rows + u16::from(layout.spaced));
 
             let detail_area = Rect::new(inner.x, y, inner.width, layout.detail_rows);
             let max_scroll = layout.detail_total.saturating_sub(layout.detail_rows);
             frame.render_widget(
-                Paragraph::new(detail_text(prompt))
-                    .style(if plain { Style::new() } else { base.fg(FG) })
+                Paragraph::new(detail_text(prompt, plain))
+                    .style(if plain {
+                        Style::new()
+                    } else {
+                        base.fg(SURFACE_TEXT)
+                    })
                     .wrap(Wrap { trim: false })
                     .scroll((scroll.min(max_scroll), 0)),
                 detail_area,
             );
-            y = y.saturating_add(layout.detail_rows);
+            y = y.saturating_add(layout.detail_rows + u16::from(layout.spaced));
 
             if layout.show_scope {
                 render_wrapped(
@@ -150,11 +158,19 @@ pub(super) fn draw(
                 );
                 y = y.saturating_add(1);
             }
+            y = y.saturating_add(u16::from(layout.footer_gap));
 
             if layout.show_footer {
                 render_wrapped(
                     frame,
-                    Text::from(footer_line(layout.scroll_hint, inner.width, plain)),
+                    Text::from(footer_line(
+                        layout.scroll_hint,
+                        inner.width,
+                        plain,
+                        layout.detail_total.saturating_sub(
+                            scroll.min(max_scroll).saturating_add(layout.detail_rows),
+                        ),
+                    )),
                     Rect::new(inner.x, y, inner.width, layout.footer_rows),
                     base,
                 );
@@ -234,8 +250,12 @@ fn render_detail_row(
     base: Style,
 ) {
     frame.render_widget(
-        Paragraph::new(detail_text(prompt))
-            .style(if plain { Style::new() } else { base.fg(FG) })
+        Paragraph::new(detail_text(prompt, plain))
+            .style(if plain {
+                Style::new()
+            } else {
+                base.fg(SURFACE_TEXT)
+            })
             .wrap(Wrap { trim: false })
             .scroll((scroll.min(detail_total.saturating_sub(1)), 0)),
         area,
@@ -263,7 +283,7 @@ fn card_layout(
     }
     let inner_width = width.saturating_sub(2).max(1);
     let title_rows = wrapped_rows(Text::from(title_line(prompt, plain)), inner_width);
-    let detail_total = wrapped_rows(detail_text(prompt), inner_width).max(1);
+    let detail_total = wrapped_rows(detail_text(prompt, plain), inner_width).max(1);
     let options = available_options(prompt);
     let menu_rows = options.len().min(usize::from(u16::MAX)) as u16;
     let compact_rows = (menu_rows.saturating_add(1)) / 2;
@@ -279,12 +299,12 @@ fn card_layout(
         let base_rows = title_rows
             .saturating_add(scope_rows)
             .saturating_add(menu_rows);
-        let no_scroll_footer = footer_line(false, inner_width, plain);
+        let no_scroll_footer = footer_line(false, inner_width, plain, 0);
         let no_scroll_footer_rows = wrapped_rows(Text::from(no_scroll_footer), inner_width).max(1);
         let room_without_footer = max_height.saturating_sub(base_rows);
         let likely_scroll =
             detail_total > room_without_footer.saturating_sub(no_scroll_footer_rows);
-        let footer = footer_line(likely_scroll, inner_width, plain);
+        let footer = footer_line(likely_scroll, inner_width, plain, 0);
         let candidate_footer_rows = wrapped_rows(Text::from(footer), inner_width).max(1);
         let show_footer = room_without_footer >= 1u16.saturating_add(candidate_footer_rows);
         let footer_rows = if show_footer {
@@ -295,13 +315,31 @@ fn card_layout(
         let detail_capacity = room_without_footer.saturating_sub(footer_rows).max(1);
         let detail_rows = detail_total.min(detail_capacity).max(1);
         let scroll_hint = detail_total > detail_rows;
+        let height = title_rows
+            .saturating_add(detail_rows)
+            .saturating_add(scope_rows)
+            .saturating_add(menu_rows)
+            .saturating_add(footer_rows);
+        // Bonus rows never change the mode, scope, footer or detail rows
+        // chosen above. Padding is dropped first, then the footer gap, then
+        // the rows around the detail.
+        let bonus_ok = !scroll_hint && show_scope && show_footer;
+        let mut spare = max_height.saturating_sub(height);
+        let spaced = bonus_ok && spare >= 2;
+        if spaced {
+            spare -= 2;
+        }
+        let footer_gap = spaced && !plain && spare >= 1;
+        if footer_gap {
+            spare -= 1;
+        }
+        let padded = bonus_ok && !plain && spare >= 2;
+        let height = height
+            .saturating_add(if spaced { 2 } else { 0 })
+            .saturating_add(u16::from(footer_gap))
+            .saturating_add(if padded { 2 } else { 0 });
         return CardLayout {
-            height: title_rows
-                .saturating_add(detail_rows)
-                .saturating_add(scope_rows)
-                .saturating_add(menu_rows)
-                .saturating_add(footer_rows)
-                .min(max_height),
+            height: height.min(max_height),
             mode: LayoutMode::Vertical,
             title_rows,
             detail_rows,
@@ -312,6 +350,9 @@ fn card_layout(
             show_scope,
             show_footer,
             scroll_hint,
+            spaced,
+            padded,
+            footer_gap,
         };
     }
 
@@ -328,6 +369,9 @@ fn card_layout(
             show_scope: false,
             show_footer: false,
             scroll_hint: false,
+            spaced: false,
+            padded: false,
+            footer_gap: false,
         }
     } else if max_height >= 1u16.saturating_add(compact_rows) {
         CardLayout {
@@ -342,6 +386,9 @@ fn card_layout(
             show_scope: false,
             show_footer: false,
             scroll_hint: false,
+            spaced: false,
+            padded: false,
+            footer_gap: false,
         }
     } else {
         let _ = choice;
@@ -357,6 +404,9 @@ fn card_layout(
             show_scope: false,
             show_footer: false,
             scroll_hint: false,
+            spaced: false,
+            padded: false,
+            footer_gap: false,
         }
     }
 }
@@ -374,6 +424,9 @@ fn empty_layout() -> CardLayout {
         show_scope: false,
         show_footer: false,
         scroll_hint: false,
+        spaced: false,
+        padded: false,
+        footer_gap: false,
     }
 }
 
@@ -386,26 +439,102 @@ fn wrapped_rows(text: Text<'static>, width: u16) -> u16 {
 }
 
 fn title_line(prompt: &ApprovalPrompt, plain: bool) -> Line<'static> {
-    let marker = if plain { ">" } else { "›" };
-    let accent = if plain {
-        Style::new().add_modifier(Modifier::BOLD)
-    } else {
-        Style::new().fg(PINK).add_modifier(Modifier::BOLD)
-    };
-    Line::from(vec![
-        Span::styled(format!("{marker} "), accent),
-        Span::styled(sanitize_terminal(prompt.title), accent),
-    ])
+    let title = sanitize_terminal(prompt.title);
+    if plain {
+        return Line::from(vec![
+            Span::styled("> ", Style::new().add_modifier(Modifier::BOLD)),
+            Span::styled(title, Style::new().add_modifier(Modifier::BOLD)),
+        ]);
+    }
+    Line::styled(
+        title,
+        Style::new().fg(SURFACE_TEXT).add_modifier(Modifier::BOLD),
+    )
 }
 
-fn detail_text(prompt: &ApprovalPrompt) -> Text<'static> {
+fn detail_text(prompt: &ApprovalPrompt, plain: bool) -> Text<'static> {
     let clean = sanitize_terminal(&prompt.detail);
-    Text::from(
-        clean
-            .split('\n')
-            .map(|line| Line::from(line.to_owned()))
-            .collect::<Vec<_>>(),
-    )
+    let rows = clean.split('\n').collect::<Vec<_>>();
+    if plain {
+        return Text::from(
+            rows.iter()
+                .map(|line| Line::from((*line).to_owned()))
+                .collect::<Vec<_>>(),
+        );
+    }
+    let label_width = rows
+        .iter()
+        .filter_map(|line| split_label(line))
+        .map(|(label, _)| label.chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut lines = Vec::with_capacity(rows.len() + 1);
+    for (index, line) in rows.iter().enumerate() {
+        lines.push(detail_line(line, label_width));
+        // Give a diff room to breathe under its target.
+        if line.starts_with("Target: ")
+            && matches!(
+                rows.get(index + 1).copied(),
+                Some("Proposed change:" | "Proposed content:")
+            )
+        {
+            lines.push(Line::default());
+        }
+    }
+    Text::from(lines)
+}
+
+/// Labels the approval prompts put in front of a single-line value.
+const DETAIL_LABELS: [&str; 6] = [
+    "Target",
+    "Purpose",
+    "Time limit",
+    "Reason",
+    "Directory",
+    "Helpers",
+];
+
+fn split_label(line: &str) -> Option<(&'static str, &str)> {
+    DETAIL_LABELS.iter().find_map(|label| {
+        line.strip_prefix(label)
+            .and_then(|rest| rest.strip_prefix(": "))
+            .map(|value| (*label, value))
+    })
+}
+
+/// Colour a proposed change the way the transcript colours patches, and keep
+/// the target path prominent so the decision reads at a glance. Labelled
+/// values share one aligned column. The value text is never altered.
+fn detail_line(line: &str, label_width: usize) -> Line<'static> {
+    let quiet = Style::new().fg(SURFACE_HINT);
+    if let Some((label, value)) = split_label(line) {
+        let value_style = if label == "Target" {
+            Style::new().fg(SURFACE_TEXT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(SURFACE_TEXT)
+        };
+        let padding = label_width.saturating_sub(label.chars().count()) + 2;
+        return Line::from(vec![
+            Span::styled(format!("{label}{}", " ".repeat(padding)), quiet),
+            Span::styled(value.to_owned(), value_style),
+        ]);
+    }
+    let trimmed = line.trim_start();
+    if matches!(line, "Proposed change:" | "Proposed content:")
+        || (trimmed.starts_with("Edit ") && trimmed.ends_with(':') && trimmed.contains(" of "))
+    {
+        return Line::styled(line.to_owned(), quiet);
+    }
+    let style = if line.starts_with("  + ") {
+        Style::new().fg(DIFF_GREEN)
+    } else if line.starts_with("  - ") {
+        Style::new().fg(DIFF_BLUE)
+    } else if line.starts_with("    ") {
+        quiet
+    } else {
+        Style::new().fg(SURFACE_TEXT)
+    };
+    Line::styled(line.to_owned(), style)
 }
 
 fn scope_line(
@@ -434,11 +563,11 @@ fn scope_line(
     let style = if plain {
         Style::new()
     } else {
-        Style::new().fg(QUIET)
+        Style::new().fg(SURFACE_HINT)
     };
-    let mut spans = vec![Span::styled("  In ", style), Span::styled(location, style)];
+    let mut spans = vec![Span::styled("In ", style), Span::styled(location, style)];
     if let Some(hint) = hint {
-        spans.push(Span::styled(" · ", style));
+        spans.push(Span::styled(if plain { " - " } else { " · " }, style));
         spans.push(Span::styled(hint, style));
     }
     Line::from(spans)
@@ -451,41 +580,31 @@ fn choice_line(
     plain: bool,
 ) -> Line<'static> {
     let selected = choice == Some(option);
-    let marker = if plain { ">" } else { "›" };
     let number = option_number(option);
     let label = if width < 38 {
         compact_option_label(option)
     } else {
         option.label()
     };
-    let marker_style = if selected && !plain {
-        Style::new().fg(PINK).add_modifier(Modifier::BOLD)
+    let bold = Style::new().add_modifier(Modifier::BOLD);
+    let (marker_text, marker_style, number_style, label_style) = if plain {
+        let style = if selected { bold } else { Style::new() };
+        (if selected { "> " } else { "  " }, style, style, style)
     } else if selected {
-        Style::new().add_modifier(Modifier::BOLD)
-    } else if plain {
-        Style::new()
+        let style = bold.fg(accent());
+        ("› ", style, style, style)
     } else {
-        Style::new().fg(QUIET)
-    };
-    let option_style = if selected && !plain {
-        Style::new().fg(INK).bg(PINK).add_modifier(Modifier::BOLD)
-    } else if selected {
-        Style::new().add_modifier(Modifier::BOLD)
-    } else if plain {
-        Style::new()
-    } else {
-        Style::new().fg(FG)
+        (
+            "  ",
+            Style::new(),
+            Style::new().fg(SURFACE_HINT),
+            Style::new().fg(SURFACE_TEXT),
+        )
     };
     Line::from(vec![
-        Span::styled(
-            if selected {
-                format!("{marker} ")
-            } else {
-                "  ".into()
-            },
-            marker_style,
-        ),
-        Span::styled(format!("{number}. {label}"), option_style),
+        Span::styled(marker_text, marker_style),
+        Span::styled(format!("{number}. "), number_style),
+        Span::styled(label.to_owned(), label_style),
     ])
 }
 
@@ -523,20 +642,20 @@ fn compact_option(
     plain: bool,
 ) {
     let marker_style = if selected && !plain {
-        Style::new().fg(PINK).add_modifier(Modifier::BOLD)
+        Style::new().fg(accent()).add_modifier(Modifier::BOLD)
     } else if selected {
         Style::new().add_modifier(Modifier::BOLD)
     } else {
         Style::new()
     };
     let label_style = if selected && !plain {
-        Style::new().fg(INK).bg(PINK).add_modifier(Modifier::BOLD)
+        Style::new().fg(accent()).add_modifier(Modifier::BOLD)
     } else if selected {
         Style::new().add_modifier(Modifier::BOLD)
     } else if plain {
         Style::new()
     } else {
-        Style::new().fg(FG)
+        Style::new().fg(SURFACE_TEXT)
     };
     spans.push(Span::styled(
         if selected {
@@ -556,6 +675,8 @@ fn compact_option(
     ));
 }
 
+/// The gap left by an omitted grant is intentional: `4. Deny` keeps its
+/// number so the key mapping stays stable across prompts.
 fn option_number(option: ApprovalChoice) -> u8 {
     match option {
         ApprovalChoice::Once => 1,
@@ -574,26 +695,55 @@ fn compact_option_label(option: ApprovalChoice) -> &'static str {
     }
 }
 
-fn footer_line(scroll_hint: bool, width: u16, plain: bool) -> Line<'static> {
-    let text = if plain {
-        if scroll_hint {
-            "PgUp/PgDn scroll · Up/Down select · Enter confirm · Esc stop"
+fn footer_line(scroll_hint: bool, width: u16, plain: bool, remaining: u16) -> Line<'static> {
+    let mut hints: Vec<(&str, &str)> = Vec::with_capacity(4);
+    if scroll_hint {
+        hints.push(if !plain && width < 52 {
+            ("PgUp/Dn", "scroll")
         } else {
-            "Up/Down select · Enter confirm · Esc stop"
+            ("PgUp/PgDn", "scroll")
+        });
+    }
+    hints.push((if plain { "Up/Down" } else { "↑/↓" }, "select"));
+    hints.push((
+        "Enter",
+        if scroll_hint && !plain && width < 52 {
+            ""
+        } else {
+            "confirm"
+        },
+    ));
+    hints.push(("Esc", "stop"));
+
+    let (key_style, label_style) = if plain {
+        (Style::new(), Style::new())
+    } else {
+        (Style::new().fg(SURFACE_TEXT), Style::new().fg(SURFACE_HINT))
+    };
+    let mut spans = Vec::with_capacity(hints.len() * 3 + 2);
+    let mut used = 0usize;
+    for (index, (key, label)) in hints.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::styled(if plain { " | " } else { " · " }, label_style));
+            used += 3;
         }
-    } else if scroll_hint && width < 52 {
-        "PgUp/Dn scroll · ↑/↓ select · Enter · Esc stop"
-    } else if scroll_hint {
-        "PgUp/PgDn scroll · ↑/↓ select · Enter confirm · Esc stop"
-    } else {
-        "↑/↓ select · Enter confirm · Esc stop"
-    };
-    let style = if plain {
-        Style::new()
-    } else {
-        Style::new().fg(QUIET)
-    };
-    Line::from(Span::styled(text, style))
+        spans.push(Span::styled((*key).to_owned(), key_style));
+        used += key.chars().count();
+        if !label.is_empty() {
+            spans.push(Span::styled(format!(" {label}"), label_style));
+            used += 1 + label.chars().count();
+        }
+    }
+    if scroll_hint && !plain && width >= 52 && remaining > 0 {
+        let tail = format!("{remaining} more lines");
+        let tail_width = tail.chars().count();
+        if used + 2 + tail_width <= usize::from(width) {
+            let gap = usize::from(width) - used - tail_width;
+            spans.push(Span::styled(" ".repeat(gap), label_style));
+            spans.push(Span::styled(tail, label_style));
+        }
+    }
+    Line::from(spans)
 }
 
 #[cfg(test)]
@@ -659,7 +809,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_choice_uses_the_pink_decision_accent() {
+    fn selected_choice_uses_the_accent_marker_and_bold_text() {
         let prompt = prompt("cargo test");
         let backend = TestBackend::new(80, 6);
         let mut terminal = Terminal::new(backend).expect("test backend");
@@ -680,8 +830,10 @@ mod tests {
             .flat_map(|x| (0..6).map(move |y| (x, y)))
             .find(|(x, y)| buffer[(*x, *y)].symbol() == "1")
             .expect("visible selected option");
-        assert_eq!(buffer[(x, y)].fg, INK);
-        assert_eq!(buffer[(x, y)].bg, PINK);
+        assert_eq!(buffer[(x, y)].fg, accent());
+        assert_eq!(buffer[(x, y)].bg, SURFACE, "no filled selection bar");
+        assert!(buffer[(x, y)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buffer[(x - 2, y)].fg, accent());
         assert!(buffer_text(terminal.backend()).contains("› 1. Allow once"));
     }
 
@@ -723,7 +875,7 @@ mod tests {
             .draw(|frame| draw(frame, &prompt, choice, 0, frame.area(), false))
             .expect("render multiline approval");
         let text = buffer_text(terminal.backend());
-        let target = text.find("Target: src/main.rs").expect("target line");
+        let target = text.find("Target  src/main.rs").expect("target line");
         let change = text.find("Proposed change:").expect("change heading");
         let added = text.find("+fn main() {}").expect("added line");
         let removed = text.find("- old main").expect("removed line");
@@ -877,5 +1029,136 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    fn render(
+        prompt: &ApprovalPrompt,
+        choice: Option<ApprovalChoice>,
+        width: u16,
+        max: u16,
+        scroll: u16,
+        plain: bool,
+    ) -> (Terminal<TestBackend>, u16) {
+        let rows = height(prompt, choice, width, max, plain);
+        let mut terminal = Terminal::new(TestBackend::new(width, rows)).expect("test backend");
+        terminal
+            .draw(|frame| draw(frame, prompt, choice, scroll, frame.area(), plain))
+            .expect("render approval");
+        (terminal, rows)
+    }
+
+    #[test]
+    fn a_roomy_card_has_blank_shaded_rows_above_and_below() {
+        let prompt = prompt("cargo test");
+        let choice = Some(ApprovalChoice::Once);
+        let (terminal, rows) = render(&prompt, choice, 60, 30, 0, false);
+        let layout = card_layout(&prompt, choice, 60, 30, false);
+        assert!(layout.padded && layout.footer_gap);
+        assert_eq!(rows, layout.height);
+        let buffer = terminal.backend().buffer();
+        for y in [0, rows - 1] {
+            assert!(
+                (0..60).all(|x| buffer[(x, y)].bg == SURFACE && buffer[(x, y)].symbol() == " ")
+            );
+        }
+        let text = buffer_text(terminal.backend());
+        let title = text.lines().position(|l| l.contains("Allow this command?"));
+        assert_eq!(title, Some(1), "{text}");
+        assert!(!text.contains("› Allow this command?"), "{text}");
+    }
+
+    #[test]
+    fn padding_is_dropped_first_and_never_at_the_minimum_height() {
+        let prompt = prompt("cargo test");
+        let choice = Some(ApprovalChoice::Once);
+        let minimal = card_layout(&prompt, choice, 60, 9, false);
+        assert!(!minimal.padded && !minimal.footer_gap && !minimal.spaced);
+        let (terminal, rows) = render(&prompt, choice, 60, 9, 0, false);
+        let buffer = terminal.backend().buffer();
+        let text = buffer_text(terminal.backend());
+        assert!(text.lines().next().unwrap().contains("Allow this command?"));
+        assert_eq!(buffer[(0, rows - 1)].bg, SURFACE);
+        assert!(text.lines().last().unwrap().contains("Esc"), "{text}");
+        let mid = card_layout(&prompt, choice, 60, 10, false);
+        assert!(mid.spaced && !mid.padded && !mid.footer_gap);
+        let more = card_layout(&prompt, choice, 60, 12, false);
+        assert!(more.spaced && more.footer_gap && !more.padded);
+        assert!(card_layout(&prompt, choice, 60, 13, false).padded);
+    }
+
+    #[test]
+    fn spare_rows_never_change_whether_the_card_can_confirm() {
+        let prompt = prompt("cargo test --workspace");
+        for plain in [false, true] {
+            for width in [24, 40, 80] {
+                for rows in 4..40 {
+                    let roomy = can_confirm(&prompt, None, width, rows, plain, 0);
+                    let base = card_layout(&prompt, Some(ApprovalChoice::Once), width, rows, plain);
+                    let expected = base.mode == LayoutMode::Vertical
+                        && base.show_scope
+                        && base.show_footer
+                        && base.detail_rows > 0
+                        && (base.detail_total <= base.detail_rows || base.scroll_hint);
+                    assert_eq!(roomy, expected, "{width}x{rows} plain={plain}");
+                }
+                // Once confirmation is possible, extra rows keep it possible.
+                let first = (4..60).find(|rows| can_confirm(&prompt, None, width, *rows, plain, 0));
+                if let Some(first) = first {
+                    assert!((first..80).all(|r| can_confirm(&prompt, None, width, r, plain, 0)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_choice_and_the_exact_command_survive_every_width() {
+        let command = "cargo test --workspace";
+        let prompt = prompt(command);
+        for width in [20, 38, 62, 132] {
+            let (terminal, _) = render(&prompt, Some(ApprovalChoice::Once), width, 24, 0, false);
+            let text = buffer_text(terminal.backend()).replace('\n', "");
+            let squashed: String = text.split_whitespace().collect();
+            for needle in ["cargo", "test", "--workspace", "1.", "2.", "3.", "4.Deny"] {
+                assert!(squashed.contains(needle), "{width}: {needle}\n{text}");
+            }
+            let joined: String = command.split_whitespace().collect();
+            assert!(squashed.contains(&joined), "{width}: command\n{text}");
+        }
+    }
+
+    #[test]
+    fn shell_labels_share_one_aligned_column_with_the_command_verbatim() {
+        let prompt =
+            prompt("$ cargo test 2>&1 | tail\nPurpose: Run the view tests\nTime limit: 120 s");
+        let (terminal, _) = render(&prompt, Some(ApprovalChoice::Once), 80, 30, 0, false);
+        let text = buffer_text(terminal.backend());
+        assert!(text.contains("$ cargo test 2>&1 | tail"), "{text}");
+        let col = |needle: &str| {
+            text.lines()
+                .find(|line| line.contains(needle))
+                .and_then(|line| line.find(needle))
+                .expect(needle)
+        };
+        assert_eq!(col("Run the view tests"), col("120 s"), "{text}");
+        assert_eq!(col("Purpose  "), col("Time limit"), "{text}");
+        let plain = render(&prompt, Some(ApprovalChoice::Once), 80, 30, 0, true).0;
+        assert!(buffer_text(plain.backend()).contains("Purpose: Run the view tests"));
+    }
+
+    #[test]
+    fn a_long_diff_shows_how_many_lines_remain() {
+        let body = (0..40)
+            .map(|index| format!("  + line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let prompt = prompt(&format!("Target: src/a.rs\nProposed change:\n{body}"));
+        let (terminal, _) = render(&prompt, Some(ApprovalChoice::Once), 80, 14, 0, false);
+        let text = buffer_text(terminal.backend());
+        assert!(text.contains("more lines"), "{text}");
+        assert!(text.contains("PgUp/PgDn scroll"), "{text}");
+        let (narrow, _) = render(&prompt, Some(ApprovalChoice::Once), 40, 14, 0, false);
+        assert!(!buffer_text(narrow.backend()).contains("more lines"));
+        let (plain, _) = render(&prompt, Some(ApprovalChoice::Once), 80, 14, 0, true);
+        assert!(!buffer_text(plain.backend()).contains("more lines"));
     }
 }

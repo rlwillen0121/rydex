@@ -156,19 +156,29 @@ impl Card {
                 request["preimage_sha256"] = json!(preimage_sha256?);
             }
             "write_file" => {
+                // A replacement binds the file it replaces; a create has none.
                 if arguments["path"].as_str().is_none()
                     || arguments["content"].as_str().is_none()
-                    || preimage_sha256.is_some()
+                    || preimage_sha256.is_some_and(|digest| !valid_sha256(digest))
                 {
                     return None;
                 }
                 request["target"] = json!(target);
+                if let Some(digest) = preimage_sha256 {
+                    request["preimage_sha256"] = json!(digest);
+                }
             }
             "read_file" => {
                 if !bounded_read_arguments(arguments) || preimage_sha256.is_some() {
                     return None;
                 }
                 request["target"] = json!(target);
+            }
+            "bash" => {
+                if !shell_arguments(arguments) || preimage_sha256.is_some() {
+                    return None;
+                }
+                request["target"] = arguments["command"].clone();
             }
             _ => return None,
         }
@@ -198,7 +208,7 @@ impl Card {
                 }
                 ensure!(
                     self.approved_call().is_some(),
-                    "one-time approval needs a bounded read, edit, create-only write, or exact check receipt"
+                    "one-time approval needs a bounded read, edit, file write, exact check, or shell command receipt"
                 );
             }
             Reply::Hold => ensure!(self.kind == Kind::Merge, "hold applies to merge reviews"),
@@ -221,11 +231,23 @@ impl Card {
                 }
                 Some(digest.to_owned())
             }
-            "write_file" => None,
+            "write_file" => match self.request.get("preimage_sha256") {
+                None => None,
+                Some(digest) => {
+                    let digest = digest.as_str().filter(|digest| valid_sha256(digest))?;
+                    Some(digest.to_owned())
+                }
+            },
             "read_file" => {
                 if !bounded_read_arguments(arguments)
                     || self.request.get("preimage_sha256").is_some()
                 {
+                    return None;
+                }
+                None
+            }
+            "bash" => {
+                if !shell_arguments(arguments) || self.request.get("preimage_sha256").is_some() {
                     return None;
                 }
                 None
@@ -262,7 +284,7 @@ impl Card {
             .as_deref()
             .is_some_and(|path| !is_canonical_workspace(path))
             || self.request.get("check_argv_sha256").is_some()
-            || (tool == "read_file" && workspace.is_none())
+            || (matches!(tool, "read_file" | "bash") && workspace.is_none())
         {
             return None;
         }
@@ -291,6 +313,23 @@ fn bounded_read_arguments(arguments: &Value) -> bool {
                         && path.len() <= 4096
                         && !path.chars().any(char::is_control)
                         && !path.contains('\0')
+                })
+    })
+}
+
+/// A `bash` call with a bounded command string and only its known fields.
+fn shell_arguments(arguments: &Value) -> bool {
+    arguments.as_object().is_some_and(|object| {
+        object
+            .keys()
+            .all(|key| matches!(key.as_str(), "command" | "timeout_seconds" | "description"))
+            && object
+                .get("command")
+                .and_then(Value::as_str)
+                .is_some_and(|command| {
+                    !command.trim().is_empty()
+                        && command.len() <= 64 * 1024
+                        && !command.contains('\0')
                 })
     })
 }
@@ -324,7 +363,7 @@ impl Approval {
                 canonical_workspace(workspace).as_ref() == Some(approved_workspace)
                     && argv_sha256(check_argv).as_ref() == Some(approved_argv)
             }
-            (None, None) if !matches!(tool, "run_check" | "read_file") => true,
+            (None, None) if !matches!(tool, "run_check" | "read_file" | "bash") => true,
             (Some(approved_workspace), None) if tool != "run_check" => {
                 canonical_workspace(workspace).as_ref() == Some(approved_workspace)
             }
@@ -677,7 +716,42 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(write.approved_call().is_some());
+        assert!(
+            write
+                .approved_call()
+                .is_some_and(|approval| approval.preimage_sha256.is_none())
+        );
+
+        // A write that replaces a file binds the file's fingerprint.
+        let replace = Card::for_tool(
+            "write_file",
+            &write_args,
+            "src/new.rs",
+            &workspace,
+            &[],
+            Some(&digest),
+        )
+        .unwrap();
+        assert_eq!(replace.request["preimage_sha256"], digest);
+        assert_eq!(
+            replace.approved_call().unwrap().preimage_sha256.as_deref(),
+            Some(digest.as_str())
+        );
+        assert!(
+            Card::for_tool(
+                "write_file",
+                &write_args,
+                "src/new.rs",
+                &workspace,
+                &[],
+                Some("not-a-digest"),
+            )
+            .is_none()
+        );
+        let mut forged = replace;
+        forged.request["preimage_sha256"] = json!("not-a-digest");
+        assert!(forged.approved_call().is_none());
+        assert!(forged.validate_reply(&Reply::Approve).is_err());
     }
 
     #[test]

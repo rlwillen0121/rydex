@@ -43,7 +43,7 @@ impl Default for Settings {
             effort: "low".into(),
             // A coding task routinely needs dozens of tool turns. The stall
             // timeout (no progress) still stops hung sessions quickly.
-            max_turns: 40,
+            max_turns: 100,
             seconds: 900,
             completion_budget: 65536,
             inline: false,
@@ -133,6 +133,7 @@ impl App {
 
     pub fn options(&self, workspace: PathBuf) -> Options {
         Options {
+            steering: None,
             workspace,
             base_url: env_preferred("RYDEX_BASE_URL", "HARNESS_BASE_URL")
                 .unwrap_or_else(|| self.settings.base_url.clone()),
@@ -216,7 +217,7 @@ impl App {
                     if let Some(id) = data["id"].as_str()
                         && pending.remove(id)
                     {
-                        messages.push(serde_json::json!({"role":"tool","tool_call_id":id,"content":data["result"].to_string()}));
+                        messages.push(serde_json::json!({"role":"tool","tool_call_id":id,"content":crate::agent::tool_text::render(&data["result"])}));
                     }
                 }
                 _ => {}

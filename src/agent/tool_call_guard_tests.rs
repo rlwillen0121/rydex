@@ -147,7 +147,7 @@ fn tool_results(request: &Value) -> Vec<Value> {
         .unwrap()
         .iter()
         .filter(|message| message["role"] == "tool")
-        .map(|message| serde_json::from_str(message["content"].as_str().unwrap()).unwrap())
+        .map(|message| super::tool_text::parse(message["content"].as_str().unwrap()))
         .collect()
 }
 
@@ -392,4 +392,303 @@ fn git_changes_is_offered_and_allowed_in_read_only_mode() {
                 .contains("not inside a Git repository")
         );
     }
+}
+
+/// Run with a custom answer to each approval card; returns the record and
+/// each card's title and detail.
+fn execute_answering(
+    app: &App,
+    options: Options,
+    mut answer: impl FnMut(&super::ApprovalPrompt) -> ApprovalChoice + Send,
+) -> (RunRecord, Vec<(String, String)>) {
+    let mut cards = Vec::new();
+    let mut observer = |event| {
+        if let Event::Approval { prompt, reply } = event {
+            cards.push((prompt.title.to_owned(), prompt.detail.clone()));
+            let _ = reply.send(answer(&prompt));
+        }
+    };
+    let record = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(app.execute(
+            options,
+            "Fix the display struct.".into(),
+            Vec::new(),
+            std::future::pending(),
+            &mut observer,
+        ))
+        .unwrap();
+    drop(observer);
+    (record, cards)
+}
+
+const WIDENED: &str = "struct Display {\n    width: u32,\n}\n";
+
+#[test]
+fn write_file_replacing_a_file_asks_with_a_diff_and_creating_one_still_works() {
+    let fixture = tempfile::tempdir().unwrap();
+    let workspace = workspace(fixture.path());
+    let app = App::open(Some(fixture.path().join("state"))).unwrap();
+    let (endpoint, requests, thread) = server(vec![
+        Reply::Call(
+            "replace",
+            "write_file",
+            json!({"path":"display.rs","content":WIDENED}),
+        ),
+        Reply::Call(
+            "create",
+            "write_file",
+            json!({"path":"main.rs","content":"fn main() {}\n"}),
+        ),
+        Reply::Text("Rewrote the file."),
+    ]);
+    let (record, cards) = execute_answering(
+        &app,
+        options(&app, &workspace, &endpoint, Mode::Ask),
+        |_| ApprovalChoice::Once,
+    );
+    thread.join().unwrap();
+    assert_eq!(record.status, RunStatus::Completed, "{:?}", record.error);
+    assert_eq!(cards.len(), 2);
+    assert_eq!(cards[0].0, "Allow this file to be replaced?");
+    assert_eq!(
+        cards[0].1,
+        "Target: display.rs\nProposed change:\n    struct Display {\n  -     width: u16,\n  +     width: u32,\n    }"
+    );
+    assert_eq!(cards[1].0, "Allow this file to be created?");
+    assert!(
+        cards[1]
+            .1
+            .starts_with("Target: main.rs\nProposed content:\n  + fn main() {}"),
+        "{}",
+        cards[1].1
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("display.rs")).unwrap(),
+        WIDENED
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("main.rs")).unwrap(),
+        "fn main() {}\n"
+    );
+    let requests = requests.try_iter().collect::<Vec<_>>();
+    let results = tool_results(&requests[2]);
+    assert_eq!(results[0]["overwritten"], true, "{}", results[0]);
+    assert_eq!(results[0]["created"], false, "{}", results[0]);
+    assert_eq!(results[1]["created"], true, "{}", results[1]);
+}
+
+#[test]
+fn write_file_replacement_follows_each_modes_edit_policy() {
+    for (mode, replaced) in [
+        (Mode::AcceptEdits, true),
+        (Mode::Auto, true),
+        (Mode::ReadOnly, false),
+        (Mode::Plan, false),
+    ] {
+        let fixture = tempfile::tempdir().unwrap();
+        let workspace = workspace(fixture.path());
+        let app = App::open(Some(fixture.path().join("state"))).unwrap();
+        let (endpoint, requests, thread) = server(vec![
+            Reply::Call(
+                "replace",
+                "write_file",
+                json!({"path":"display.rs","content":WIDENED}),
+            ),
+            Reply::Text("Done."),
+        ]);
+        let (record, cards) =
+            execute_answering(&app, options(&app, &workspace, &endpoint, mode), |_| {
+                ApprovalChoice::Once
+            });
+        thread.join().unwrap();
+        assert!(cards.is_empty(), "{mode:?} asked: {cards:?}");
+        assert_eq!(
+            record.status,
+            RunStatus::Completed,
+            "{mode:?} {:?}",
+            record.error
+        );
+        let content = std::fs::read_to_string(workspace.join("display.rs")).unwrap();
+        assert_eq!(content == WIDENED, replaced, "{mode:?}");
+        let requests = requests.try_iter().collect::<Vec<_>>();
+        let result = &tool_results(&requests[1])[0];
+        assert_eq!(result["error"].is_null(), replaced, "{mode:?} {result}");
+    }
+}
+
+#[test]
+fn write_file_approval_is_bound_to_the_file_state_shown_on_the_card() {
+    // The file changes while the replacement card is open.
+    let fixture = tempfile::tempdir().unwrap();
+    let workspace = workspace(fixture.path());
+    let app = App::open(Some(fixture.path().join("state"))).unwrap();
+    let (endpoint, requests, thread) = server(vec![
+        Reply::Call(
+            "replace",
+            "write_file",
+            json!({"path":"display.rs","content":WIDENED}),
+        ),
+        Reply::Call(
+            "create",
+            "write_file",
+            json!({"path":"main.rs","content":"fn main() {}\n"}),
+        ),
+        Reply::Text("The files changed underneath me."),
+    ]);
+    let display = workspace.join("display.rs");
+    let main = workspace.join("main.rs");
+    let (record, cards) = execute_answering(
+        &app,
+        options(&app, &workspace, &endpoint, Mode::Ask),
+        |prompt| {
+            if prompt.title == "Allow this file to be replaced?" {
+                std::fs::write(&display, "struct Display;\n").unwrap();
+            } else {
+                // Another process creates the file a new-file card offered.
+                std::fs::write(&main, "// theirs\n").unwrap();
+            }
+            ApprovalChoice::Once
+        },
+    );
+    thread.join().unwrap();
+    assert_eq!(record.status, RunStatus::Completed, "{:?}", record.error);
+    assert_eq!(cards.len(), 2);
+    assert_eq!(
+        std::fs::read_to_string(&display).unwrap(),
+        "struct Display;\n"
+    );
+    assert_eq!(std::fs::read_to_string(&main).unwrap(), "// theirs\n");
+    let requests = requests.try_iter().collect::<Vec<_>>();
+    let results = tool_results(&requests[2]);
+    let changed = results[0]["error"].as_str().unwrap();
+    assert!(
+        changed.contains("file changed since the approved write"),
+        "{changed}"
+    );
+    let created = results[1]["error"].as_str().unwrap();
+    assert!(created.contains("file was created since"), "{created}");
+}
+
+#[test]
+fn write_file_into_a_symlink_fails_before_the_card() {
+    let fixture = tempfile::tempdir().unwrap();
+    let workspace = workspace(fixture.path());
+    let outside = fixture.path().join("outside.rs");
+    std::fs::write(&outside, "outside\n").unwrap();
+    std::os::unix::fs::symlink(&outside, workspace.join("link.rs")).unwrap();
+    let app = App::open(Some(fixture.path().join("state"))).unwrap();
+    let (endpoint, requests, thread) = server(vec![
+        Reply::Call(
+            "replace",
+            "write_file",
+            json!({"path":"link.rs","content":"replaced\n"}),
+        ),
+        Reply::Text("That is a link."),
+    ]);
+    let (record, cards) = execute_answering(
+        &app,
+        options(&app, &workspace, &endpoint, Mode::Ask),
+        |_| ApprovalChoice::Once,
+    );
+    thread.join().unwrap();
+    assert!(cards.is_empty(), "{cards:?}");
+    assert_eq!(record.status, RunStatus::Completed, "{:?}", record.error);
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside\n");
+    let requests = requests.try_iter().collect::<Vec<_>>();
+    assert!(!tool_results(&requests[1])[0]["error"].is_null());
+}
+
+/// Run one attempt whose observer queues `note` the first time `trigger`
+/// matches an event, and return every request the model received.
+fn execute_steered(
+    replies: Vec<Reply>,
+    note: &str,
+    trigger: impl Fn(&Event) -> bool + Sync,
+) -> (RunRecord, Vec<Value>, Vec<String>) {
+    let fixture = tempfile::tempdir().unwrap();
+    let workspace = workspace(fixture.path());
+    let app = App::open(Some(fixture.path().join("state"))).unwrap();
+    let (endpoint, requests, thread) = server(replies);
+    let mut options = options(&app, &workspace, &endpoint, Mode::Auto);
+    let steering = super::Steering::default();
+    options.steering = Some(steering.clone());
+    let mut sent = false;
+    let mut delivered = Vec::new();
+    let mut observer = |event: Event| {
+        if !sent && trigger(&event) {
+            sent = true;
+            steering.lock().unwrap().push(note.to_owned());
+        }
+        if let Event::Steered(text) = event {
+            delivered.push(text);
+        }
+    };
+    let record = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(app.execute(
+            options,
+            "Fix the display struct.".into(),
+            Vec::new(),
+            std::future::pending(),
+            &mut observer,
+        ))
+        .unwrap();
+    drop(observer);
+    thread.join().unwrap();
+    assert!(steering.lock().unwrap().is_empty(), "the note was taken");
+    (record, requests.try_iter().collect(), delivered)
+}
+
+#[test]
+fn a_message_queued_during_a_tool_call_reaches_the_model_after_its_result() {
+    let (record, requests, delivered) = execute_steered(
+        vec![
+            Reply::Call("grep", "grep", json!({"pattern":"width"})),
+            Reply::Text("Switched to the height field as asked."),
+        ],
+        "Actually look at height instead.",
+        |event| matches!(event, Event::Tool { running: true, .. }),
+    );
+    assert_eq!(record.status, RunStatus::Completed, "{:?}", record.error);
+    assert_eq!(delivered, ["Actually look at height instead."]);
+    assert_eq!(requests.len(), 2);
+    let messages = requests[1]["messages"].as_array().unwrap();
+    let tool = messages
+        .iter()
+        .position(|message| message["role"] == "tool")
+        .expect("tool result");
+    let note = messages
+        .iter()
+        .position(|message| message["content"] == "Actually look at height instead.")
+        .expect("steering message");
+    assert_eq!(messages[note]["role"], "user");
+    assert_eq!(note, tool + 1, "the note follows the tool result");
+}
+
+#[test]
+fn a_message_queued_while_the_final_answer_arrives_still_gets_a_reply() {
+    let (record, requests, delivered) = execute_steered(
+        vec![
+            Reply::Text("The width is a u16."),
+            Reply::Text("And the height is missing."),
+        ],
+        "What about the height?",
+        |event| matches!(event, Event::Text(_)),
+    );
+    assert_eq!(record.status, RunStatus::Completed, "{:?}", record.error);
+    assert_eq!(delivered, ["What about the height?"]);
+    assert_eq!(
+        requests.len(),
+        2,
+        "the run continued for the queued message"
+    );
+    let last = requests[1]["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["role"], "user");
+    assert_eq!(last["content"], "What about the height?");
+    assert_eq!(record.answer.as_deref(), Some("And the height is missing."));
 }

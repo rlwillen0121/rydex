@@ -21,19 +21,27 @@ const MAX_SUMMARY_WIDTH: usize = 220;
 const DONE: Color = Color::Rgb(126, 218, 145);
 const FOCUS_BG: Color = Color::Indexed(236);
 
-/// Return `(transcript area, rail area, stacked)` for the active body.
-pub(super) fn split_body(area: Rect) -> (Rect, Option<Rect>, bool) {
+/// Rows a stacked (narrow-screen) rail needs, including its rules.
+pub(super) fn stacked_rows(sidebar: &SidebarView<'_>, plan: &[PlanStep], lead_role: &str) -> u16 {
+    let lines = content_lines(sidebar, plan, lead_role, u16::MAX, true, true).len();
+    (lines.min(5) as u16).saturating_add(2)
+}
+
+/// Return `(transcript area, rail area, stacked)` for the active body. A
+/// stacked rail takes at most `stacked_rows` rows.
+pub(super) fn split_body(area: Rect, stacked_rows: u16) -> (Rect, Option<Rect>, bool) {
     if area.width >= WIDE_RAIL_MIN {
         let proportional = (u32::from(area.width) * 34 / 100) as u16;
         let rail_width = proportional.clamp(RAIL_MIN_WIDTH, RAIL_MAX_WIDTH);
         let panes = Layout::horizontal([
-            Constraint::Length(rail_width),
             Constraint::Min(MAIN_MIN_WIDTH),
+            Constraint::Length(1),
+            Constraint::Length(rail_width),
         ])
         .split(area);
-        (panes[1], Some(panes[0]), false)
+        (panes[0], Some(panes[2]), false)
     } else if area.height >= 2 {
-        let rail_height = area.height.saturating_sub(1).clamp(1, 6);
+        let rail_height = area.height.saturating_sub(1).min(stacked_rows).clamp(1, 7);
         let panes =
             Layout::vertical([Constraint::Length(rail_height), Constraint::Min(1)]).split(area);
         (panes[1], Some(panes[0]), true)
@@ -60,15 +68,15 @@ pub(super) fn draw(
     let borders = if plain {
         Borders::NONE
     } else if stacked {
-        Borders::TOP
+        Borders::TOP | Borders::BOTTOM
     } else {
-        Borders::RIGHT
+        Borders::LEFT
     };
     let block = Block::default()
         .borders(borders)
         .border_style(foreground(border, plain))
         .padding(if stacked {
-            Padding::horizontal(u16::from(area.width >= 32))
+            Padding::horizontal(0)
         } else {
             Padding::horizontal(1)
         });
@@ -117,19 +125,32 @@ fn content_lines(
     let mut lines = Vec::new();
     let task_count = sidebar.tasks.len();
     lines.push(Line::from(vec![
-        Span::styled("Agents", strong(accent(), plain)),
+        Span::styled("Agents", strong(TEXT, plain)),
         Span::styled(
-            format!("  {task_count} delegated"),
+            if task_count == 0 {
+                "  solo".to_owned()
+            } else {
+                format!("  {task_count} delegated")
+            },
             foreground(MUTED, plain),
         ),
     ]));
 
-    lines.push(lead_line(
-        lead_role,
-        width,
-        plain,
-        sidebar.focused && sidebar.focused_task.is_none() && sidebar.focused_plan_step.is_none(),
-    ));
+    // A stacked rail is short: a solo lead is already implied by "solo".
+    let lead_implied = compact
+        && task_count == 0
+        && !sidebar.focused
+        && sidebar.active_role.is_none_or(|role| role == lead_role);
+    if !lead_implied {
+        lines.push(lead_line(
+            lead_role,
+            width,
+            plain,
+            sidebar.focused
+                && sidebar.focused_task.is_none()
+                && sidebar.focused_plan_step.is_none(),
+        ));
+    }
 
     if let Some(role) = sidebar.active_role.filter(|role| *role != lead_role) {
         lines.push(active_role_line(
@@ -147,8 +168,6 @@ fn content_lines(
             .iter()
             .filter(|step| step.status == StepStatus::Done)
             .count();
-        lines.push(plan_count_line(done, plan.len(), plain));
-
         if let Some((index, task)) = focused_task(sidebar).or_else(|| {
             sidebar
                 .tasks
@@ -164,9 +183,8 @@ fn content_lines(
                 plain,
                 sidebar.focused && sidebar.focused_task == Some(index),
             ));
-        } else if task_count == 0 {
-            lines.push(Line::styled("No delegated tasks", foreground(MUTED, plain)));
         }
+        lines.push(plan_count_line(done, plan.len(), plain));
         let current_index = plan
             .iter()
             .position(|step| step.status == StepStatus::InProgress)
@@ -190,11 +208,10 @@ fn content_lines(
         return lines;
     }
 
-    if task_count == 0 {
-        lines.push(Line::styled("No delegated tasks", foreground(MUTED, plain)));
-    } else {
+    if task_count > 0 {
         for (index, task) in sidebar.tasks.iter().enumerate() {
             let focused = sidebar.focused && sidebar.focused_task == Some(index);
+            lines.push(Line::default());
             lines.push(task_heading(task, width, plain, focused));
             let indent = "  ".repeat(task.depth.clamp(1, 4) + 1);
             // The selected task shows its whole brief; others a short title.
@@ -224,7 +241,7 @@ fn content_lines(
                     &indent,
                     &indent,
                     foreground(MUTED, plain),
-                    foreground(status_color(task.status), plain),
+                    foreground(outcome_color(task.status), plain),
                 ));
             } else {
                 let room = width.saturating_sub(Line::from(indent.as_str()).width());
@@ -232,31 +249,27 @@ fn content_lines(
                     Span::styled(indent.clone(), foreground(MUTED, plain)),
                     Span::styled(
                         super::fit_label(&outcome, room, plain),
-                        foreground(MUTED, plain),
+                        foreground(outcome_color(task.status), plain),
                     ),
                 ]));
             }
         }
-        lines.push(Line::default());
     }
+    lines.push(Line::default());
 
     let done = plan
         .iter()
         .filter(|step| step.status == StepStatus::Done)
         .count();
     lines.push(plan_count_line(done, plan.len(), plain));
-    if plan.is_empty() {
-        lines.push(Line::styled("No plan steps", foreground(MUTED, plain)));
-    } else {
-        for (index, step) in plan.iter().enumerate() {
-            lines.extend(plan_step_lines(
-                step,
-                width,
-                plain,
-                false,
-                sidebar.focused && sidebar.focused_plan_step == Some(index),
-            ));
-        }
+    for (index, step) in plan.iter().enumerate() {
+        lines.extend(plan_step_lines(
+            step,
+            width,
+            plain,
+            false,
+            sidebar.focused && sidebar.focused_plan_step == Some(index),
+        ));
     }
     lines
 }
@@ -273,9 +286,9 @@ fn lead_line(lead: &str, width: usize, plain: bool, focused: bool) -> Line<'stat
     let marker = if focused {
         if plain { "> " } else { "› " }
     } else if plain {
-        "* "
+        "- "
     } else {
-        "● "
+        "◆ "
     };
     let role_width =
         width.saturating_sub(Line::from(marker).width() + Line::from(" · lead").width());
@@ -285,9 +298,16 @@ fn lead_line(lead: &str, width: usize, plain: bool, focused: bool) -> Line<'stat
         plain,
     );
     let mut line = Line::from(vec![
-        Span::styled(marker, strong(accent(), plain)),
-        Span::styled(role, strong(accent(), plain)),
-        Span::styled(" · ", foreground(MUTED, plain)),
+        Span::styled(
+            marker,
+            if focused {
+                strong(accent(), plain)
+            } else {
+                foreground(MUTED, plain)
+            },
+        ),
+        Span::styled(role, strong(TEXT, plain)),
+        Span::styled(if plain { " - " } else { " · " }, foreground(MUTED, plain)),
         Span::styled("lead", foreground(MUTED, plain)),
     ]);
     if focused && !plain {
@@ -305,9 +325,13 @@ fn active_role_line(role: &str, width: usize, plain: bool, focused: bool) -> Lin
     let mut line = Line::from(vec![
         Span::styled(
             if focused { "› " } else { "Now  " },
-            strong(if focused { accent() } else { MUTED }, plain),
+            if focused {
+                strong(accent(), plain)
+            } else {
+                foreground(MUTED, plain)
+            },
         ),
-        Span::styled(clean_role, strong(accent(), plain)),
+        Span::styled(clean_role, strong(TEXT, plain)),
     ]);
     if focused && !plain {
         line.style = Style::default().bg(FOCUS_BG);
@@ -334,7 +358,7 @@ fn task_heading(task: &SidebarTask<'_>, width: usize, plain: bool, focused: bool
         role_width,
         plain,
     );
-    let tone = if focused || task.status == SidebarTaskStatus::Active {
+    let tone = if focused {
         accent()
     } else {
         status_color(task.status)
@@ -344,7 +368,7 @@ fn task_heading(task: &SidebarTask<'_>, width: usize, plain: bool, focused: bool
         Span::styled(marker, strong(tone, plain)),
         Span::styled(role, strong(if focused { accent() } else { TEXT }, plain)),
         Span::styled("  ", foreground(MUTED, plain)),
-        Span::styled(status, foreground(status_color(task.status), plain)),
+        Span::styled(status, foreground(status_word_color(task.status), plain)),
     ]);
     if focused && !plain {
         line.style = Style::default().bg(FOCUS_BG);
@@ -380,7 +404,7 @@ fn task_compact_line(
         Span::styled(
             marker,
             strong(
-                if focused || task.status == SidebarTaskStatus::Active {
+                if focused {
                     accent()
                 } else {
                     status_color(task.status)
@@ -390,22 +414,25 @@ fn task_compact_line(
         ),
         Span::styled(role, strong(if focused { accent() } else { TEXT }, plain)),
         Span::styled("  ", foreground(MUTED, plain)),
-        Span::styled(status, foreground(status_color(task.status), plain)),
+        Span::styled(status, foreground(status_word_color(task.status), plain)),
     ];
     if !summary.is_empty() {
-        spans.push(Span::styled("  ·  ", foreground(MUTED, plain)));
+        spans.push(Span::styled(
+            if plain { " - " } else { " · " },
+            foreground(MUTED, plain),
+        ));
         spans.push(Span::styled(summary, foreground(MUTED, plain)));
     }
     let mut line = Line::from(spans);
     if focused && !plain {
-        line.style = Style::default().bg(Color::Indexed(236));
+        line.style = Style::default().bg(FOCUS_BG);
     }
     line
 }
 
 fn plan_count_line(done: usize, total: usize, plain: bool) -> Line<'static> {
     let mut spans = vec![
-        Span::styled("Plan", strong(accent(), plain)),
+        Span::styled("Plan", strong(TEXT, plain)),
         Span::styled("  ", foreground(MUTED, plain)),
     ];
     if total == 0 {
@@ -413,7 +440,7 @@ fn plan_count_line(done: usize, total: usize, plain: bool) -> Line<'static> {
     } else {
         spans.push(Span::styled(
             format!("{done}/{total} steps done"),
-            foreground(TEXT, plain),
+            foreground(MUTED, plain),
         ));
     }
     Line::from(spans)
@@ -426,10 +453,27 @@ fn plan_step_lines(
     compact: bool,
     focused: bool,
 ) -> Vec<Line<'static>> {
-    let (marker, tone) = match step.status {
-        StepStatus::Done => (if plain { "+ " } else { "✓ " }, DONE),
-        StepStatus::InProgress => (if plain { "> " } else { "› " }, accent()),
-        StepStatus::Pending => (if plain { "o " } else { "○ " }, MUTED),
+    let (marker, tone, text_style) = match step.status {
+        StepStatus::Done => (
+            if plain { "+ " } else { "✓ " },
+            DONE,
+            foreground(MUTED, plain),
+        ),
+        StepStatus::InProgress => (
+            if plain { "* " } else { "◐ " },
+            accent(),
+            strong(TEXT, plain),
+        ),
+        StepStatus::Pending => (
+            if plain { "o " } else { "○ " },
+            MUTED,
+            foreground(TEXT, plain),
+        ),
+    };
+    let (marker, tone) = if focused {
+        (if plain { "> " } else { "› " }, accent())
+    } else {
+        (marker, tone)
     };
     let summary = bounded_summary(&step.task, plain);
     let summary = if compact {
@@ -440,7 +484,7 @@ fn plan_step_lines(
     let mut rows = if compact {
         vec![Line::from(vec![
             Span::styled(marker, strong(tone, plain)),
-            Span::styled(summary, foreground(TEXT, plain)),
+            Span::styled(summary, text_style),
         ])]
     } else {
         wrapped_lines(
@@ -449,7 +493,7 @@ fn plan_step_lines(
             marker,
             "  ",
             strong(tone, plain),
-            foreground(TEXT, plain),
+            text_style,
         )
     };
     if focused && !plain {
@@ -506,6 +550,19 @@ fn status_symbol(status: SidebarTaskStatus, plain: bool) -> &'static str {
             }
         }
     }
+}
+
+/// The word beside a task's role is quiet unless something went wrong.
+fn status_word_color(status: SidebarTaskStatus) -> Color {
+    match status_color(status) {
+        WARNING => WARNING,
+        _ => MUTED,
+    }
+}
+
+/// Outcome text is only loud when the task went wrong.
+fn outcome_color(status: SidebarTaskStatus) -> Color {
+    status_word_color(status)
 }
 
 fn status_color(status: SidebarTaskStatus) -> Color {
@@ -631,17 +688,18 @@ mod tests {
     }
 
     #[test]
-    fn wide_layout_keeps_the_agents_rail_left_of_the_transcript() {
+    fn wide_layout_keeps_the_agents_rail_right_of_the_transcript() {
         let body = Rect::new(0, 0, 110, 18);
-        let (transcript, rail, stacked) = split_body(body);
+        let (transcript, rail, stacked) = split_body(body, 6);
         let rail = rail.expect("wide rail");
         assert!(!stacked);
-        assert_eq!(rail.x, body.x);
+        assert_eq!(rail.right(), body.right());
         assert!(rail.width >= RAIL_MIN_WIDTH && rail.width <= RAIL_MAX_WIDTH);
-        assert!(transcript.x >= rail.right());
+        assert_eq!(transcript.x, body.x);
+        assert!(transcript.right() < rail.x, "a gutter separates the panes");
 
         let body = Rect::new(0, 0, 90, 18);
-        let (transcript, rail, stacked) = split_body(body);
+        let (transcript, rail, stacked) = split_body(body, 6);
         let rail = rail.expect("stacked pane");
         assert!(stacked);
         assert_eq!(rail.y, body.y);
@@ -660,9 +718,9 @@ mod tests {
         };
         let empty_text = rendered(Rect::new(0, 0, 36, 14), &empty, &[], false);
         assert!(empty_text.contains("Agents"));
-        assert!(empty_text.contains("0 delegated"));
+        assert!(empty_text.contains("solo"));
         assert!(empty_text.contains("Assistant · lead"));
-        assert!(empty_text.contains("No delegated tasks"));
+        assert!(!empty_text.contains("No delegated tasks"));
         assert!(empty_text.contains("no steps"));
 
         let tasks = [SidebarTask {
@@ -776,5 +834,167 @@ mod tests {
         let text = rendered(Rect::new(0, 0, 36, 18), &sidebar, &[], false);
         assert!(text.contains("Survey the workspace. Goal:"), "{text}");
         assert!(text.contains("list all TUI keyboard"), "{text}");
+    }
+
+    fn cells(
+        area: Rect,
+        sidebar: &SidebarView<'_>,
+        plan: &[PlanStep],
+        plain: bool,
+    ) -> Terminal<TestBackend> {
+        let mut terminal =
+            Terminal::new(TestBackend::new(area.width, area.height)).expect("backend");
+        terminal
+            .draw(|frame| {
+                draw(
+                    frame,
+                    frame.area(),
+                    sidebar,
+                    plan,
+                    "Assistant",
+                    plain,
+                    false,
+                );
+            })
+            .expect("render sidebar");
+        terminal
+    }
+
+    fn find_fg(terminal: &Terminal<TestBackend>, needle: &str) -> Option<Color> {
+        let buffer = terminal.backend().buffer();
+        for y in 0..buffer.area.height {
+            let row: String = (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect();
+            if let Some(at) = row.find(needle) {
+                let x = row[..at].chars().count() as u16;
+                return buffer[(x, y)].fg.into();
+            }
+        }
+        None
+    }
+
+    fn view<'a>(tasks: &'a [SidebarTask<'a>]) -> SidebarView<'a> {
+        SidebarView {
+            active_role: None,
+            tasks,
+            focused: false,
+            focused_task: None,
+            focused_plan_step: None,
+            scroll: 0,
+        }
+    }
+
+    #[test]
+    fn failed_outcomes_warn_and_the_lead_uses_a_quiet_diamond() {
+        let tasks = [SidebarTask {
+            role: "Review",
+            title: "Check the footer",
+            outcome: "The provider returned 429 twice",
+            brief: "",
+            status: SidebarTaskStatus::Failed,
+            depth: 1,
+        }];
+        let sidebar = view(&tasks);
+        let terminal = cells(Rect::new(0, 0, 40, 16), &sidebar, &[], false);
+        assert_eq!(find_fg(&terminal, "The provider"), Some(WARNING));
+        assert_eq!(find_fg(&terminal, "failed"), Some(WARNING));
+        assert_eq!(find_fg(&terminal, "◆"), Some(MUTED));
+        let text = rendered(Rect::new(0, 0, 40, 16), &sidebar, &[], false);
+        assert!(text.contains("◆ Assistant · lead"), "{text}");
+        // One blank row of air before the task.
+        let lines: Vec<_> = text.lines().collect();
+        let lead = lines.iter().position(|l| l.contains("lead")).unwrap();
+        assert!(
+            lines[lead + 1].trim_matches(['│', ' ']).is_empty(),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn plan_steps_use_quiet_done_text_and_a_half_filled_current_marker() {
+        let plan = [
+            PlanStep {
+                task: "Map the footer".into(),
+                status: StepStatus::Done,
+            },
+            PlanStep {
+                task: "Split key hints".into(),
+                status: StepStatus::InProgress,
+            },
+            PlanStep {
+                task: "Add width tests".into(),
+                status: StepStatus::Pending,
+            },
+        ];
+        let sidebar = view(&[]);
+        let terminal = cells(Rect::new(0, 0, 36, 14), &sidebar, &plan, false);
+        assert_eq!(find_fg(&terminal, "Map the footer"), Some(MUTED));
+        assert_eq!(find_fg(&terminal, "✓"), Some(DONE));
+        assert_eq!(find_fg(&terminal, "◐"), Some(accent()));
+        assert_eq!(find_fg(&terminal, "Add width"), Some(TEXT));
+        assert_eq!(find_fg(&terminal, "1/3 steps done"), Some(MUTED));
+    }
+
+    #[test]
+    fn plain_rail_is_ascii_and_the_empty_plan_is_one_row() {
+        let tasks = [SidebarTask {
+            role: "Explore",
+            title: "Find things",
+            outcome: "done fine",
+            brief: "",
+            status: SidebarTaskStatus::Done,
+            depth: 1,
+        }];
+        let plan = [
+            PlanStep {
+                task: "a".into(),
+                status: StepStatus::Done,
+            },
+            PlanStep {
+                task: "b".into(),
+                status: StepStatus::InProgress,
+            },
+            PlanStep {
+                task: "c".into(),
+                status: StepStatus::Pending,
+            },
+        ];
+        let sidebar = view(&tasks);
+        for stacked in [false, true] {
+            let text = rendered_plain(Rect::new(0, 0, 40, 18), &sidebar, &plan, stacked);
+            assert!(text.is_ascii(), "{text}");
+        }
+        let empty = rendered(Rect::new(0, 0, 36, 14), &view(&[]), &[], false);
+        assert!(!empty.contains("No plan steps"), "{empty}");
+        assert!(empty.contains("no steps"), "{empty}");
+    }
+
+    fn rendered_plain(
+        area: Rect,
+        sidebar: &SidebarView<'_>,
+        plan: &[PlanStep],
+        stacked: bool,
+    ) -> String {
+        let mut terminal =
+            Terminal::new(TestBackend::new(area.width, area.height)).expect("backend");
+        terminal
+            .draw(|frame| {
+                draw(
+                    frame,
+                    frame.area(),
+                    sidebar,
+                    plan,
+                    "Assistant",
+                    true,
+                    stacked,
+                );
+            })
+            .expect("render");
+        let buffer = terminal.backend().buffer();
+        (0..area.height)
+            .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+            .map(|(x, y)| buffer[(x, y)].symbol().to_owned())
+            .collect()
     }
 }

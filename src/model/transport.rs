@@ -722,7 +722,6 @@ pub(super) fn request_payload(
                 "messages": messages,
                 "stream": true,
                 "stream_options": {"include_usage":true},
-                "temperature": 0,
                 "max_tokens": max_tokens,
             });
             if !tools.is_empty() {

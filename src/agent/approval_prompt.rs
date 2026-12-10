@@ -20,6 +20,7 @@ impl ApprovalPrompt {
     ) -> Self {
         let title = match tool {
             "run_check" => "Allow this command?",
+            "bash" => "Run this shell command?",
             "edit_file" => "Allow this file edit?",
             "write_file" => "Allow this file to be created?",
             "read_file" => "Allow this file to be read?",
@@ -36,6 +37,7 @@ impl ApprovalPrompt {
                 .map(display_argument)
                 .unwrap_or_else(|| format!("Arguments: {}", display_json_value(&parsed))),
             "delegate" => delegate_detail(&parsed),
+            "bash" => shell_detail(&parsed),
             "edit_file" | "write_file" => {
                 let target = parsed["path"]
                     .as_str()
@@ -69,6 +71,30 @@ impl ApprovalPrompt {
             session_grant_available: false,
             project_grant_available: false,
         }
+    }
+
+    /// Show a `write_file` call that replaces an existing file as a line
+    /// diff of the file's current contents against the proposed ones.
+    pub(super) fn replacing(mut self, arguments_json: &str, original: &str) -> Self {
+        let parsed = serde_json::from_str::<Value>(arguments_json).unwrap_or(Value::Null);
+        let (Some(path), Some(content)) = (parsed["path"].as_str(), parsed["content"].as_str())
+        else {
+            return self;
+        };
+        let mut change = serde_json::json!({"old":original,"new":content});
+        redact_sensitive_values(&mut change);
+        let mut lines = Vec::new();
+        append_replacement(&mut lines, &change);
+        if lines.is_empty() {
+            lines.push("  (no change)".to_owned());
+        }
+        self.title = "Allow this file to be replaced?";
+        self.detail = format!(
+            "Target: {}\nProposed change:\n{}",
+            display_argument(path),
+            lines.join("\n")
+        );
+        self
     }
 
     pub(super) fn with_grant_availability(
@@ -319,6 +345,33 @@ fn display_command(arguments: &[String]) -> String {
     displayed.join(" ")
 }
 
+/// The exact command, line by line, with invisible characters escaped so
+/// nothing it does is hidden from the person approving it, then the model's
+/// stated purpose and any time limit.
+fn shell_detail(parsed: &Value) -> String {
+    let Some(command) = parsed["command"].as_str() else {
+        return format!("Arguments: {}", display_json_value(parsed));
+    };
+    let mut lines = Vec::new();
+    for (index, line) in command.split('\n').enumerate() {
+        let prefix = if index == 0 { "$ " } else { "  " };
+        lines.push(format!("{prefix}{}", escape_diff_line(line)));
+    }
+    if let Some(description) = parsed["description"]
+        .as_str()
+        .filter(|description| !description.trim().is_empty())
+    {
+        lines.push(format!(
+            "Purpose: {}",
+            display_text(&one_line(description, 200))
+        ));
+    }
+    if let Some(seconds) = parsed["timeout_seconds"].as_u64() {
+        lines.push(format!("Time limit: {seconds} s"));
+    }
+    lines.join("\n")
+}
+
 /// Keep argument boundaries visible and escape controls/format characters that
 /// can redraw, reorder, or hide terminal output.
 /// One line per built-in helper: its kind, scope and the start of its brief.
@@ -544,6 +597,22 @@ mod tests {
             "{}",
             insertion.detail
         );
+    }
+
+    #[test]
+    fn replacing_writes_show_a_diff_against_the_current_file() {
+        let arguments = r#"{"path":"src/lib.rs","content":"fn a() {}\nfn b() -> u32 { 2 }\nTOKEN=new-secret\n"}"#;
+        let prompt = ApprovalPrompt::new("write_file", arguments, &[], Path::new("/repo"))
+            .replacing(arguments, "fn a() {}\nfn b() -> u32 { 1 }\n");
+        assert_eq!(prompt.title, "Allow this file to be replaced?");
+        assert_eq!(
+            prompt.detail,
+            "Target: src/lib.rs\nProposed change:\n    fn a() {}\n  - fn b() -> u32 { 1 }\n  + fn b() -> u32 { 2 }\n  + TOKEN=[REDACTED]"
+        );
+
+        let create = ApprovalPrompt::new("write_file", arguments, &[], Path::new("/repo"));
+        assert_eq!(create.title, "Allow this file to be created?");
+        assert!(create.detail.contains("\nProposed content:\n  + fn a() {}"));
     }
 
     #[test]

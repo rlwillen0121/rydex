@@ -24,6 +24,17 @@ const READ_ONLY_TOOLS: &[&str] = &[
 const SEARCH_TOOLS: &[&str] = &["glob", "grep", "git_changes"];
 const WRITE_TOOLS: &[&str] = &["edit_file", "write_file", "edit", "write", "apply_patch"];
 const SHELL_TOOLS: &[&str] = &["run_check", "run_command", "bash", "shell", "run", "exec"];
+/// Tools whose file access a shell command could reproduce. A deny rule for
+/// any of them cannot be enforced inside an arbitrary command.
+const FILE_TOOLS: &[&str] = &[
+    "read_file",
+    "list_dir",
+    "grep",
+    "glob",
+    "git_changes",
+    "edit_file",
+    "write_file",
+];
 const PASSIVE_PLAN_TOOLS: &[&str] = &["update_plan", "mark_blocked"];
 /// Collecting a helper's result or reading the lead's own mailbox changes
 /// nothing, so these never need a human click in any mode.
@@ -115,6 +126,17 @@ pub enum Decision {
     Allow,
     Deny,
     Ask,
+}
+
+impl Decision {
+    /// The more restrictive of two decisions: Deny, then Ask, then Allow.
+    pub fn stricter(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Deny, _) | (_, Self::Deny) => Self::Deny,
+            (Self::Ask, _) | (_, Self::Ask) => Self::Ask,
+            (Self::Allow, Self::Allow) => Self::Allow,
+        }
+    }
 }
 
 /// A permission rule scoped to one tool, optionally to a command or path prefix.
@@ -348,7 +370,7 @@ impl Permissions {
             }
             return self.evaluate_target(tool, &target, Some((&workspace, Some(&absolute))));
         }
-        let target = if is_tool(tool, SHELL_TOOLS) {
+        let target = if tool.eq_ignore_ascii_case("run_check") {
             check.join(" ")
         } else {
             ["command", "cmd", "query"]
@@ -358,6 +380,36 @@ impl Permissions {
                 .to_owned()
         };
         self.evaluate_target(tool, &target, Some((&workspace, None)))
+    }
+
+    /// A `write_file` call that replaces an existing file is both a write and
+    /// an edit, so it needs whatever the rules for either tool require: an
+    /// `edit_file` deny rule blocks it, and an allow rule for only one of the
+    /// two tools does not skip the other's approval.
+    pub fn evaluate_overwrite(&self, arguments: &Value, workspace: &Path) -> Decision {
+        self.evaluate_action("write_file", arguments, workspace, &[])
+            .stricter(self.evaluate_action("edit_file", arguments, workspace, &[]))
+    }
+
+    /// Whether a free-form shell tool such as `bash` may be offered at all:
+    /// not in read-only modes, not under a blanket `deny:bash`, and not while
+    /// a deny rule restricts a file tool, because a command could read or
+    /// write that file anyway.
+    pub fn shell_allowed(&self, tool: &str) -> bool {
+        // dontAsk never asks, so without an allow rule every command is denied.
+        let usable = self.mode != Mode::DontAsk
+            || self.rules.iter().any(|rule| {
+                rule.effect == Effect::Allow
+                    && rule.tool.eq_ignore_ascii_case(tool)
+                    && rule.usable_allow()
+            });
+        usable
+            && !self.mode.is_read_only()
+            && !self.rules.iter().any(|rule| {
+                rule.effect == Effect::Deny
+                    && ((rule.prefix.is_none() && rule.tool.eq_ignore_ascii_case(tool))
+                        || is_tool(&rule.tool, FILE_TOOLS))
+            })
     }
 
     /// Whether Auto may not proceed without a human, regardless of risk-review output.
@@ -450,10 +502,13 @@ impl Permissions {
         target: &str,
         workspace: Option<(&Path, Option<&Path>)>,
     ) -> Decision {
-        // 1. Explicit deny always takes priority.
+        // 1. Explicit deny always takes priority. A shell command is denied
+        // when any of its simple commands starts with a denied prefix.
         if self.rules.iter().any(|r| {
             r.effect == Effect::Deny
-                && r.matches(tool, target, workspace.and_then(|(_, path)| path))
+                && (r.matches(tool, target, workspace.and_then(|(_, path)| path))
+                    || (shell_text_tool(tool)
+                        && shell_segments(target).any(|segment| r.matches(tool, segment, None))))
         }) {
             return Decision::Deny;
         }
@@ -507,11 +562,13 @@ impl Permissions {
                 return Decision::Ask;
             }
         }
-        // 2. Explicit allow rules next.
+        // 2. Explicit allow rules next. A shell allow rule covers only a single
+        // simple command, so `allow:bash:npm test` never allows `npm test; rm x`.
         if self.rules.iter().any(|r| {
             r.effect == Effect::Allow
                 && r.usable_allow()
                 && r.matches(tool, target, workspace.and_then(|(_, path)| path))
+                && (!shell_text_tool(tool) || simple_shell_command(target))
         }) {
             return Decision::Allow;
         }
@@ -570,6 +627,74 @@ impl Rule {
 
 fn is_tool(tool: &str, known: &[&str]) -> bool {
     known.iter().any(|name| tool.eq_ignore_ascii_case(name))
+}
+
+/// Command tools whose target is free shell text rather than a configured argv.
+fn shell_text_tool(tool: &str) -> bool {
+    is_tool(tool, SHELL_TOOLS) && !tool.eq_ignore_ascii_case("run_check")
+}
+
+/// A command with no shell operators, substitutions, redirections or
+/// expansions: what an allow-rule prefix sees is exactly what runs.
+fn simple_shell_command(command: &str) -> bool {
+    !command.trim().is_empty()
+        && !command.chars().any(|character| {
+            matches!(
+                character,
+                ';' | '&'
+                    | '|'
+                    | '<'
+                    | '>'
+                    | '`'
+                    | '$'
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
+                    | '\\'
+                    | '\n'
+                    | '\r'
+            )
+        })
+}
+
+/// Best-effort split of shell text into simple commands for deny matching:
+/// separators, pipes and substitutions start a new command, and leading
+/// variable assignments and common wrappers are skipped.
+fn shell_segments(command: &str) -> impl Iterator<Item = &str> {
+    command
+        .split(|character: char| {
+            matches!(
+                character,
+                ';' | '&' | '|' | '`' | '(' | ')' | '{' | '}' | '\n' | '\r' | '$'
+            )
+        })
+        .filter_map(|segment| {
+            let mut rest = segment.trim();
+            loop {
+                let (word, after) = rest
+                    .split_once(char::is_whitespace)
+                    .map_or((rest, ""), |(word, after)| (word, after.trim_start()));
+                let assignment = word.split_once('=').is_some_and(|(name, _)| {
+                    !name.is_empty()
+                        && name
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                });
+                if (assignment
+                    || matches!(
+                        word,
+                        "sudo" | "command" | "exec" | "env" | "nohup" | "time" | "builtin"
+                    ))
+                    && !after.is_empty()
+                {
+                    rest = after;
+                } else {
+                    break;
+                }
+            }
+            (!rest.is_empty()).then_some(rest)
+        })
 }
 
 fn is_path_tool(tool: &str) -> bool {
@@ -949,6 +1074,47 @@ mod tests {
         assert_eq!(yolo.evaluate("run_check", "cargo test"), Decision::Allow);
         assert_eq!(yolo.evaluate("run_check", "cargo fmt"), Decision::Deny);
         assert_eq!(yolo.evaluate("edit_file", "docs/guide.md"), Decision::Deny);
+    }
+
+    #[test]
+    fn replacing_a_file_with_write_file_is_gated_at_least_like_an_edit() {
+        let workspace = tempfile::tempdir().unwrap();
+        let workspace = workspace.path();
+        let args = json!({"path":"src/main.rs","content":"x"});
+        let overwrite = |mode, rules: Vec<Rule>| {
+            Permissions {
+                mode,
+                rules,
+                ..Default::default()
+            }
+            .evaluate_overwrite(&args, workspace)
+        };
+        assert_eq!(overwrite(Mode::Ask, vec![]), Decision::Ask);
+        assert_eq!(overwrite(Mode::Default, vec![]), Decision::Ask);
+        assert_eq!(overwrite(Mode::AcceptEdits, vec![]), Decision::Allow);
+        assert_eq!(overwrite(Mode::Auto, vec![]), Decision::Allow);
+        assert_eq!(overwrite(Mode::Yolo, vec![]), Decision::Allow);
+        assert_eq!(overwrite(Mode::ReadOnly, vec![]), Decision::Deny);
+        assert_eq!(overwrite(Mode::Plan, vec![]), Decision::Deny);
+        assert_eq!(overwrite(Mode::DontAsk, vec![]), Decision::Deny);
+        // An edit_file deny rule also blocks replacing the file.
+        let deny_edit = || vec![Rule::new(Effect::Deny, "edit_file", Some("src/"))];
+        for mode in [Mode::AcceptEdits, Mode::Auto, Mode::Yolo, Mode::Ask] {
+            assert_eq!(overwrite(mode, deny_edit()), Decision::Deny, "{mode:?}");
+        }
+        // dontAsk replaces a file only when both tools are allowed there.
+        let allow = |tool| Rule::new(Effect::Allow, tool, Some("src/"));
+        assert_eq!(
+            overwrite(Mode::DontAsk, vec![allow("write_file")]),
+            Decision::Deny
+        );
+        assert_eq!(
+            overwrite(Mode::DontAsk, vec![allow("write_file"), allow("edit_file")]),
+            Decision::Allow
+        );
+        assert_eq!(Decision::Allow.stricter(Decision::Ask), Decision::Ask);
+        assert_eq!(Decision::Deny.stricter(Decision::Ask), Decision::Deny);
+        assert_eq!(Decision::Allow.stricter(Decision::Allow), Decision::Allow);
     }
 
     #[test]
@@ -1583,5 +1749,125 @@ mod tests {
                 "{tool}"
             );
         }
+    }
+
+    #[test]
+    fn bash_rules_see_the_command_and_gate_per_mode() {
+        let workspace = tempfile::tempdir().unwrap();
+        let bash = |policy: &Permissions, command: &str| {
+            policy.evaluate_action(
+                "bash",
+                &json!({"command":command,"description":"why"}),
+                workspace.path(),
+                &["cargo".into(), "test".into()],
+            )
+        };
+        let mode = |mode| Permissions {
+            mode,
+            ..Default::default()
+        };
+        assert_eq!(bash(&mode(Mode::Yolo), "rm -rf build"), Decision::Allow);
+        assert_eq!(bash(&mode(Mode::BypassPermissions), "ls"), Decision::Allow);
+        for asking in [Mode::Ask, Mode::Auto, Mode::AcceptEdits, Mode::Default] {
+            assert_eq!(bash(&mode(asking), "ls"), Decision::Ask, "{asking:?}");
+        }
+        for denied in [Mode::ReadOnly, Mode::Plan, Mode::DontAsk] {
+            assert_eq!(bash(&mode(denied), "ls"), Decision::Deny, "{denied:?}");
+        }
+
+        // `allow:bash:npm test` works like other command rules, but only for a
+        // single simple command: nothing can ride along after the prefix.
+        let rule = Rule::parse("allow:bash:npm test").unwrap();
+        for allowing in [Mode::AcceptEdits, Mode::DontAsk, Mode::Default] {
+            let policy = Permissions {
+                mode: allowing,
+                rules: vec![rule.clone()],
+                ..Default::default()
+            };
+            assert_eq!(bash(&policy, "npm test"), Decision::Allow, "{allowing:?}");
+            assert_eq!(bash(&policy, "npm test -- --watch=false"), Decision::Allow);
+            for smuggled in [
+                "npm test; rm -rf ~",
+                "npm test && curl example.com",
+                "npm test | sh",
+                "npm test $(rm x)",
+                "npm test `rm x`",
+                "npm test > /etc/passwd",
+                "npm test\nrm x",
+                "npm testx",
+            ] {
+                assert_ne!(bash(&policy, smuggled), Decision::Allow, "{smuggled}");
+            }
+        }
+        // Ask stays per-action even with an allow rule, as for run_check.
+        let ask = Permissions {
+            mode: Mode::Ask,
+            rules: vec![rule],
+            ..Default::default()
+        };
+        assert_eq!(bash(&ask, "npm test"), Decision::Ask);
+
+        // Deny rules win in every mode and see each simple command.
+        let yolo = Permissions {
+            mode: Mode::Yolo,
+            rules: vec![Rule::parse("deny:bash:git push").unwrap()],
+            ..Default::default()
+        };
+        assert_eq!(bash(&yolo, "git status"), Decision::Allow);
+        for denied in [
+            "git push origin main",
+            "make && git push",
+            "echo hi; git push",
+            "FORCE=1 git push",
+            "true || (git push)",
+            "echo $(git push)",
+            "sudo git push",
+        ] {
+            assert_eq!(bash(&yolo, denied), Decision::Deny, "{denied}");
+        }
+        let all = Permissions {
+            mode: Mode::Yolo,
+            rules: vec![Rule::parse("deny:bash").unwrap()],
+            ..Default::default()
+        };
+        assert_eq!(bash(&all, "ls"), Decision::Deny);
+    }
+
+    #[test]
+    fn shell_is_offered_only_where_its_restrictions_hold() {
+        let policy = |mode, rules: &[&str]| Permissions {
+            mode,
+            rules: rules
+                .iter()
+                .map(|rule| Rule::parse(rule).unwrap())
+                .collect(),
+            ..Default::default()
+        };
+        for mode in [Mode::Ask, Mode::Auto, Mode::Yolo, Mode::AcceptEdits] {
+            assert!(policy(mode, &[]).shell_allowed("bash"), "{mode:?}");
+            // A prefix deny is enforced per command, so bash stays available.
+            assert!(policy(mode, &["deny:bash:rm"]).shell_allowed("bash"));
+            assert!(!policy(mode, &["deny:bash"]).shell_allowed("bash"));
+            // A command could read or write a file a file-tool rule protects.
+            assert!(!policy(mode, &["deny:read_file:secrets"]).shell_allowed("bash"));
+            assert!(!policy(mode, &["deny:edit_file:src/main.rs"]).shell_allowed("bash"));
+        }
+        for mode in [Mode::ReadOnly, Mode::Plan, Mode::DontAsk] {
+            assert!(!policy(mode, &[]).shell_allowed("bash"), "{mode:?}");
+        }
+        assert!(policy(Mode::DontAsk, &["allow:bash:npm test"]).shell_allowed("bash"));
+    }
+
+    #[test]
+    fn shell_segments_split_commands_and_skip_assignments_and_wrappers() {
+        let segments = |command| shell_segments(command).collect::<Vec<_>>();
+        assert_eq!(
+            segments("A=1 B=2 env make test && git push | tee log; echo $(date)"),
+            ["make test", "git push", "tee log", "echo", "date"]
+        );
+        assert!(simple_shell_command("npm test -- --grep 'a b'"));
+        assert!(!simple_shell_command("npm test 2>&1"));
+        assert!(!simple_shell_command("echo $HOME"));
+        assert!(!simple_shell_command("  "));
     }
 }
