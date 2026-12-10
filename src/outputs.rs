@@ -619,7 +619,10 @@ fn write_workspace_file(workspace: &Path, relative: &Path, bytes: &[u8]) -> Resu
                     metadata.is_file(),
                     "artifact destination is not a regular file"
                 );
-                Mode::from_raw_mode((metadata.permissions().mode() & 0o777) as u16)
+                // `mode_t` is 16 bits on macOS and 32 on Linux.
+                #[allow(clippy::unnecessary_cast)]
+                let bits = (metadata.permissions().mode() & 0o777) as rustix::fs::RawMode;
+                Mode::from_raw_mode(bits)
             }
             Err(rustix::io::Errno::NOENT) => Mode::RUSR | Mode::WUSR,
             Err(error) => return Err(error.into()),
