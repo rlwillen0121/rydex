@@ -1,0 +1,27 @@
+name: Auto-merge
+
+# Turns on GitHub auto-merge for the owner's pull requests, so each one is
+# squash-merged as soon as the required CI check passes. Add the `hold` label
+# to a pull request to keep it open.
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review, unlabeled]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  enable:
+    if: >-
+      github.event.pull_request.user.login == github.repository_owner
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && !github.event.pull_request.draft
+      && !contains(github.event.pull_request.labels.*.name, 'hold')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enable auto-merge
+        run: gh pr merge --auto --squash "$PR_URL"
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ github.token }}
