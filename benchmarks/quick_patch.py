@@ -105,19 +105,48 @@ def run():
                 timed_out = True
         agent_seconds = time.monotonic() - started
 
+        candidate_bytes = None
+        candidate_text = None
+        candidate_error = None
+        candidate_missing = False
+        try:
+            candidate_bytes = source.read_bytes()
+            candidate_text = candidate_bytes.decode("utf-8")
+        except FileNotFoundError:
+            candidate_missing = True
+            candidate_error = "candidate source file is missing"
+        except (OSError, UnicodeError) as exc:
+            candidate_error = f"{type(exc).__name__}: {exc}"
+
+        grader_timed_out = False
+        grader_exit = None
         with (artifact / "grader.log").open("w") as log:
-            graded = subprocess.run(
-                ["python3", "-I", "-c", GRADER, str(source)],
-                cwd=artifact,
-                stdout=log,
-                stderr=log,
-                timeout=5,
-                check=False,
-            )
+            if candidate_text is None:
+                log.write(f"grader not run: {candidate_error}\n")
+            else:
+                try:
+                    graded = subprocess.run(
+                        ["python3", "-I", "-c", GRADER, str(source)],
+                        cwd=artifact,
+                        stdout=log,
+                        stderr=log,
+                        timeout=5,
+                        check=False,
+                    )
+                    grader_exit = graded.returncode
+                except subprocess.TimeoutExpired:
+                    grader_timed_out = True
+                    log.write("grader timed out after 5 seconds\n")
         seconds = time.monotonic() - started
-        changed = source.read_text() != START
-        scope_ok = visible_check.read_text() == VISIBLE_CHECK
-        (artifact / "flatten.py").write_text(source.read_text())
+        changed = candidate_text is not None and candidate_text != START
+        scope_error = None
+        try:
+            scope_ok = visible_check.read_text() == VISIBLE_CHECK
+        except (OSError, UnicodeError) as exc:
+            scope_ok = False
+            scope_error = f"{type(exc).__name__}: {exc}"
+        if candidate_bytes is not None:
+            (artifact / "flatten.py").write_bytes(candidate_bytes)
         report = {
             "name": args.name,
             "task": "flatten-empty-parent-v1",
@@ -127,7 +156,12 @@ def run():
             "agent_exit": exit_code,
             "agent_seconds": round(agent_seconds, 3),
             "elapsed_seconds": round(seconds, 3),
-            "passed": changed and scope_ok and graded.returncode == 0 and seconds <= args.seconds,
+            "grader_exit": grader_exit,
+            "grader_timed_out": grader_timed_out,
+            "candidate_missing": candidate_missing,
+            "candidate_error": candidate_error,
+            "scope_error": scope_error,
+            "passed": changed and scope_ok and grader_exit == 0 and seconds <= args.seconds,
             "timed_out": timed_out,
         }
         (artifact / "result.json").write_text(json.dumps(report, indent=2) + "\n")

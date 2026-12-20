@@ -14,7 +14,9 @@ python3 benchmarks/quick_patch.py --name rydex --output ../rydex-trial-01 --seco
   --check '["python3","-m","unittest","-q"]' --output-format stream-json
 ```
 
-Inspect `result.json` for the fixture, prompt and grader hashes, agent exit code, timing and verdict. The runner counts a pass when the source changed, the visible test stayed intact, the grader succeeded and total time stayed within the deadline. Inspect `flatten.py`, `stdout.jsonl`, `stderr.log` and `grader.log` when diagnosing a result. Keep these artifacts private if they contain provider output or project data.
+Inspect `result.json` for the fixture, prompt and grader hashes, exit codes, timing and verdict. The runner counts a pass when the source changed, the visible test stayed intact, the grader succeeded and total time stayed within the deadline.
+
+For a failed trial, check `timed_out` for the agent deadline and `grader_timed_out` for the separate five-second grader limit. A missing or unreadable candidate or visible test also fails the trial. The output directory contains `stdout.jsonl`, `stderr.log`, `grader.log` and a copy of `flatten.py` when available. Keep these artifacts private if they contain provider output or project data.
 
 ## Measure time to a passing patch
 
