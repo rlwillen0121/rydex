@@ -3,6 +3,8 @@ name = "rydex"
 version = "0.3.0"
 edition = "2024"
 description = "A lightweight Rust coding workspace"
+license = "MIT"
+repository = "https://github.com/rlwillen0121/rydex"
 publish = false
 
 [profile.release]

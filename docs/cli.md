@@ -17,9 +17,9 @@ rydex sessions list
 rydex exec --continue 'Summarize the change.'
 ```
 
-Use `--prompt-file -` to read the task from stdin. When `exec` receives both a positional task and piped input, it includes the pipe as delimited context. `--output-format json` emits the final attempt record, and `--output-format stream-json` emits live events. Use `tui --inline` for scrollback or `tui --ax-screen-reader` for a line-oriented interface.
+Use `--prompt-file -` to read the task from stdin. When `exec` receives both a positional task and piped input, it includes the pipe as delimited context. `--output-format json` emits the final attempt record, and `--output-format stream-json` emits live events. Keep the combined prompt and piped context within 1 MiB.
 
-Add `--portable-output` to `exec` or `resume --exec` to use portable JSON result and event envelopes. The native JSON output also records the execution outcome in `exec_outcome`.
+Add `--portable-output` to `exec` or `resume --exec` to use portable JSON result and event envelopes. For native JSON, read `runId`, `outcome`, `exitCode`, and `answer`. With portable JSON, the reply is in `result`.
 
 ## Handling results
 
@@ -38,18 +38,27 @@ Read the exit status before using the answer in a script. For example, an agent 
 
 ## Resume or inspect a session
 
+A session has a stable ID. Each continuation adds an attempt. Use the latest attempt when resuming. Replace `A1` below with the attempt shown by `rydex sessions list` for the current project.
+
 ```sh
 rydex sessions list
-rydex sessions pause A1
-rydex resume A1 --now
+rydex sessions show A1 --output-format json
 rydex sessions attempts A1
-rydex usage roles
 ```
 
-Attempt numbers are scoped to a project. Continuations keep the session ID and save each attempt separately. `sessions stop` and `sessions pause` address a live Rydex process. Use `--wait-for-reset` to retry a provider rate limit with a `Retry-After` value within the deadline. For unattended sessions, `exec --help` lists policies for handling decisions.
+- **Reopen in the terminal.** Run `rydex resume A1`. For a headless follow-up, run `rydex resume A1 --exec --prompt 'Summarize the change.'`.
+- **Pause a live run.** In another terminal in the same project, run `rydex sessions pause A1`. Wait for the status to change to paused before using `rydex resume A1 --now`. Use `rydex sessions stop A1` to stop a live run.
+- **Answer a pending question.** Inspect `run.decision` in the JSON above. For a question, run `rydex sessions decide A1 answer 'Use the test fixture'` and then `rydex resume A1 --now`.
+- **Handle rate limits.** Use `--wait-for-reset` to retry within the deadline when the provider sends `Retry-After`. See `rydex exec --help` for unattended decision policies.
 
-If a session pauses for a question, `sessions show A1` includes its saved decision in JSON. Answer with `sessions decide A1 answer 'Use the test fixture'`, then continue with `resume A1 --now`. Use `usage --range week show --overview` to inspect recorded spend for a time window.
+## Replay and usage
 
-`sessions events A1 --format stream-json` replays saved lifecycle metadata. Use the returned `nextAfter` value with `--after` to read the next page. Replay has its own sequence numbers and omits prompts, tool arguments, and tool results.
+```sh
+rydex sessions events A1 --format stream-json
+rydex usage roles
+rydex usage --range week show --overview
+```
 
-During a registered project session, the lead can register an artifact it produced and associate the version with the current attempt. `outputs refresh` snapshots changed workspace files already tracked by the registry. Use `outputs list` and `outputs show` to inspect their versions.
+Replay omits prompts, tool arguments, and raw results. Each page ends with a result record. If `nextAfter` is less than `lastSeq`, pass the returned `nextAfter` value to `--after` for the next page. The cursor is exclusive and applies only to replay of that attempt. Each page holds up to 256 events. A trace read limit of 1 MiB or skipped rows can also set `truncated`, even when no more pages are available.
+
+For registered projects, `rydex outputs list` shows tracked artifacts. Use `rydex outputs refresh` to capture new versions of tracked files that changed in the workspace.

@@ -1,6 +1,10 @@
 # Teams and worktrees
 
-Sessions start with a single assistant that works solo by default. The lead can start built-in helpers in any folder. Each gets a fresh context and reports to the lead. Use `rydex exec --team single` to prevent delegation.
+By default, one assistant starts the task and decides when to delegate. Use `--team single` with `tui` or `exec` to keep the whole task with one assistant.
+
+## Built-in helpers
+
+When the lead has no direct reports, it can start helpers in any folder. Each helper gets a fresh context and reports to the lead.
 
 - `explore` reads and searches in place without editing, and returns findings with `path:line` citations.
 - `review` takes an independent, read-only look at a change and returns findings with severity, or “No issues found.”
@@ -14,7 +18,7 @@ Press F3 to open the effort list and press Tab to switch swarm mode on, then Ent
 
 ## Configured teams
 
-A configured team overrides the built-in helpers. When the lead has direct reports, it can explain why delegation helps and give each report a distinct assignment, then wait for the reports and read pending team messages before finishing. Use `--team single` to keep the entire task with one assistant. Use `--team default` to explicitly enable delegation.
+When the lead has direct reports, Rydex uses those roles in place of the built-in helpers. Use `--team default` to enable delegation from the start.
 
 The sidebar opens for a multi-step plan or delegated work. At 110 columns and wider it sits to the right of the conversation. Narrow terminals show a compact view above the transcript. Ctrl+B toggles it. F4 focuses it, ↑ and ↓ move between assignments and plan steps, and Enter opens the selected details. Browsing the roster or opening the sidebar keeps the current staffing decision.
 
@@ -28,11 +32,21 @@ To use your own roles instead, configure a team for a registered project. Run `r
 
 ```sh
 rydex team role add Reviewer --reports-to assistant --read-only
+rydex team chart show
 rydex exec --team default 'Ask Reviewer to inspect the tests and summarize the result.'
 ```
 
-Read-only reports share the checkout. A write-enabled role uses a managed Git worktree when the lead can edit files. Inspect branch readiness with `worktrees preflight` and the patch with `worktrees diff`. Pass `--snapshot` to `worktrees merge` to commit reviewed uncommitted changes before the fast-forward. `exec --allow-unmerged` lets a session finish with changes awaiting manual review. The estimated budget set with `--max-budget` is shared across the lead and its reports. Use `--team single` to run one agent.
+Use `rydex team activity A1` to see model assignments and branch reviews. Replace `A1` with the attempt from `rydex sessions list`. The estimated budget set with `--max-budget` is shared across the lead and its reports.
 
-`team chart` shows the reporting structure. `team activity` lists model assignments and branch reviews for an attempt.
+## Review a worker branch
+
+Read-only reports share the checkout. A role with write access uses a managed Git worktree when the lead can edit files. Pass `--allow-unmerged` to `exec` to leave changes for manual review.
+
+1. Find the full attempt ID in the `run.id` field of `rydex sessions show A1 --output-format json`.
+2. Run `rydex worktrees preflight ATTEMPT_ID` with that ID. Check which branches can fast-forward into your checkout.
+3. Substitute the branch from the report in `rydex worktrees diff BRANCH`. Review the patch and check the worker’s test results.
+4. With a clean target checkout, run `rydex worktrees merge BRANCH` to fast-forward. If the worker left uncommitted files, `--snapshot` commits all changes in that worktree before merging. Inspect those files first.
+
+## Tune the lead’s instructions
 
 `exec --tune` can trial new lead instructions after repeated file-edit failures. Run the same task again with tuning enabled to settle or roll back the trial. `--tune=hybrid` can request guidance from the session's configured model. Sessions with a spend cap use local analysis. Use `team tune history` to see previous trials.

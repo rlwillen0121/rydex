@@ -2,11 +2,22 @@
 
 Rydex is a terminal workspace for coding agents by Ryanware. Ask a question in a checkout, follow the agent’s tool calls, and review its edits as a diff. The same Rust binary runs interactive sessions and headless jobs. It connects directly to a local model server or a provider API.
 
+[Releases](https://github.com/rlwillen0121/rydex/releases) · [Terminal shortcuts](docs/terminal.md) · [CLI guide](docs/cli.md) · [Permissions](SECURITY.md) · [MIT license](LICENSE)
+
 ![Rydex startup animation with the pink wordmark becoming the corner badge](assets/startup.gif)
 
 ## Install from source
 
-Use macOS or Linux with Git, a current stable Rust toolchain (2024 edition), and a native build toolchain. You’ll also need a model endpoint with streaming and tool calling. Rydex doesn’t bundle model weights.
+Use macOS or Linux with Git, a current stable Rust toolchain (2024 edition), and a native build toolchain. For model requests, you’ll need an endpoint with streaming and tool calling. Rydex doesn’t bundle model weights.
+
+Install the tagged release directly with Cargo.
+
+```sh
+cargo install --git https://github.com/rlwillen0121/rydex.git --tag v0.3.0 --locked
+rydex --version
+```
+
+To work on the latest source, clone the repository instead.
 
 ```sh
 git clone https://github.com/rlwillen0121/rydex.git
@@ -19,7 +30,11 @@ If your shell can’t find `rydex`, add Cargo’s binary directory (usually `~/.
 
 ## Connect a model
 
-**Local server.** On a fresh install Rydex looks for `qwen4-35b-a3b` at `http://127.0.0.1:8296/v1`. For another OpenAI-compatible Chat Completions server, replace the example URL and model ID below. Use HTTPS for remote endpoints. Plain HTTP is accepted on loopback.
+Choose one of the following setups. You can start a session without registering a project.
+
+### Local server
+
+On a fresh install Rydex looks for `qwen4-35b-a3b` at `http://127.0.0.1:8296/v1`. For another OpenAI-compatible Chat Completions server, replace the example URL and model ID below. Use HTTPS for remote endpoints. Plain HTTP is accepted on loopback.
 
 ```sh
 export RYDEX_BASE_URL=http://127.0.0.1:8000/v1
@@ -29,7 +44,9 @@ rydex doctor
 
 `doctor` checks connectivity and whether the server lists the selected model. If the server requires authentication, supply `RYDEX_API_KEY` through your environment. Named connections take precedence over these defaults.
 
-**Named connection.** Run the following in your project with `OPENAI_MODEL` set to a model ID and `OPENAI_API_KEY` supplied by your environment. The connection stores the variable name. Skip `init` if you’ve registered this project already.
+### Named connection
+
+Run the following in your project with `OPENAI_MODEL` set to a model ID and `OPENAI_API_KEY` supplied by your environment. The connection stores the variable name. Skip `init` if you’ve registered this project already.
 
 ```sh
 rydex init . --skip-setup
@@ -87,4 +104,8 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-See the [evaluation protocol](SPEC.md) and [pilot results](benchmarks/PILOT.md) for the separate model benchmark.
+Run `python3 -m unittest benchmarks.test_quick_patch` to check the benchmark runner without a model. See the [evaluation protocol](SPEC.md) and [pilot results](benchmarks/PILOT.md) for the separate model benchmark.
+
+## License
+
+Rydex is available under the [MIT License](LICENSE). Copyright © 2026 Ryan Willen.

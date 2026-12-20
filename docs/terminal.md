@@ -2,7 +2,7 @@
 
 Open `rydex` in a checkout. Start with `rydex tui --mode read-only` to explore, or use `rydex tui --mode ask` to review changes as they come in. See [setup](../README.md) and [permissions](../SECURITY.md).
 
-Rydex fills the terminal pane and resizes with it. On a fresh launch, two pink trails draw the RYDEX wordmark. The letters break into dots and fly into the corner R. Type at any point to start your draft, or enter `/intro` in an idle terminal to replay it. Set `RYDEX_REDUCED_MOTION=1` for a static logo and activity indicator. If your shell sets `NO_COLOR`, launch with `env -u NO_COLOR rydex` to see the color theme. Press F1 to check the version of the running TUI.
+Rydex fills the terminal pane and resizes with it. Use `rydex tui --inline` for scrollback or `rydex tui --ax-screen-reader` for a line-oriented interface. On a fresh launch, two pink trails draw the RYDEX wordmark. The letters break into dots and fly into the corner R. Type at any point to start your draft, or enter `/intro` in an idle terminal to replay it. Set `RYDEX_REDUCED_MOTION=1` for a static logo and activity indicator. If your shell sets `NO_COLOR`, launch with `env -u NO_COLOR rydex` to see the color theme. Press F1 to check the version of the running TUI.
 
 | In the terminal | Action |
 | --- | --- |
@@ -52,7 +52,7 @@ F2 opens the model picker over the message field, with the conversation still vi
 
 While the assistant is working, type a message and press Enter to steer it. Rydex holds the message and delivers it after the current step. Press Enter again to interrupt the step and send it now, or Esc to take the message back into the draft.
 
-In the composer, Alt+Enter, Shift+Enter or Ctrl+J inserts a new line. Multiline paste stays in the draft until you press Enter. When a tool needs approval, review its command or proposed edit and working directory. Choose **1. Allow once**, **2. Allow for this session**, **3. Always allow in this project**, or **4. Deny**, then press Enter. The arrow keys also move the selection. Ctrl+Y allows once and Ctrl+N denies immediately. If you were typing when the card opened, make a selection before pressing Enter. Esc stops the task.
+In the composer, Alt+Enter, Shift+Enter or Ctrl+J inserts a new line. Multiline paste stays in the draft until you press Enter. When a tool needs approval, review its command or proposed edit and working directory. Choose **1. Allow once**, **2. Allow for this session**, **3. Always allow in this project**, or **4. Deny**, then press Enter. Some actions only offer Allow once and Deny. The arrow keys move between available choices. Ctrl+Y allows once and Ctrl+N denies immediately. If you were typing when the card opened, make a selection before pressing Enter. Esc stops the task.
 
 A remembered choice applies to the same action, arguments, checkout, role and model route. Starting a new session clears the effect of a session approval. Project approvals survive restarts. Use `/approvals clear session` or `/approvals clear project` to revoke remembered choices.
 
