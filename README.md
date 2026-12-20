@@ -2,7 +2,7 @@
 
 Rydex is a terminal workspace for coding agents by Ryanware. Ask a question in a checkout, follow the agent’s tool calls, and review its edits as a diff. The same Rust binary runs interactive sessions and headless jobs. It connects directly to a local model server or a provider API.
 
-[Releases](https://github.com/rlwillen0121/rydex/releases) · [Terminal shortcuts](docs/terminal.md) · [CLI guide](docs/cli.md) · [Permissions](SECURITY.md) · [MIT license](LICENSE)
+[Releases](https://github.com/rlwillen0121/rydex/releases) · [Terminal shortcuts](docs/terminal.md) · [CLI guide](docs/cli.md) · [Permissions](SECURITY.md) · [MITNC-1.0 license](LICENSE)
 
 ![Rydex startup animation with the pink wordmark becoming the corner badge](assets/startup.gif)
 
@@ -13,7 +13,7 @@ Use macOS or Linux with Git, a current stable Rust toolchain (2024 edition), and
 Install the tagged release directly with Cargo.
 
 ```sh
-cargo install --git https://github.com/rlwillen0121/rydex.git --tag v0.3.0 --locked
+cargo install --git https://github.com/rlwillen0121/rydex.git --tag v0.3.1 --locked
 rydex --version
 ```
 
@@ -108,4 +108,8 @@ Run `python3 -m unittest benchmarks.test_quick_patch` to check the benchmark run
 
 ## License
 
-Rydex is available under the [MIT License](LICENSE). Copyright © 2026 Ryan Willen.
+Starting with v0.3.1, Rydex is source-available under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). Copyright © 2026 Ryan Willen.
+
+Section 2 excludes Anthropic and related parties. Independent users can choose their own tools for their own non-Anthropic purposes. See the [full terms](LICENSE) for usage and redistribution conditions.
+
+The [v0.3.0 release](https://github.com/rlwillen0121/rydex/blob/v0.3.0/LICENSE) carries the standard MIT license.
