@@ -1,1 +1,7 @@
 /target
+.env
+.env.*
+!.env.example
+/.claude/settings.local.json
+.DS_Store
+__pycache__/

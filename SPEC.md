@@ -1,15 +1,20 @@
-# Rydex coding harness
+# Evaluating Rydex on coding tasks
 
-Build the agent loop in Rust and compare it with stock Pi. An attempt succeeds when a trusted grader accepts the resulting patch.
+The [pilot](benchmarks/PILOT.md) compared Rydex with stock Pi on one Python repair. The unit of comparison is an attempt from a fresh fixture through external grading. For product behavior and platform limits, see [workflow coverage](PARITY.md).
 
-## First slice
+## Run the patch fixture
 
-- OpenAI-compatible streaming, one agent, one workspace, and explicit model, reasoning effort, and endpoint.
-- Bounded workspace tools for listing, reading, and editing files. A user-configured argument vector enables a single verification command.
-- Record request start, first content or tool delta, stream end, tool intent, tool result, and actual response usage. Preserve tool call IDs and provider reasoning required for subsequent turns.
-- Write a versioned JSONL trace outside the workspace. Flush intent before carrying out a tool. An interrupted action is left for inspection in a fresh session.
+The [runner](benchmarks/quick_patch.py) creates a temporary workspace, writes the starting Python module and visible test, then appends a fixed prompt to the supplied command. Use an executable on PATH or an absolute path. Choose a new output directory for each attempt.
 
-Astra reviewed the plan before implementation and recommended making the first slice one independently graded patch. Session resume, compaction, and multiple workers follow that milestone. Later experiments can measure role settings and delegation receipts.
+Run this example in an isolated macOS environment with Python 3, an installed Rydex binary and a [configured provider](README.md#connect-a-model). The grader executes the resulting Python code with the local account’s permissions. The temporary workspace and Python’s isolated mode do not sandbox that code.
+
+```sh
+python3 benchmarks/quick_patch.py --name rydex --output ../rydex-trial-01 --seconds 120 -- \
+  rydex exec --quick --team single --mode auto --seconds 110 \
+  --check '["python3","-m","unittest","-q"]' --output-format stream-json
+```
+
+Inspect `result.json` for the fixture, prompt and grader hashes, agent exit code, timing and verdict. The runner counts a pass when the source changed, the visible test stayed intact, the grader succeeded and total time stayed within the deadline. Inspect `flatten.py`, `stdout.jsonl`, `stderr.log` and `grader.log` when diagnosing a result. Keep these artifacts private if they contain provider output or project data.
 
 ## Measure time to a passing patch
 

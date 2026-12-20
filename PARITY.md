@@ -1,6 +1,6 @@
 # Rydex workflow coverage
 
-Rydex covers local terminal and headless workflows with direct provider APIs. Runtime state and tool decisions live in the harness data directory. The terminal and headless runner share a single binary and the same engine.
+Rydex shares one engine between the [terminal](docs/terminal.md) and [headless runner](docs/cli.md). Both store session history and tool decisions in the local data directory. See [permissions and data handling](SECURITY.md) before enabling commands or [delegating work](docs/teams.md).
 
 | Surface | Implemented | Remaining |
 | --- | --- | --- |
@@ -12,12 +12,14 @@ Rydex covers local terminal and headless workflows with direct provider APIs. Ru
 | Team and worktrees | Solo-first delegation, swarm mode with raised helper limits, built-in explore and review helpers in any folder (build helpers opt-in via `builtin_build_helpers`), charts, nested reports, bounded staffing, scoped inboxes, branch reviews, isolated writer worktrees, and preflight | Automatic branch review and broader plugin interoperability |
 | Team chart and tuning | Chart proposals, local skill discovery and recommendations, explicit install and undo, attempt recaps, local and hybrid tuning, and independent benchmark trials | Broader integration recommendations |
 | Knowledge and notes | Engagement graph, bounded read-only search and recall with evidence IDs, note revisions, retirement and plan | Agent-authored graph changes and graph migration |
-| Permissions | Read-only, Ask, Auto and YOLO modes, persistent rules, scoped folders, approvals for one action, a session or a project, local risk classification, a blocking tool-less reviewer for elevated actions, and macOS process confinement | Linux process confinement, sandboxed connector execution and saved approval for additional tool types |
+| Permissions | Read Only, Ask, Auto and Yolo, persistent rules, scoped folders, approvals for one action, a session or a project, local risk classification, model review for eligible actions, and macOS confinement for configured checks | Linux check confinement, isolation for agent shell commands and connectors, and saved approvals for additional tools |
 | MCP and skills | Stdio and Streamable HTTP, native PKCE OAuth, vault-backed tokens, live library links and scoped overrides, local connector assistance and role-scoped skills | Live interoperability with more OAuth providers and richer installation assistance |
 | Outputs and kit | Registration, version capture and restore, notes and revision, native project bundles, and portable skills, connectors, and team templates with digest-bound apply and rollback | Broader external bundle interoperability |
 | Usage and maintenance | Per-response context use and generation speed, trace-derived spend, calendar ranges, per-role and model views, overview and safe CSV export, endpoint check, shell completions and vault recovery | Full host diagnostics and cost refresh from provider feeds |
 
-## Performance
+## Historical benchmark after batched edits
+
+This series used the same fixture as the [initial pilot](benchmarks/PILOT.md). The two tables report separate runs. Neither measures the current checkout.
 
 The held-out `flatten-empty-parent-v1` fixture ran through the normal Rust `exec` entry point and Pi 1.8.0. Both used the same local Qwen4 B-Line model on low effort, with isolated fixtures and alternating runners.
 

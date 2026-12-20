@@ -11,4 +11,4 @@ Prompt tokens are summed over model requests, including reported cache hits. The
 
 This pilot compares the two products' tools and prompts on one repair. Cache hits varied. Rust requested greedy sampling. The run order was Pi, Rust, Rust, Pi, Pi, Rust.
 
-Raw run outputs and Rust event traces are in `/tmp/agent-harness-benchmark.jx5SgFHk`.
+Raw run outputs and traces were temporary local artifacts. The [fixture and grader](quick_patch.py) are available for new runs. See the [evaluation protocol](../SPEC.md) for the procedure and [workflow coverage](../PARITY.md#historical-benchmark-after-batched-edits) for a subsequent comparison.

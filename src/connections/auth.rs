@@ -72,6 +72,8 @@ fn parse_status(client: Client, output: &Output) -> Status {
             parse_claude_status(&output.stdout).or_else(|| parse_claude_status(&output.stderr))
         }
     };
+    let parsed =
+        parsed.filter(|(native_auth, _)| output.status.success() || *native_auth == "signed_out");
     let (native_auth, auth_method) = parsed.unwrap_or(("unknown", None));
     Status {
         client,
@@ -211,6 +213,50 @@ mod tests {
         assert_eq!(value["native_auth"], "signed_in");
         assert_eq!(value["auth_method"], "api_key");
         assert!(!value.to_string().contains("sk-test"));
+    }
+
+    #[test]
+    fn failed_native_status_command_is_not_reported_as_signed_in() {
+        let codex = Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: b"Logged in using ChatGPT".to_vec(),
+            stderr: Vec::new(),
+        };
+        let codex_status = parse_status(Client::OpenAi, &codex);
+        assert_eq!(codex_status.native_auth, "unknown");
+        assert_eq!(codex_status.auth_method, None);
+
+        let claude = Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: br#"{"loggedIn":true,"authMethod":"claude.ai"}"#.to_vec(),
+            stderr: Vec::new(),
+        };
+        let claude_status = parse_status(Client::Anthropic, &claude);
+        assert_eq!(claude_status.native_auth, "unknown");
+        assert_eq!(claude_status.auth_method, None);
+    }
+
+    #[test]
+    fn explicit_signed_out_status_is_preserved_when_cli_uses_exit_one() {
+        let codex = Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: b"Not logged in".to_vec(),
+            stderr: Vec::new(),
+        };
+        assert_eq!(
+            parse_status(Client::OpenAi, &codex).native_auth,
+            "signed_out"
+        );
+
+        let claude = Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: br#"{"loggedIn":false,"authMethod":"none"}"#.to_vec(),
+            stderr: Vec::new(),
+        };
+        assert_eq!(
+            parse_status(Client::Anthropic, &claude).native_auth,
+            "signed_out"
+        );
     }
 
     #[test]
