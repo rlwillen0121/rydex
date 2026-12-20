@@ -770,11 +770,7 @@ enum Usage {
 
 pub async fn main() -> Result<()> {
     let mut argv: Vec<_> = std::env::args_os().collect();
-    if let Some(command) = argv.get_mut(1)
-        && (command == "-p" || command == "--print")
-    {
-        *command = "exec".into();
-    }
+    normalize_print_args(&mut argv);
     let cli = Cli::parse_from(argv);
     cli.theme.select();
     if let Some(Command::Completions { shell }) = cli.command {
@@ -1574,12 +1570,84 @@ pub async fn main() -> Result<()> {
     Ok(())
 }
 
+// Only a standalone print flag in the command position aliases exec. Leave
+// attached values, subcommand arguments and literal prompts to clap.
+fn normalize_print_args(argv: &mut [std::ffi::OsString]) {
+    let mut index = 1;
+    while let Some(argument) = argv.get(index).and_then(|value| value.to_str()) {
+        let (flag, attached) = argument
+            .split_once('=')
+            .map_or((argument, false), |(flag, _)| (flag, true));
+        match flag {
+            "-p" | "--print" if !attached => {
+                argv[index] = "exec".into();
+                return;
+            }
+            "--data-dir" | "--theme" | "--project" | "--output-format" => {
+                index += if attached { 1 } else { 2 };
+            }
+            "--no-color" | "--inline" | "--ax-screen-reader" => index += 1,
+            _ => return,
+        }
+    }
+}
+
 fn no_color_requested(cli_no_color: bool) -> bool {
     no_color_with_environment(cli_no_color, std::env::var_os("NO_COLOR"))
 }
 
 fn no_color_with_environment(cli_no_color: bool, no_color: Option<std::ffi::OsString>) -> bool {
     cli_no_color || no_color.is_some_and(|value| !value.is_empty())
+}
+
+#[cfg(test)]
+mod cli_argument_tests {
+    use super::{Cli, Command, normalize_print_args};
+    use clap::Parser;
+
+    #[test]
+    fn print_alias_after_global_flags_accepts_exec_options() {
+        for print_flag in ["-p", "--print"] {
+            let mut argv = [
+                "rydex",
+                "--theme",
+                "lagoon",
+                print_flag,
+                "headless prompt",
+                "--model",
+                "test-model",
+            ]
+            .map(Into::into)
+            .to_vec();
+            normalize_print_args(&mut argv);
+
+            let cli = Cli::try_parse_from(argv).unwrap();
+            let Some(Command::Exec(args)) = cli.command else {
+                panic!("print alias should select exec");
+            };
+            assert_eq!(args.prompt.as_deref(), Some("headless prompt"));
+            assert_eq!(args.settings.model.as_deref(), Some("test-model"));
+        }
+    }
+
+    #[test]
+    fn print_normalization_stops_at_delimiter_and_non_global_argument() {
+        let mut delimiter = ["rydex", "--", "-p", "literal"].map(Into::into).to_vec();
+        let original = delimiter.clone();
+        normalize_print_args(&mut delimiter);
+        assert_eq!(delimiter, original);
+
+        for args in [
+            ["rydex", "--project=--print", "status"],
+            ["rydex", "exec", "--print"],
+            ["rydex", "--no-color", "--print=--help"],
+        ] {
+            let mut argv = args.map(Into::into);
+            let original = argv.clone();
+            normalize_print_args(&mut argv);
+            assert_eq!(argv, original);
+        }
+    }
 }
 
 #[cfg(test)]
