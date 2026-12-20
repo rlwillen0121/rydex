@@ -1,9 +1,9 @@
 [package]
 name = "rydex"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 description = "A lightweight Rust coding workspace"
-license-file = "LICENSE"
+license = "MIT"
 repository = "https://github.com/rlwillen0121/rydex"
 publish = false
 
